@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "xenithium/core/batch_engine.hpp"
+#include "xenithium/model/kv_spill.hpp"
 #include "xenithium/util/kv_capacity_error.hpp"
 
 namespace core = xenithium::core;
@@ -504,12 +505,47 @@ bool test_soak(int attempt) {
   return covered;
 }
 
+// 3. index.bin is written by the flusher thread, never fsynced on the scheduler thread, and what the engine saved is
+// what a restarted engine finds (the shutdown flush included): c564 (PR #17's fsync after every Tier-2 save held every
+// user 1-9 s when the disk was busy).
+void test_index_offthread() {
+  TmpDir dir;
+  const uint64_t foreign0 = xenithium::model::KvSpillIndex::foreign_fsyncs().load();
+  uint64_t tag = 0;
+  uint64_t saves = 0;
+  {
+    SpillModel fm(2, 4096, 0);
+    tag = fm.spill_model_tag();
+    core::BatchEngine e(fm, cfg(dir.path, 3));
+    Collect sink;
+    e.start(&sink);
+    for (int i = 0; i < 6; ++i) run_one(e, sink, 10 + static_cast<uint64_t>(i), prompt_of(100, static_cast<int32_t>(i + 1), 21 + i), 10);
+    saves = e.stats().spill_saves;
+    expect(saves >= 3, "index: Tier-2 saved records (" + std::to_string(saves) + ")");
+    expect(xenithium::model::KvSpillIndex::foreign_fsyncs().load() == foreign0, "index: no index fsync on the scheduler thread while serving");
+  }  // the destructor's shutdown flush
+  expect(xenithium::model::KvSpillIndex::foreign_fsyncs().load() == foreign0, "index: no index fsync outside the flusher thread, shutdown flush included");
+  xenithium::model::KvSpillIndex back;
+  expect(back.load_index_status(dir.path + "/index.bin", tag) == xenithium::model::KvSpillIndex::LoadResult::kOk && back.size() >= 1 && back.size() <= 3,
+         "index: after shutdown index.bin loads (" + std::to_string(back.size()) + " records)");
+  // a restarted engine restores them
+  {
+    SpillModel fm2(2, 4096, 0);
+    core::BatchEngine e2(fm2, cfg(dir.path, 3));
+    Collect sink2;
+    e2.start(&sink2);
+    run_one(e2, sink2, 99, prompt_of(100, 50, 77), 5);  // wait for the engine to be up
+  }
+  expect(xenithium::model::KvSpillIndex::foreign_fsyncs().load() == foreign0, "index: restart: still no foreign fsync");
+}
+
 }  // namespace
 
 int main() {
   try {
     test_shift(false);
     test_shift(true);
+    test_index_offthread();
     bool covered = false;
     for (int attempt = 0; attempt < 3 && !covered; ++attempt) covered = test_soak(attempt);
     expect(covered, "soak: preemptions, Tier-2 reloads and the RAM prefix cache all happened in one run (up to 3 runs)");
