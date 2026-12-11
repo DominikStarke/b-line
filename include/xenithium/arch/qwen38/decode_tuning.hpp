@@ -56,4 +56,24 @@ inline constexpr int kPairNormMaxRowsTp4 = 16;
 inline constexpr int kPairNormMaxRowsTp2 = 32;
 inline constexpr int hc_pair_norm_max_rows(int cards) { return cards == 4 ? kPairNormMaxRowsTp4 : kPairNormMaxRowsTp2; }
 
+
+// Slots per copy. 16 on one or two cards (the shipped limit), 64 on four cards. XEN_SLOTS_WIDE=1 (opt-in, default off)
+// lets one and two cards take up to 32: a step holds at most kStepRows32 rows and every running stream needs one, so 32
+// is the most that can run at once there; the step budget must then be 32 rows (--step-rows 32).
+inline constexpr int kSlotsMaxNarrow = kernels::kSegs16;
+inline constexpr int kSlotsMaxWideTp12 = kernels::kStepRows32;
+inline constexpr int slots_max_for(int cards, bool wide) {
+  return cards == 4 ? kernels::kMaxSegs : wide ? kSlotsMaxWideTp12 : kSlotsMaxNarrow;
+}
+// Empty string = fine; else why `slots` cannot run with `step_rows` (the resolved --step-rows, 16 when unset) on `cards`.
+inline std::string slots_problem(int slots, int cards, int step_rows, bool wide) {
+  const int hi = slots_max_for(cards, wide);
+  if (slots < 1 || slots > hi)
+    return "slots 1.." + std::to_string(hi) + " on " + std::to_string(cards) + " card(s)" +
+           (cards != 4 && !wide ? " (XEN_SLOTS_WIDE=1 allows up to 32 on one or two cards, with --step-rows 32)" : "");
+  if (cards != 4 && slots > kernels::kStepRows16 && step_rows < kernels::kStepRows32)
+    return "more than 16 slots need 32-row steps on one or two cards: --step-rows 32 (XEN_STEP_ROWS=32); a 16-row step runs 16 streams at most";
+  return "";
+}
+
 }  // namespace xenithium::arch::qwen38

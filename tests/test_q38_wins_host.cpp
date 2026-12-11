@@ -375,9 +375,29 @@ void test_start_server_script() {
   expect(bad_ok, "start-server.sh: every invalid q38-wins env value rejected with exit 1");
 }
 
+void test_slots_wide() {
+  // XEN_SLOTS_WIDE: default limits unchanged (16 on one / two cards, 64 on four), 17..32 only with the flag + 32-row steps
+  expect(q38::slots_max_for(1, false) == 16 && q38::slots_max_for(2, false) == 16 && q38::slots_max_for(4, false) == 64, "slots: default limits 16 / 16 / 64");
+  expect(q38::slots_max_for(1, true) == 32 && q38::slots_max_for(2, true) == 32 && q38::slots_max_for(4, true) == 64, "slots: wide limits 32 / 32 / 64");
+  for (int cards : {1, 2}) {
+    for (int sl = 1; sl <= 16; ++sl) expect(q38::slots_problem(sl, cards, 16, false).empty(), "slots: 1..16 fine as before");
+    expect(!q38::slots_problem(17, cards, 32, false).empty() && !q38::slots_problem(24, cards, 32, false).empty(), "slots: 17+ refused without the flag");
+    expect(q38::slots_problem(24, cards, 32, true).empty() && q38::slots_problem(32, cards, 32, true).empty(), "slots: 24 and 32 pass with the flag and 32-row steps");
+    expect(!q38::slots_problem(33, cards, 32, true).empty() && !q38::slots_problem(64, cards, 32, true).empty(), "slots: 33+ refused on one / two cards");
+    expect(!q38::slots_problem(24, cards, 16, true).empty() && !q38::slots_problem(17, cards, 0, true).empty(), "slots: 17+ with 16-row steps refused");
+    expect(q38::slots_problem(16, cards, 16, true).empty(), "slots: 16 with 16-row steps still fine under the flag");
+  }
+  expect(q38::slots_problem(64, 4, 64, false).empty() && !q38::slots_problem(65, 4, 64, false).empty(), "slots: four cards 1..64 unchanged");
+  expect(!q38::slots_problem(0, 1, 32, true).empty(), "slots: 0 refused");
+  bool thrown = false;
+  try { (void)q38::parse_dec_flag("XEN_SLOTS_WIDE", "yes"); } catch (const std::invalid_argument &) { thrown = true; }
+  expect(thrown && q38::parse_dec_flag("XEN_SLOTS_WIDE", "1") && !q38::parse_dec_flag("XEN_SLOTS_WIDE", nullptr), "slots: XEN_SLOTS_WIDE parses 0 / 1 strictly");
+}
+
 }  // namespace
 
 int main() {
+  test_slots_wide();
   test_moe_wire_ref();
   test_decode_tuning();
   test_cli_options();

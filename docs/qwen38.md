@@ -287,6 +287,7 @@ Every additional B-Line engine optimization on this branch is opt-in so default 
 | Switch | Effect | Verification gate |
 |---|---|---|
 | `--step-rows 128` / `XEN_STEP_ROWS=128` | Raises TP4 decode step capacity from 64 to 128 rows for high-concurrency batches (extra scratch VRAM printed at load). | `scripts/gate-rows128.sh` |
+| `XEN_SLOTS_WIDE=1` (with `XEN_SLOTS` 17..32 and `--step-rows 32`) | One or two cards may run 17-32 slots (default 16; a 16-row step runs 16 streams at most, so 32-row steps are required). Four cards already take 64. At 17+ streams a 32-row step carries no drafts (plain decode). Not card-tested yet. | `test_q38_wins_host` (limits), card plan in the c565 notes |
 | `--decode-wire bf16`, `--decode-moe-wire bf16`, `XEN_DFLASH_WIRE_BF16=1`, `XEN_HC_PAIR_NORM=1`, `--q38-drafter-int4`, `XEN_DEC_OWNER_MIN_ROWS`, `XEN_DEC_SKIP_FINAL_RES_SHARE` | Opt-in TP4 decode bandwidth / kernel optimizations (`q38-wins`). | `scripts/gate-q38-wins.sh` |
 | `XEN_P2P_MODE=topo`, `XEN_P2P_TOPO_RC=1`, `XEN_HOST_SMALL_MAIL=1`, `XEN_HOST_PLE_OVERLAP=1`, `XEN_HOST_FLAG_WAIT=1`, `XEN_HOST_BATCH_COPY=1`, `XEN_SPIN_BACKOFF=N` | Dual-RC / host-staged latency optimizations (zero cross-RC peer BAR writes). | [docs/transport.md](transport.md), `test_wire`, `test_moe` |
 | `XEN_PF_DFLASH_CTX=0..3`, `XEN_VERIFY_FETCH=1`, `XEN_PF_LANES_MAX=N`, `XEN_PF_COALESCE_MS`/`MIN`, `XEN_QWEN38_PF_MERGE=1`, `XEN_QWEN38_PF_FUSED=1`, `XEN_QWEN38_PF_FUSED_OWNER=1` | Prefill latency and multi-lane batching controls. | `test_pf_merge_host`, GPU parity probes |

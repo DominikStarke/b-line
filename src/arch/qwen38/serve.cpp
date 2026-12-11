@@ -15,6 +15,7 @@
 
 #include "xenithium/arch/common/drafter_archs.hpp"
 #include "xenithium/arch/common/vision.hpp"
+#include "xenithium/arch/qwen38/decode_tuning.hpp"
 #include "xenithium/arch/qwen38/model.hpp"
 #include "xenithium/arch/qwen38/step_model.hpp"
 #include "xenithium/arch/qwen38/step_vram.hpp"
@@ -299,6 +300,10 @@ class Backend final : public serve::Backend {
       throw serve::OptionError("--mtp-depth takes 1.." + std::to_string(StepModelAdapter::kDepth) + " (the MTP depth of one decoding sequence)");
     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
     const auto cards = serve::cards_for(*loader_, o_.tp, o_.card, "qwen38", true, true);  // TP2 + EP2, TP1 or TP4
+    if (o_.slots > kernels::kSegs16) {  // more than 16 slots: the cards' limit and the step budget, before anything loads
+      const std::string why = slots_problem(o_.slots, o_.tp, step_rows_of(o_), parse_dec_flag("XEN_SLOTS_WIDE", std::getenv("XEN_SLOTS_WIDE")));
+      if (!why.empty()) throw serve::OptionError(why);
+    }
     const ModelOptions mo = model_options(o_, cfg);
     // queue profiling only for XEN_PF_PROFILE (its phase splits read event times)
     fab_ = std::make_unique<Fabric>(*loader_, cards, util::env_flag("XEN_PF_PROFILE"));
