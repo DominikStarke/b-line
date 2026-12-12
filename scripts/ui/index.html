@@ -318,6 +318,68 @@ pre.snippet-body {
   white-space: pre;
 }
 
+/* ---- metrics tab: live charts, plain SVG drawn by this page (no library) ---- */
+/* Series colours: the 8 categorical slots of the dataviz reference palette in its fixed order (assigned in order,
+   never cycled, never generated), each theme its own steps, checked with the palette validator against this page's
+   chart surfaces (light #ffffff, dark #161b22). Lines and dots wear them; text never does (it stays in --text / --dim /
+   --faint). A 9th series folds into "other". */
+:root {
+  --mx-s1: #338ced; --mx-s2: #e76624; --mx-s3: #00a888; --mx-s4: #d28e05;
+  --mx-s5: #e24d8b; --mx-s6: #0aac23; --mx-s7: #9887ef; --mx-s8: #eb6263;
+}
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    --mx-s1: #257de0; --mx-s2: #f47230; --mx-s3: #00b894; --mx-s4: #f2a600;
+    --mx-s5: #ee7fac; --mx-s6: #008a17; --mx-s7: #6a4ce2; --mx-s8: #ec4647;
+  }
+}
+[data-theme="light"] {
+  --mx-s1: #257de0; --mx-s2: #f47230; --mx-s3: #00b894; --mx-s4: #f2a600;
+  --mx-s5: #ee7fac; --mx-s6: #008a17; --mx-s7: #6a4ce2; --mx-s8: #ec4647;
+}
+.mx-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(440px, 1fr)); gap: var(--gap); margin-top: 18px; }
+.mx-chart { display: flex; flex-direction: column; gap: 6px; min-width: 0; margin: 0; }
+.mx-chart h3 { margin: 0; font-size: 14px; }
+.mx-sub { font-size: 12px; color: var(--dim); margin: 0; }
+.mx-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--dim); min-height: 18px; }
+.mx-key { display: inline-flex; align-items: center; gap: 6px; }
+.mx-sw { display: inline-block; width: 14px; height: 0; border-top: 2px solid var(--text); border-radius: 1px; }
+.mx-plot { position: relative; width: 100%; }
+.mx-plot svg { display: block; width: 100%; overflow: visible; }
+.mx-plot svg:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.mx-chart.stale .mx-plot { opacity: .55; }
+.mx-gridline { stroke: var(--line-soft); stroke-width: 1; shape-rendering: crispEdges; }
+.mx-baseline { stroke: var(--line); stroke-width: 1; shape-rendering: crispEdges; }
+.mx-tick { fill: var(--faint); font-size: 11px; font-family: var(--sans); font-variant-numeric: tabular-nums; }
+.mx-endval { fill: var(--dim); font-size: 11px; font-family: var(--sans); font-variant-numeric: tabular-nums; }
+.mx-note { fill: var(--faint); font-size: 12px; font-family: var(--sans); }
+.mx-line { fill: none; stroke: var(--text); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.mx-dot { fill: var(--text); stroke: var(--panel); stroke-width: 2; }
+.mx-ref { stroke: var(--dim); stroke-width: 1.5; stroke-dasharray: 6 4; }
+.mx-reflabel { fill: var(--dim); font-size: 11px; font-family: var(--sans); }
+.mx-cross { stroke: var(--faint); stroke-width: 1; shape-rendering: crispEdges; }
+.mx-hit { fill: transparent; cursor: crosshair; }
+.mx-line.c1 { stroke: var(--mx-s1); } .mx-dot.c1 { fill: var(--mx-s1); } .mx-sw.c1 { border-top-color: var(--mx-s1); }
+.mx-line.c2 { stroke: var(--mx-s2); } .mx-dot.c2 { fill: var(--mx-s2); } .mx-sw.c2 { border-top-color: var(--mx-s2); }
+.mx-line.c3 { stroke: var(--mx-s3); } .mx-dot.c3 { fill: var(--mx-s3); } .mx-sw.c3 { border-top-color: var(--mx-s3); }
+.mx-line.c4 { stroke: var(--mx-s4); } .mx-dot.c4 { fill: var(--mx-s4); } .mx-sw.c4 { border-top-color: var(--mx-s4); }
+.mx-line.c5 { stroke: var(--mx-s5); } .mx-dot.c5 { fill: var(--mx-s5); } .mx-sw.c5 { border-top-color: var(--mx-s5); }
+.mx-line.c6 { stroke: var(--mx-s6); } .mx-dot.c6 { fill: var(--mx-s6); } .mx-sw.c6 { border-top-color: var(--mx-s6); }
+.mx-line.c7 { stroke: var(--mx-s7); } .mx-dot.c7 { fill: var(--mx-s7); } .mx-sw.c7 { border-top-color: var(--mx-s7); }
+.mx-line.c8 { stroke: var(--mx-s8); } .mx-dot.c8 { fill: var(--mx-s8); } .mx-sw.c8 { border-top-color: var(--mx-s8); }
+.mx-tip {
+  position: absolute; top: 4px; left: 0; z-index: 3; pointer-events: none;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow);
+  padding: 7px 10px; font-size: 12px; min-width: 130px;
+}
+.mx-tip .mx-when { color: var(--faint); margin-bottom: 4px; white-space: nowrap; }
+.mx-tip .mx-row { display: flex; align-items: center; gap: 7px; white-space: nowrap; }
+.mx-tip .mx-row b { color: var(--text); font-weight: 650; font-variant-numeric: tabular-nums; }
+.mx-tip .mx-row span { color: var(--dim); }
+details.mx-table > summary { cursor: pointer; font-size: 12px; color: var(--dim); }
+details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
+.mx-scroll { overflow-x: auto; max-width: 100%; }
+
 /* ---- footer ---- */
 .app-footer {
   padding: 14px 16px 20px;
@@ -347,6 +409,7 @@ pre.snippet-body {
   .composer-row textarea { flex: 1 1 auto; }
   .composer-row button { width: 100%; }
   .card-grid { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+  .mx-grid { grid-template-columns: 1fr; }
   .msg-body { font-size: 15px; }
   /* long snippet lines wrap on phones instead of hiding past the edge
      (class selector so it outranks the base pre.snippet-body {white-space:pre}) */
@@ -393,6 +456,7 @@ pre.snippet-body {
     <nav class="tabs" role="tablist" aria-label="B-Line sections">
       <button type="button" role="tab" id="tab-chat" aria-controls="panel-chat" aria-selected="true">Chat</button>
       <button type="button" role="tab" id="tab-status" aria-controls="panel-status" aria-selected="false">Status</button>
+      <button type="button" role="tab" id="tab-metrics" aria-controls="panel-metrics" aria-selected="false">Metrics</button>
       <button type="button" role="tab" id="tab-setup" aria-controls="panel-setup" aria-selected="false">Setup</button>
       <button type="button" role="tab" id="tab-models" aria-controls="panel-models" aria-selected="false">Models</button>
       <button type="button" role="tab" id="tab-bench" aria-controls="panel-bench" aria-selected="false">Benchmark</button>
@@ -437,6 +501,25 @@ pre.snippet-body {
       <div class="section-space card">
         <h2>GPU hardware</h2>
         <div class="card-grid" id="gpu-cards"></div>
+      </div>
+    </section>
+
+    <!-- Metrics panel -->
+    <section id="panel-metrics" role="tabpanel" aria-labelledby="tab-metrics" tabindex="0" hidden>
+      <div class="card">
+        <h2>Live metrics</h2>
+        <p class="muted">
+          The last 10 minutes, one reading every 2 s, from <span class="mono">GET /ui/api/metrics</span> (read-only): the
+          copies' own <span class="mono">/metrics</span> and the cards' sensors. The server takes readings only while this
+          tab is open (it stops 30 s after the last look), and the charts pause while the tab is hidden.
+        </p>
+        <div class="card-grid" id="mx-tiles"></div>
+        <p class="msg-line" id="mx-msg" role="status" aria-live="polite"></p>
+      </div>
+      <div class="mx-grid" id="mx-charts"></div>
+      <div class="card section-space">
+        <h2>Cards now</h2>
+        <div id="mx-cards" class="mx-scroll"><p class="muted">Not loaded yet.</p></div>
       </div>
     </section>
 
@@ -529,6 +612,7 @@ pre.snippet-body {
   var END_PICKER = "/ui/api/models";
   var END_HEALTH = "/health";
   var END_BENCH = "/ui/api/bench";
+  var END_METRICS = "/ui/api/metrics";
   var BENCH_POLL_MS = 3000;    /* while a benchmark runs and the tab is visible */
   var POLL_MS = 2000;          /* §2.6: /ui/api/status polled every 2 s */
   var MAX_HISTORY = 40;        /* messages kept in the conversation sent to the model */
@@ -712,6 +796,7 @@ pre.snippet-body {
         startPolling();
         checkStatusOnce();
         refreshModels();
+        mxStart();
       });
     }).catch(function () {
       setHealth(false, "endpoint unreachable");
@@ -739,6 +824,7 @@ pre.snippet-body {
   function lockDown() {
     stopStream(true);
     stopPolling();
+    resetMetrics();
     wipeKey();
     state.authed = false;
     state.models = [];
@@ -1759,8 +1845,627 @@ pre.snippet-body {
     renderBench();
   }
 
+  /* ------------------------------------- Metrics tab ----------------------------------
+     GET /ui/api/metrics (Bearer, read-only): {instance, interval_s, window_s, capacity, seq, sampling, cards[], samples[]}
+     with samples[i] = {seq, t, wall, gap, port_waiting, copies[], cards[]}. The page asks for ?since=<its newest seq>
+     every 2 s while this panel is shown and the browser tab is visible, and stops asking otherwise (the server then
+     stops sampling by itself). Charts are plain SVG built with createElementNS; every label, legend, tooltip and table
+     cell is set with textContent. One y-axis per chart; series colours by entity in the palette's fixed order. */
+  var SVG_NS = "http://www.w3.org/2000/svg";   /* the SVG namespace name, an identifier: nothing is fetched from it */
+  var MX_POLL_MS = 2000;
+  var MX_SLOTS = 8;            /* the palette's categorical slots; a 9th series folds into "other" */
+  var MX_PLOT_H = 160;         /* plot height, px; the x-axis band is added below it */
+  var MX_AXIS_H = 24;
+  var MX_PAD_TOP = 10;
+  var MX_LEFT = 48;
+  var MX_RIGHT = 46;
+  var mx = { samples: [], instance: null, seq: 0, window: 600, interval: 2, capacity: 300, cards: [],
+             sampling: false, timer: null, loading: false, stale: false, slots: {}, nextSlot: {}, charts: [],
+             hover: null, resizeTimer: null };
+
+  function svgEl(tag, cls, attrs) {
+    var n = document.createElementNS(SVG_NS, tag);
+    if (cls) { n.setAttribute("class", cls); }
+    var k;
+    for (k in attrs) { if (Object.prototype.hasOwnProperty.call(attrs, k)) { n.setAttribute(k, String(attrs[k])); } }
+    return n;
+  }
+  function isNum(v) { return typeof v === "number" && isFinite(v); }
+  function groupDigits(v, digits) {
+    var s = Math.abs(v).toFixed(digits || 0);
+    var parts = s.split(".");
+    parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+    return (v < 0 ? "-" : "") + parts.join(".");
+  }
+  function mxFmt(v, digits) {
+    if (!isNum(v)) { return "n/a"; }
+    if (Math.abs(v) >= 1e6) { return (v / 1e6).toFixed(1) + "M"; }
+    return groupDigits(v, digits);
+  }
+  function mxTick(v, step, top) {
+    if (top >= 10000) { return v === 0 ? "0" : (v >= 1e6 ? (v / 1e6) + "M" : (v / 1000) + "K"); }
+    var d = step >= 1 ? 0 : (step >= 0.1 ? 1 : 2);
+    return groupDigits(v, d);
+  }
+  function niceStep(raw) {
+    if (!(raw > 0)) { return 1; }
+    var p = Math.pow(10, Math.floor(Math.log(raw) / Math.LN10));
+    var f = raw / p;
+    return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10) * p;
+  }
+  function clockOf(wall) {
+    if (!isNum(wall)) { return ""; }
+    return new Date(wall * 1000).toTimeString().slice(0, 8);
+  }
+
+  /* colour slot per entity, kept for the page's life: a copy or a card keeps its colour whatever else comes or goes */
+  function mxSlot(kind, id) {
+    var key = kind + ":" + id;
+    if (mx.slots[key] === undefined) {
+      mx.nextSlot[kind] = (mx.nextSlot[kind] || 0) + 1;
+      mx.slots[key] = mx.nextSlot[kind];
+    }
+    return mx.slots[key];
+  }
+
+  /* ---- series from the samples (one value or null per sample, aligned with mx.samples) ---- */
+  function mxCopyNames() {
+    var names = [], seen = {}, i, j, cs;
+    for (i = 0; i < mx.samples.length; i += 1) {
+      cs = Array.isArray(mx.samples[i].copies) ? mx.samples[i].copies : [];
+      for (j = 0; j < cs.length; j += 1) {
+        if (cs[j] && typeof cs[j].name === "string" && !seen[cs[j].name]) { seen[cs[j].name] = true; names.push(cs[j].name); }
+      }
+    }
+    return names;
+  }
+  function mxCardIds() {
+    var ids = [], seen = {}, i, j, cs;
+    for (i = 0; i < mx.samples.length; i += 1) {
+      cs = Array.isArray(mx.samples[i].cards) ? mx.samples[i].cards : [];
+      for (j = 0; j < cs.length; j += 1) {
+        if (cs[j] && isNum(cs[j].card) && !seen[cs[j].card]) { seen[cs[j].card] = true; ids.push(cs[j].card); }
+      }
+    }
+    return ids.sort(function (a, b) { return a - b; });
+  }
+  function mxFind(list, key, id) {
+    var i;
+    if (!Array.isArray(list)) { return null; }
+    for (i = 0; i < list.length; i += 1) { if (list[i] && list[i][key] === id) { return list[i]; } }
+    return null;
+  }
+  function mxField(s, kind, id, field) {
+    var e = kind === "copy" ? mxFind(s.copies, "name", id) : mxFind(s.cards, "card", id);
+    return (e && isNum(e[field])) ? e[field] : null;
+  }
+  function mxSum(s, field) {
+    var cs = Array.isArray(s.copies) ? s.copies : [], tot = 0, any = false, i;
+    for (i = 0; i < cs.length; i += 1) { if (cs[i] && isNum(cs[i][field])) { tot += cs[i][field]; any = true; } }
+    return any ? tot : null;
+  }
+  function mxSeries(id, label, slot, fn) {
+    var vals = [], i;
+    for (i = 0; i < mx.samples.length; i += 1) { vals.push(fn(mx.samples[i])); }
+    return { id: id, label: label, slot: slot, vals: vals };
+  }
+  /* one series per entity (a copy or a card) in its own colour; past 8 entities the 8th line is "other N" (their sum or
+     mean): a 9th colour is never generated or reused */
+  function mxEntitySeries(kind, ids, field, fold, label) {
+    var out = [], i, rest;
+    for (i = 0; i < ids.length; i += 1) {
+      (function (id) {
+        out.push(mxSeries(kind + ":" + id, label(id), mxSlot(kind, id), function (s) { return mxField(s, kind, id, field); }));
+      }(ids[i]));
+    }
+    if (out.length > MX_SLOTS) {
+      rest = ids.slice(MX_SLOTS - 1);
+      out = out.slice(0, MX_SLOTS - 1);
+      out.push(mxSeries(kind + ":other", "other " + rest.length + " (" + fold + ")", MX_SLOTS, function (s) {
+        var tot = 0, n = 0, j, v;
+        for (j = 0; j < rest.length; j += 1) { v = mxField(s, kind, rest[j], field); if (v !== null) { tot += v; n += 1; } }
+        return n ? (fold === "sum" ? tot : tot / n) : null;
+      }));
+    }
+    return out;
+  }
+  /* per-copy series; with several copies, an "all copies" line in the ink colour first when agg is given */
+  function mxCopySeries(field, agg, oneLabel, fold) {
+    var names = mxCopyNames();
+    if (names.length <= 1) {
+      return [mxSeries("copy", oneLabel, 1, function (s) { return names.length ? mxField(s, "copy", names[0], field) : null; })];
+    }
+    var out = agg ? [mxSeries("all", "all copies", 0, agg)] : [];
+    return out.concat(mxEntitySeries("copy", names, field, fold || "mean", function (n) { return n; }));
+  }
+  function mxCardSeries(field, fold) {
+    return mxEntitySeries("card", mxCardIds(), field, fold, function (c) { return "card " + c; });
+  }
+  /* a counter shown as events since the window's first sample: increases summed, a drop (the copy restarted) counts
+     its new value, a missing reading adds nothing */
+  function mxCumulative(name, field) {
+    var vals = [], tot = null, prev = null, i, v;
+    for (i = 0; i < mx.samples.length; i += 1) {
+      v = mxField(mx.samples[i], "copy", name, field);
+      if (v !== null) {
+        if (tot === null) { tot = 0; } else if (prev !== null) { tot += (v >= prev ? v - prev : v); }
+        prev = v;
+      }
+      vals.push(tot);
+    }
+    return vals;
+  }
+  function mxEventSeries(field, label, slot) {
+    var names = mxCopyNames(), per = [], vals = [], i, j, tot, any;
+    for (j = 0; j < names.length; j += 1) { per.push(mxCumulative(names[j], field)); }
+    for (i = 0; i < mx.samples.length; i += 1) {
+      tot = 0; any = false;
+      for (j = 0; j < per.length; j += 1) { if (per[j][i] !== null) { tot += per[j][i]; any = true; } }
+      vals.push(any ? tot : null);
+    }
+    return { id: field, label: label, slot: slot, vals: vals };
+  }
+
+  var MX_CHARTS = [
+    { id: "tps", title: "Decode speed, all requests (tok/s)", unit: "tok/s", digits: 1,
+      sub: "Tokens generated per second by all requests together.",
+      series: function () {
+        return mxCopySeries("tps", function (s) { return mxSum(s, "tps"); }, "all requests", "sum");
+      } },
+    { id: "perreq", title: "Speed per request (tok/s)", unit: "tok/s", digits: 1,
+      sub: "Decode speed over the requests running; empty while none runs.",
+      series: function () {
+        return mxCopySeries("per_request_tps", function (s) {
+          var t = mxSum(s, "tps"), r = mxSum(s, "running");
+          return (t !== null && r) ? t / r : null;
+        }, "per request");
+      } },
+    { id: "req", title: "Requests", unit: "requests", digits: 0,
+      sub: "Running, waiting in the server for a slot, and held at this port when every slot is taken.",
+      series: function () {
+        return [mxSeries("running", "running", 1, function (s) { return mxSum(s, "running"); }),
+                mxSeries("waiting", "waiting in the server", 2, function (s) { return mxSum(s, "waiting"); }),
+                mxSeries("port", "waiting at this port", 3, function (s) { return isNum(s.port_waiting) ? s.port_waiting : null; })];
+      } },
+    { id: "kv", title: "KV cache in use (%)", unit: "%", digits: 1, fixed: [0, 100],
+      sub: "Share of the KV pool held by requests (and parked prefix-cache sequences).",
+      series: function () { return mxCopySeries("kv_used_pct", null, "KV pool"); } },
+    { id: "steps", title: "Engine steps per second", unit: "steps/s", digits: 0,
+      sub: "Decode steps the engine runs; a dip with requests running is a stall.",
+      series: function () { return mxCopySeries("steps_ps", null, "engine steps"); } },
+    { id: "tpstep", title: "Tokens per step, with the drafter", unit: "tokens", digits: 2,
+      sub: "1 + accepted draft tokens per speculative step (as xenithium-bench reports it); empty without a drafter or when idle.",
+      series: function () { return mxCopySeries("tok_per_step", null, "tokens per step"); } },
+    { id: "power", title: "Card power (W)", unit: "W", digits: 0, ref: "cap",
+      sub: "Board power of each card, from its energy counter over the last interval.",
+      series: function () { return mxCardSeries("power_w", "sum"); } },
+    { id: "busy", title: "Cards busy (%)", unit: "%", digits: 0, fixed: [0, 100],
+      sub: "Share of each interval the card's GT was out of its idle state (the xe driver's idle counter).",
+      series: function () { return mxCardSeries("busy_pct", "mean"); } },
+    { id: "events", title: "Spill and preemption events", unit: "events", digits: 0,
+      sub: "Counted since the start of the window: Tier-2 spill saves and restores, index moves, preemptions.",
+      series: function () {
+        return [mxEventSeries("spill_saves", "spill saves", 1), mxEventSeries("spill_restores", "spill restores", 2),
+                mxEventSeries("spill_index_moved", "index moved", 3), mxEventSeries("preemptions", "preemptions", 4)];
+      } }
+  ];
+
+  /* ---- drawing ---- */
+  function mxBuildCharts() {
+    var host = $("mx-charts");
+    if (!host || mx.charts.length) { return; }
+    var i, def, fig, head, plot, svg, tip, legend, det, tableWrap;
+    for (i = 0; i < MX_CHARTS.length; i += 1) {
+      def = MX_CHARTS[i];
+      fig = el("figure", "card mx-chart");
+      head = el("h3", null, def.title);
+      fig.appendChild(head);
+      fig.appendChild(el("p", "mx-sub", def.sub));
+      legend = el("div", "mx-legend");
+      fig.appendChild(legend);
+      plot = el("div", "mx-plot");
+      svg = svgEl("svg", null, { role: "img", tabindex: "0", "aria-label": def.title + " chart. Arrow keys read the values." });
+      tip = el("div", "mx-tip");
+      tip.setAttribute("hidden", "");
+      tip.setAttribute("aria-live", "polite");
+      plot.appendChild(svg);
+      plot.appendChild(tip);
+      fig.appendChild(plot);
+      det = el("details", "mx-table");
+      det.appendChild(el("summary", null, "Table"));
+      tableWrap = el("div", "mx-scroll");
+      det.appendChild(tableWrap);
+      fig.appendChild(det);
+      host.appendChild(fig);
+      mx.charts.push({ def: def, fig: fig, legend: legend, plot: plot, svg: svg, tip: tip, det: det, tableWrap: tableWrap,
+                       series: [], x0: 0, xs: [], ys: [], geo: null, index: -1 });
+      (function (ch) {
+        svg.addEventListener("pointermove", function (ev) { mxPointer(ch, ev); });
+        svg.addEventListener("pointerleave", function () { mxHide(ch); });
+        svg.addEventListener("focus", function () { mxShowAt(ch, mx.samples.length - 1); });
+        svg.addEventListener("blur", function () { mxHide(ch); });
+        svg.addEventListener("keydown", function (ev) { mxKey(ch, ev); });
+        det.addEventListener("toggle", function () { if (det.open) { mxTable(ch); } });
+      }(mx.charts[mx.charts.length - 1]));
+    }
+  }
+
+  function mxDrawChart(ch) {
+    var def = ch.def, svg = ch.svg, n = mx.samples.length;
+    var W = Math.max(280, Math.round(ch.plot.clientWidth || 480));
+    var H = MX_PAD_TOP + MX_PLOT_H + MX_AXIS_H;
+    var pw = W - MX_LEFT - MX_RIGHT, top = MX_PAD_TOP, bottom = MX_PAD_TOP + MX_PLOT_H;
+    clearNode(svg);
+    svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+    svg.setAttribute("height", String(H));
+    ch.series = n ? def.series() : [];
+    var last = n ? mx.samples[n - 1] : null;
+    var tEnd = last ? last.t : 0, tStart = tEnd - mx.window;
+    var i, j, s, v, max = 0;
+    for (i = 0; i < ch.series.length; i += 1) {
+      for (j = 0; j < n; j += 1) { v = ch.series[i].vals[j]; if (v !== null && v > max) { max = v; } }
+    }
+    var refVal = null, refText = "";
+    if (def.ref === "cap" && mx.cards.length) {
+      var caps = {}, capList = [];
+      for (i = 0; i < mx.cards.length; i += 1) {
+        v = mx.cards[i] ? mx.cards[i].cap_w : null;
+        if (isNum(v) && !caps[v]) { caps[v] = true; capList.push(v); }
+      }
+      if (capList.length === 1) { refVal = capList[0]; refText = "limit " + groupDigits(refVal, 0) + " W"; }
+    }
+    var lo = 0, hi, step;
+    if (def.fixed) { hi = def.fixed[1]; step = 25; } else {
+      hi = Math.max(max, refVal || 0);
+      step = niceStep((hi > 0 ? hi * 1.08 : 1) / 4);
+      hi = Math.max(step, Math.ceil((hi > 0 ? hi * 1.04 : 1) / step) * step);
+    }
+    function X(t) { return MX_LEFT + (t - tStart) / mx.window * pw; }
+    function Y(val) { return bottom - (Math.max(lo, Math.min(hi, val)) - lo) / (hi - lo) * MX_PLOT_H; }
+    ch.geo = { X: X, Y: Y, top: top, bottom: bottom, W: W, pw: pw, hi: hi, step: step };
+    /* grid and y ticks: hairlines, solid, one shade off the surface */
+    var gy, txt;
+    for (v = lo; v <= hi + 1e-9; v += step) {
+      gy = Math.round(Y(v)) + 0.5;
+      svg.appendChild(svgEl("line", v === lo ? "mx-baseline" : "mx-gridline", { x1: MX_LEFT, x2: MX_LEFT + pw, y1: gy, y2: gy }));
+      txt = svgEl("text", "mx-tick", { x: MX_LEFT - 6, y: gy + 4, "text-anchor": "end" });
+      txt.textContent = mxTick(v, step, hi);
+      svg.appendChild(txt);
+    }
+    /* x ticks: minutes before the newest sample, as many as fit without touching (about 64 px each) */
+    var mins = Math.max(1, Math.round(mx.window / 60)), steps = [1, 2, 5, 10, 15, 30, 60], tickEvery = mins, m, tx;
+    for (m = 0; m < steps.length; m += 1) { if (mins / steps[m] + 1 <= Math.max(2, Math.floor(pw / 64))) { tickEvery = steps[m]; break; } }
+    for (m = 0; m <= mins; m += tickEvery) {
+      tx = X(tEnd - m * 60);
+      txt = svgEl("text", "mx-tick", { x: tx, y: bottom + 16, "text-anchor": m === 0 ? "end" : (m === mins ? "start" : "middle") });
+      txt.textContent = m === 0 ? "now" : "-" + m + " min";
+      svg.appendChild(txt);
+    }
+    if (refVal !== null) {
+      var ry = Math.round(Y(refVal)) + 0.5;
+      svg.appendChild(svgEl("line", "mx-ref", { x1: MX_LEFT, x2: MX_LEFT + pw, y1: ry, y2: ry }));
+      txt = svgEl("text", "mx-reflabel", { x: MX_LEFT + 4, y: ry - 5 });
+      txt.textContent = refText;
+      svg.appendChild(txt);
+    }
+    /* the lines: 2px, a pen-up at a missing value or a sampling pause */
+    var d, pts, ends = [];
+    for (i = 0; i < ch.series.length; i += 1) {
+      s = ch.series[i];
+      d = ""; pts = 0;
+      for (j = 0; j < n; j += 1) {
+        v = s.vals[j];
+        if (v === null || (mx.samples[j].gap && j > 0)) { if (pts === 1) { d += " l0 0"; } pts = 0; }
+        if (v === null) { continue; }
+        d += (pts === 0 ? " M" : " L") + X(mx.samples[j].t).toFixed(1) + " " + Y(v).toFixed(1);
+        pts += 1;
+      }
+      if (pts === 1) { d += " l0 0"; }
+      if (d) { svg.appendChild(svgEl("path", "mx-line c" + s.slot, { d: d })); }
+      v = n ? s.vals[n - 1] : null;
+      if (v !== null) { ends.push({ s: s, y: Y(v), v: v }); }
+    }
+    /* end dots (r 4, a 2px surface ring) and, for up to 4 series, the newest value beside them unless they collide */
+    var labels = ch.series.length <= 4, k;
+    ends.sort(function (a, b) { return a.y - b.y; });
+    for (k = 1; k < ends.length; k += 1) { if (ends[k].y - ends[k - 1].y < 13) { labels = false; } }
+    for (k = 0; k < ends.length; k += 1) {
+      svg.appendChild(svgEl("circle", "mx-dot c" + ends[k].s.slot, { cx: X(tEnd).toFixed(1), cy: ends[k].y.toFixed(1), r: 4 }));
+      if (labels) {
+        txt = svgEl("text", "mx-endval", { x: (X(tEnd) + 8).toFixed(1), y: (ends[k].y + 4).toFixed(1) });
+        txt.textContent = mxFmt(ends[k].v, def.digits);
+        svg.appendChild(txt);
+      }
+    }
+    if (!n || !ch.series.length || !ends.length && !mxAnyValue(ch.series)) {
+      txt = svgEl("text", "mx-note", { x: MX_LEFT + pw / 2, y: top + MX_PLOT_H / 2, "text-anchor": "middle" });
+      txt.textContent = !n ? "Waiting for the first readings ..." : (!ch.series.length ? "Not exposed on this machine" : "No values in this window");
+      svg.appendChild(txt);
+    }
+    /* the hover layer: a crosshair that snaps to the nearest sample, and the hit area (the whole plot) */
+    ch.cross = svgEl("line", "mx-cross", { x1: 0, x2: 0, y1: top, y2: bottom, visibility: "hidden" });
+    svg.appendChild(ch.cross);
+    svg.appendChild(svgEl("rect", "mx-hit", { x: MX_LEFT, y: top, width: pw, height: MX_PLOT_H }));
+    mxLegend(ch);
+    if (ch.det.open) { mxTable(ch); }
+  }
+  function mxAnyValue(series) {
+    var i, j;
+    for (i = 0; i < series.length; i += 1) { for (j = 0; j < series[i].vals.length; j += 1) { if (series[i].vals[j] !== null) { return true; } } }
+    return false;
+  }
+  function mxLegend(ch) {
+    clearNode(ch.legend);
+    if (ch.series.length < 2) { return; }       /* one series: the title says what it is */
+    var i, key;
+    for (i = 0; i < ch.series.length; i += 1) {
+      key = el("span", "mx-key");
+      key.appendChild(el("span", "mx-sw c" + ch.series[i].slot));
+      key.appendChild(el("span", null, ch.series[i].label));
+      ch.legend.appendChild(key);
+    }
+  }
+  function mxTable(ch) {
+    clearNode(ch.tableWrap);
+    if (!ch.series.length) { ch.tableWrap.appendChild(el("p", "muted", "No values.")); return; }
+    var rows = [], i, j, v, mn, mxv, tot, cnt, now;
+    for (i = 0; i < ch.series.length; i += 1) {
+      mn = null; mxv = null; tot = 0; cnt = 0; now = null;
+      for (j = 0; j < ch.series[i].vals.length; j += 1) {
+        v = ch.series[i].vals[j];
+        if (v === null) { continue; }
+        mn = mn === null ? v : Math.min(mn, v); mxv = mxv === null ? v : Math.max(mxv, v); tot += v; cnt += 1; now = v;
+      }
+      rows.push([ch.series[i].label, mxFmt(now, ch.def.digits), mxFmt(mn, ch.def.digits),
+                 mxFmt(cnt ? tot / cnt : null, ch.def.digits), mxFmt(mxv, ch.def.digits)]);
+    }
+    ch.tableWrap.appendChild(benchTable("The window, in " + ch.def.unit, ["Series", "Now", "Lowest", "Mean", "Highest"], rows));
+  }
+
+  /* ---- hover / keyboard: one tooltip listing every series at the crosshair's sample ---- */
+  function mxNearest(t) {
+    var lo = 0, hi = mx.samples.length - 1, mid;
+    if (hi < 0) { return -1; }
+    while (hi - lo > 1) { mid = (lo + hi) >> 1; if (mx.samples[mid].t < t) { lo = mid; } else { hi = mid; } }
+    return Math.abs(mx.samples[lo].t - t) <= Math.abs(mx.samples[hi].t - t) ? lo : hi;
+  }
+  function mxPointer(ch, ev) {
+    if (!ch.geo || !mx.samples.length) { return; }
+    var r = ch.svg.getBoundingClientRect();
+    var scale = r.width ? ch.geo.W / r.width : 1;
+    var x = (ev.clientX - r.left) * scale;
+    var last = mx.samples[mx.samples.length - 1].t;
+    var t = last - mx.window + (x - MX_LEFT) / ch.geo.pw * mx.window;
+    mxShowAt(ch, mxNearest(t));
+  }
+  function mxKey(ch, ev) {
+    var n = mx.samples.length, i = ch.index < 0 ? n - 1 : ch.index;
+    if (ev.key === "ArrowLeft") { i -= 1; } else if (ev.key === "ArrowRight") { i += 1; }
+    else if (ev.key === "Home") { i = 0; } else if (ev.key === "End") { i = n - 1; }
+    else if (ev.key === "Escape") { mxHide(ch); return; } else { return; }
+    ev.preventDefault();
+    mxShowAt(ch, Math.max(0, Math.min(n - 1, i)));
+  }
+  function mxHide(ch) {
+    ch.index = -1;
+    if (mx.hover === ch) { mx.hover = null; }
+    if (ch.cross) { ch.cross.setAttribute("visibility", "hidden"); }
+    setHidden(ch.tip, true);
+  }
+  function mxShowAt(ch, i) {
+    if (!ch.geo || i < 0 || i >= mx.samples.length) { mxHide(ch); return; }
+    ch.index = i;
+    ch.seq = mx.samples[i].seq;
+    mx.hover = ch;
+    var s = mx.samples[i], x = ch.geo.X(s.t), k, row, v;
+    ch.cross.setAttribute("x1", x.toFixed(1));
+    ch.cross.setAttribute("x2", x.toFixed(1));
+    ch.cross.setAttribute("visibility", "visible");
+    clearNode(ch.tip);
+    var ago = mx.samples[mx.samples.length - 1].t - s.t;
+    ago = Math.round(ago);
+    ch.tip.appendChild(el("div", "mx-when", clockOf(s.wall) + " \u00b7 " + (ago < 1 ? "now" :
+      (ago >= 60 ? Math.floor(ago / 60) + " min " : "") + (ago % 60) + " s ago")));
+    for (k = 0; k < ch.series.length; k += 1) {
+      v = ch.series[k].vals[i];
+      row = el("div", "mx-row");
+      row.appendChild(el("span", "mx-sw c" + ch.series[k].slot));
+      row.appendChild(el("b", null, v === null ? "-" : mxFmt(v, ch.def.digits)));
+      row.appendChild(el("span", null, ch.series[k].label));
+      ch.tip.appendChild(row);
+    }
+    if (!ch.series.length) { ch.tip.appendChild(el("div", "mx-row", "no values")); }
+    setHidden(ch.tip, false);
+    var r = ch.svg.getBoundingClientRect(), scale = ch.geo.W ? (r.width || ch.geo.W) / ch.geo.W : 1;
+    var px = x * scale, tw = ch.tip.offsetWidth || 160, left = px + 12;
+    if (left + tw > (r.width || ch.geo.W)) { left = Math.max(0, px - 12 - tw); }
+    ch.tip.style.left = Math.round(left) + "px";
+  }
+
+  /* ---- the stat tiles and the cards table ---- */
+  function mxWindowDelta(field) {
+    var names = mxCopyNames(), tot = 0, any = false, j, vals, k;
+    for (j = 0; j < names.length; j += 1) {
+      vals = mxCumulative(names[j], field);
+      for (k = vals.length - 1; k >= 0; k -= 1) { if (vals[k] !== null) { tot += vals[k]; any = true; break; } }
+    }
+    return any ? tot : null;
+  }
+  function renderMxTiles() {
+    var wrap = $("mx-tiles");
+    if (!wrap) { return; }
+    clearNode(wrap);
+    var L = mx.samples.length ? mx.samples[mx.samples.length - 1] : null;
+    if (!L) { return; }
+    var tps = mxSum(L, "tps"), run = mxSum(L, "running"), slots = mxSum(L, "slots"), wait = mxSum(L, "waiting");
+    var used = mxSum(L, "kv_used_tokens"), pool = mxSum(L, "kv_pool_tokens");
+    var kv = (used !== null && pool) ? used / pool * 100 : null;
+    var cs = Array.isArray(L.copies) ? L.copies : [], wsum = 0, wn = 0, i;
+    for (i = 0; i < cs.length; i += 1) {
+      if (cs[i] && isNum(cs[i].tok_per_step) && isNum(cs[i].spec_steps_ps) && cs[i].spec_steps_ps > 0) {
+        wsum += cs[i].tok_per_step * cs[i].spec_steps_ps; wn += cs[i].spec_steps_ps;
+      }
+    }
+    var cards = Array.isArray(L.cards) ? L.cards : [], pw = 0, pn = 0, bs = 0, bn = 0;
+    for (i = 0; i < cards.length; i += 1) {
+      if (cards[i] && isNum(cards[i].power_w)) { pw += cards[i].power_w; pn += 1; }
+      if (cards[i] && isNum(cards[i].busy_pct)) { bs += cards[i].busy_pct; bn += 1; }
+    }
+    var waitAll = (wait !== null || isNum(L.port_waiting)) ? (wait || 0) + (isNum(L.port_waiting) ? L.port_waiting : 0) : null;
+    wrap.appendChild(statCard("Decode, all requests", mxFmt(tps, 1), "tok/s"));
+    wrap.appendChild(statCard("Per request", mxFmt((tps !== null && run) ? tps / run : null, 1), "tok/s"));
+    wrap.appendChild(statCard("Running", mxFmt(run, 0) + " / " + mxFmt(slots, 0), "requests / slots"));
+    wrap.appendChild(statCard("Waiting", mxFmt(waitAll, 0), "in the server + at this port"));
+    wrap.appendChild(statCard("KV cache", kv === null ? "n/a" : kv.toFixed(1) + "%", pool ? "of " + mxFmt(pool, 0) + " tokens" : ""));
+    wrap.appendChild(statCard("Engine steps", mxFmt(mxSum(L, "steps_ps"), 0), "per second"));
+    wrap.appendChild(statCard("Tokens per step", wn ? (wsum / wn).toFixed(2) : "n/a", "with the drafter"));
+    wrap.appendChild(statCard("Cards' power", pn ? mxFmt(pw, 0) : "n/a", pn ? "W over " + pn + (pn === 1 ? " card" : " cards") : "W"));
+    wrap.appendChild(statCard("Cards busy", bn ? (bs / bn).toFixed(0) + "%" : "n/a", bn ? "mean of " + bn + (bn === 1 ? " card" : " cards") : ""));
+    var counters = [["Spill saves", "spill_saves"], ["Spill restores", "spill_restores"],
+                    ["Spill index moved", "spill_index_moved"], ["Preemptions", "preemptions"]];
+    for (i = 0; i < counters.length; i += 1) {
+      var d = mxWindowDelta(counters[i][1]);
+      wrap.appendChild(statCard(counters[i][0], mxFmt(mxSum(L, counters[i][1]), 0),
+        d === null ? "since the copy started" : "since start, +" + mxFmt(d, 0) + " in the window"));
+    }
+  }
+  function renderMxCards() {
+    var wrap = $("mx-cards");
+    if (!wrap) { return; }
+    clearNode(wrap);
+    var L = mx.samples.length ? mx.samples[mx.samples.length - 1] : null;
+    var live = (L && Array.isArray(L.cards)) ? L.cards : [];
+    if (!mx.cards.length) {
+      wrap.appendChild(el("p", "muted", L ? "Card sensors not exposed here (no xe card under /sys/class/drm)." : "Not loaded yet."));
+      return;
+    }
+    var rows = [], i, c, g;
+    for (i = 0; i < mx.cards.length; i += 1) {
+      c = mx.cards[i] || {};
+      g = mxFind(live, "card", c.card) || {};
+      rows.push(["card " + (isNum(c.card) ? c.card : "?") + (c.bdf ? " \u00b7 " + String(c.bdf) : ""),
+                 mxFmt(g.power_w, 0) + (isNum(c.cap_w) ? " of " + mxFmt(c.cap_w, 0) : "") + " W",
+                 isNum(g.busy_pct) ? g.busy_pct.toFixed(0) + "%" : "n/a",
+                 mxFmt(g.freq_mhz, 0) + (isNum(c.max_freq_mhz) ? " of " + mxFmt(c.max_freq_mhz, 0) : "") + " MHz",
+                 isNum(g.temp_c) ? g.temp_c.toFixed(0) + " °C" : "n/a",
+                 isNum(g.vram_used_gib) ? g.vram_used_gib.toFixed(1) + (isNum(c.vram_total_gib) ? " of " + c.vram_total_gib.toFixed(1) : "") + " GiB" : "n/a"]);
+    }
+    wrap.appendChild(benchTable("Reading of " + clockOf(L ? L.wall : null), ["Card", "Power", "Busy", "Clock", "Package",
+      "VRAM (your programs)"], rows));
+    wrap.appendChild(el("p", "mx-sub", "Power from the board's energy counter; busy and clock from the xe driver's idle counter and " +
+      "act_freq; VRAM is what this user's programs hold on the card (kernel DRM fdinfo), others' are not visible without root."));
+  }
+  function renderMetrics() {
+    mxBuildCharts();
+    var i;
+    for (i = 0; i < mx.charts.length; i += 1) {
+      mx.charts[i].fig.className = "card mx-chart" + (mx.stale ? " stale" : "");
+      mxDrawChart(mx.charts[i]);
+    }
+    if (mx.hover) {                        /* keep the tooltip on the same sample as new ones arrive */
+      var ch = mx.hover, j;
+      for (j = mx.samples.length - 1; j >= 0 && mx.samples[j].seq !== ch.seq; j -= 1) { /* find it */ }
+      if (j >= 0) { mxShowAt(ch, j); } else { mxHide(ch); }
+    }
+    renderMxTiles();
+    renderMxCards();
+  }
+
+  /* ---- data in, polling ---- */
+  function mxIngest(d) {
+    if (!d || typeof d !== "object" || !Array.isArray(d.samples)) { return false; }
+    var inst = typeof d.instance === "string" ? d.instance : "";
+    if (inst !== mx.instance) { mx.samples = []; mx.seq = 0; mx.instance = inst; }   /* a restarted server: start again */
+    if (isNum(d.window_s) && d.window_s > 0) { mx.window = Math.min(d.window_s, 86400); }
+    if (isNum(d.interval_s) && d.interval_s > 0) { mx.interval = d.interval_s; }
+    if (isNum(d.capacity) && d.capacity > 0) { mx.capacity = Math.min(Math.floor(d.capacity), 20000); }
+    mx.cards = Array.isArray(d.cards) ? d.cards : [];
+    mx.sampling = d.sampling === true;
+    var i, s;
+    for (i = 0; i < d.samples.length; i += 1) {
+      s = d.samples[i];
+      if (!s || typeof s !== "object" || !isNum(s.seq) || !isNum(s.t) || s.seq <= mx.seq) { continue; }
+      if (mx.samples.length && s.t < mx.samples[mx.samples.length - 1].t) { continue; }
+      mx.samples.push(s);
+      mx.seq = Math.floor(s.seq);
+    }
+    var lastT = mx.samples.length ? mx.samples[mx.samples.length - 1].t : 0;
+    while (mx.samples.length && (mx.samples.length > mx.capacity || mx.samples[0].t < lastT - mx.window)) { mx.samples.shift(); }
+    return true;
+  }
+  function mxVisible() {
+    var p = $("panel-metrics");
+    return state.authed && !document.hidden && !!p && !p.hasAttribute("hidden");
+  }
+  function mxStop() {
+    if (mx.timer) { clearTimeout(mx.timer); mx.timer = null; }
+  }
+  function mxSchedule() {
+    mxStop();
+    if (mxVisible()) { mx.timer = setTimeout(function () { mx.timer = null; refreshMetrics(); }, MX_POLL_MS); }
+  }
+  function mxStart() {
+    if (!mxVisible() || mx.timer || mx.loading) { return; }
+    refreshMetrics();
+  }
+  function mxMessage() {
+    var n = mx.samples.length;
+    if (!n) { return "Waiting for the first readings ..."; }
+    var span = mx.samples[n - 1].t - mx.samples[0].t;
+    return "Live \u00b7 a reading every " + num(mx.interval, 0) + " s \u00b7 " + (span >= 60 ? Math.floor(span / 60) + " min " : "") +
+      Math.round(span % 60) + " s of the last " + Math.round(mx.window / 60) + " min shown \u00b7 newest " +
+      clockOf(mx.samples[n - 1].wall);
+  }
+  function refreshMetrics() {
+    if (!state.authed || mx.loading || !mxVisible()) { return; }    /* paused: hidden tab or another panel */
+    mx.loading = true;
+    fetch(END_METRICS + ((mx.instance && mx.seq > 0) ? "?since=" + String(mx.seq) : ""),
+          { method: "GET", headers: bearer(), cache: "no-store" }).then(function (resp) {
+      if (resp.status === 401 || resp.status === 403) {
+        mx.stale = true;
+        setMsg($("mx-msg"), "The endpoint rejected the key (HTTP " + resp.status + "). Lock and re-enter it.", "bad");
+        return null;
+      }
+      if (!resp.ok) {
+        mx.stale = true;
+        setMsg($("mx-msg"), "Endpoint returned HTTP " + resp.status + " on " + END_METRICS + " (a server without the Metrics tab?).", "bad");
+        return null;
+      }
+      return resp.json().then(function (data) {
+        mx.stale = !mxIngest(data);
+        renderMetrics();
+        setMsg($("mx-msg"), mxMessage(), null);
+      });
+    }).catch(function () {
+      mx.stale = true;
+      setMsg($("mx-msg"), "Cannot reach " + END_METRICS + " on this endpoint; the charts keep their last readings.", "warn");
+    }).then(function () {
+      mx.loading = false;
+      if (mx.stale) { renderMetrics(); }
+      mxSchedule();
+    });
+  }
+  function resetMetrics() {
+    mxStop();
+    mx.samples = []; mx.instance = null; mx.seq = 0; mx.cards = []; mx.stale = false; mx.hover = null;
+    var i;
+    for (i = 0; i < mx.charts.length; i += 1) { mxHide(mx.charts[i]); }
+    clearNode($("mx-tiles"));
+    clearNode($("mx-charts"));
+    mx.charts = [];
+    setMsg($("mx-msg"), "", null);
+    var cards = $("mx-cards");
+    if (cards) { clearNode(cards); cards.appendChild(el("p", "muted", "Not loaded yet.")); }
+  }
+  function wireMetrics() {
+    window.addEventListener("resize", function () {
+      if (mx.resizeTimer) { clearTimeout(mx.resizeTimer); }
+      mx.resizeTimer = setTimeout(function () { mx.resizeTimer = null; if (mxVisible() && mx.charts.length) { renderMetrics(); } }, 150);
+    });
+  }
+
   /* ---------------------------------- tabs & wiring ---------------------------------- */
-  var TAB_IDS = ["chat", "status", "setup", "models", "bench"];
+  var TAB_IDS = ["chat", "status", "metrics", "setup", "models", "bench"];
 
   function selectTab(name) {
     var i, tab, panel;
@@ -1773,6 +2478,7 @@ pre.snippet-body {
     if (name === "setup" && state.authed) { checkStatusOnce(); }
     if (name === "models" && state.authed) { refreshModels(); }
     if (name === "bench" && state.authed) { refreshBench(); }
+    if (name === "metrics") { mxStart(); } else { mxStop(); }   /* the charts poll only while they are shown */
   }
 
   function wireTabs() {
@@ -1806,6 +2512,7 @@ pre.snippet-body {
     wireTabs();
     wirePicker();
     wireBench();
+    wireMetrics();
     selectTab("chat");
 
     $("connect-btn").addEventListener("click", function () {
@@ -1828,7 +2535,7 @@ pre.snippet-body {
     });
 
     document.addEventListener("visibilitychange", function () {
-      if (document.hidden) { stopPolling(); } else if (state.authed) { startPolling(); checkStatusOnce(); }
+      if (document.hidden) { stopPolling(); mxStop(); } else if (state.authed) { startPolling(); checkStatusOnce(); mxStart(); }
     });
 
     checkHealth();
@@ -1873,6 +2580,10 @@ pre.snippet-body {
     startBench: startBench,
     stopBench: stopBench,
     benchState: bench,
+    renderMetrics: renderMetrics,
+    refreshMetrics: refreshMetrics,
+    ingestMetrics: mxIngest,
+    metricsState: mx,
     state: state
   };
 

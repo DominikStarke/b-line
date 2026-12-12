@@ -14,6 +14,9 @@
 #   bench    - the Benchmark tab's /ui/api/bench over a stand-in xenithium-bench: the key rules, start / stop /
 #              status, one run at a time, the key only in the benchmark's environment and never in what the page
 #              sees, the results whitelist, the router and the single-copy UI, --no-ui.
+#   metrics  - the Metrics tab: /ui/api/metrics (key, headers, read-only, since=, --no-ui, router and single-copy UI),
+#              the ring (rates, gaps, a fixed size and its memory), the lazy sampler (no thread or scrape with nobody
+#              watching, measured on the router process), the xe sysfs and DRM fdinfo readers, and the page's code.
 # Host-only (no GPU needed), stdlib-only, no real keys (fake constant only).
 #   python3 -I tests/install/test-ui.py [WORKDIR] [--section NAME]...
 import argparse
@@ -39,7 +42,7 @@ BLINE_UI = os.path.join(SCRIPTS, "bline-ui.py")
 FAKE = os.path.join(HERE, "fake-backend.py")
 INDEX = os.path.join(SCRIPTS, "ui", "index.html")
 KEY = "bline-testkey-0123456789"          # fake constant, never a real key
-SECTIONS = ["lib", "router", "single", "backend", "auditor", "bench"]
+SECTIONS = ["lib", "router", "single", "backend", "auditor", "bench", "metrics"]
 
 _spec = importlib.util.spec_from_file_location("bline_ui_lib", os.path.join(SCRIPTS, "bline_ui_lib.py"))
 LIB = importlib.util.module_from_spec(_spec)
@@ -986,7 +989,10 @@ def sec_auditor(work):
     S = "auditor"
     html_bytes = open(INDEX, "rb").read()
     html = html_bytes.decode("utf-8")
-    check(S, "no external URLs (http/https)", not re.search(r"https?://", html))
+    # the one http string allowed is the SVG namespace NAME the charts pass to createElementNS (an identifier, never fetched)
+    svg_ns = 'var SVG_NS = "http://www.w3.org/2000/svg";'
+    check(S, "no external URLs (http/https); the SVG namespace name only in its one constant",
+          not re.search(r"https?://", html.replace(svg_ns, "")) and html.count("http://www.w3.org/2000/svg") == 1)
     check(S, "no <script src=...>", not re.search(r"<script\b[^>]*\bsrc\s*=", html))
     check(S, "no <link href=...>", not re.search(r"<link[^>]*\bhref\s*=", html))
     # count tags outside comments: the JS documentation block quotes "<script src>" literally
@@ -1007,11 +1013,12 @@ def sec_auditor(work):
     check(S, "viewport meta present with width=device-width", m is not None and "width=device-width" in m.group(1), m)
     calls = re.findall(r"fetch\(\s*([A-Za-z_][\w.]*)", html)
     check(S, "every fetch() root is an END_* constant", len(calls) >= 4 and all(c.startswith("END_") for c in calls), calls)
-    check(S, "fetch roots are exactly the six END_* constants",
-          set(calls) == {"END_MODELS", "END_CHAT", "END_STATUS", "END_HEALTH", "END_PICKER", "END_BENCH"}, sorted(set(calls)))
+    check(S, "fetch roots are exactly the seven END_* constants",
+          set(calls) == {"END_MODELS", "END_CHAT", "END_STATUS", "END_HEALTH", "END_PICKER", "END_BENCH", "END_METRICS"},
+          sorted(set(calls)))
     for const, val in (("END_MODELS", '"/v1/models"'), ("END_CHAT", '"/v1/chat/completions"'),
                        ("END_STATUS", '"/ui/api/status"'), ("END_PICKER", '"/ui/api/models"'),
-                       ("END_HEALTH", '"/health"'), ("END_BENCH", '"/ui/api/bench"')):
+                       ("END_HEALTH", '"/health"'), ("END_BENCH", '"/ui/api/bench"'), ("END_METRICS", '"/ui/api/metrics"')):
         check(S, "constant %s is root-relative %s" % (const, val),
               ("var %s = %s;" % (const, val)) in html)
     check(S, "credit footer present", "B-Line, built on Niluthon's Xenithium" in html)
@@ -1154,7 +1161,396 @@ def sec_bench(work):
     os.environ.pop("OPENAI_API_KEY", None)
 
 
-SEC_FUNS = {"lib": sec_lib, "router": sec_router, "single": sec_single, "backend": sec_backend, "auditor": sec_auditor, "bench": sec_bench}
+# ------------------------------------------------------------- section: metrics
+def make_live_sysfs(root, cards):
+    """A fake xe sysfs with what the Metrics tab reads: hwmon (name, power1_cap, energy1 'card', a pkg temp) and the
+    gt0 clock / idle files. cards = [(n, bdf)]. Returns {n: device dir}."""
+    devs = {}
+    for n, bdf in cards:
+        dev = os.path.join(root, "pci", bdf)
+        hw = os.path.join(dev, "hwmon", "hwmon2")
+        for d in (hw, os.path.join(dev, "tile0", "gt0", "freq0"), os.path.join(dev, "tile0", "gt0", "gtidle"),
+                  os.path.join(root, "class", "drm", "card%d" % n)):
+            os.makedirs(d, exist_ok=True)
+        os.symlink(dev, os.path.join(root, "class", "drm", "card%d" % n, "device"))
+        for fn_, v in (("name", "xe"), ("power1_cap", "275000000"), ("energy1_label", "card"), ("energy1_input", "1000000"),
+                       ("temp1_label", "pkg"), ("temp1_input", "61000")):
+            with open(os.path.join(hw, fn_), "w") as f:
+                f.write(v + "\n")
+        for rel, v in (("tile0/gt0/freq0/act_freq", "2400"), ("tile0/gt0/freq0/rp0_freq", "2800"),
+                       ("tile0/gt0/gtidle/idle_residency_ms", "5000")):
+            with open(os.path.join(dev, rel), "w") as f:
+                f.write(v + "\n")
+        devs[n] = dev
+    return devs
+
+
+def put(path, v):
+    with open(path, "w") as f:
+        f.write(str(v) + "\n")
+
+
+def make_fake_proc(root, fds):
+    """fds = [(pid, fd, target, fdinfo text or None)]: /proc/<pid>/fd/<fd> -> target, /proc/<pid>/fdinfo/<fd>."""
+    for pid, fd, target, info in fds:
+        os.makedirs(os.path.join(root, str(pid), "fd"), exist_ok=True)
+        os.makedirs(os.path.join(root, str(pid), "fdinfo"), exist_ok=True)
+        os.symlink(target, os.path.join(root, str(pid), "fd", str(fd)))
+        if info is not None:
+            with open(os.path.join(root, str(pid), "fdinfo", str(fd)), "w") as f:
+                f.write(info)
+
+
+def fdinfo(pdev, client, **mem):
+    return "pos:\t0\nflags:\t02100002\ndrm-driver:\txe\ndrm-pdev:\t%s\ndrm-client-id:\t%s\n%s" % (
+        pdev, client, "".join("drm-%s:\t%s\n" % (k.replace("_", "-"), v) for k, v in mem.items()))
+
+
+def proc_threads(pid):
+    try:
+        for ln in open("/proc/%d/status" % pid):
+            if ln.startswith("Threads:"):
+                return int(ln.split()[1])
+    except OSError:
+        return None
+    return None
+
+
+def proc_cpu_ticks(pid):
+    try:
+        f = open("/proc/%d/stat" % pid).read().rsplit(")", 1)[1].split()
+        return int(f[11]) + int(f[12])   # utime + stime (fields 14 and 15)
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def scrapes(port):
+    try:
+        return json.loads(req(port, "GET", "/fake/scrapes", timeout=5)[2])["scrapes"]
+    except Exception:
+        return None
+
+
+def sec_metrics(work):
+    S = "metrics"
+    G = LIB.GENERATION_METRIC
+
+    # --- parse_since: digits only, nothing else of the query
+    check(S, "parse_since: since=12 -> 12; other keys ignored", LIB.parse_since("x=1&since=12&y=2") == 12)
+    check(S, "parse_since: missing, empty, negative, float, 19 digits, non-ASCII digits -> None",
+          all(LIB.parse_since(q) is None for q in ("", "since=", "since=-1", "since=1.5", "since=1e3", "since=" + "9" * 19,
+                                                  "since=\uff11\uff12", "since=12;rm", "sincex=1")))
+
+    # --- DrmVram over a fake /proc
+    proc = os.path.join(work, "fake-proc")
+    make_fake_proc(proc, [
+        (100, 3, "/dev/dri/renderD128", fdinfo("0000:03:00.0", 7, total_vram0="2048 KiB", resident_vram0="1024 KiB")),
+        (100, 4, "/dev/dri/renderD128", fdinfo("0000:03:00.0", 7, total_vram0="2048 KiB", resident_vram0="1024 KiB")),  # same client
+        (101, 5, "/dev/dri/renderD129", fdinfo("0000:83:00.0", 9, total_vram0="3 MiB")),   # no resident line: total
+        (101, 6, "/dev/dri/renderD129", fdinfo("0000:83:00.0", 10, resident_vram0="1048576")),  # bytes, no unit
+        (102, 7, "/home/x/not-a-gpu", fdinfo("0000:03:00.0", 11, resident_vram0="99 GiB")),   # not a DRM file
+        (103, 8, "/dev/dri/card1", None),                                                   # fdinfo gone
+    ])
+    os.makedirs(os.path.join(proc, "self"), exist_ok=True)
+    dv = LIB.DrmVram(proc)
+    got = dv.read(0.0)
+    check(S, "DrmVram: per card, one client counted once, resident before total, KiB / MiB / bytes",
+          got == {"0000:03:00.0": 1024 * 1024, "0000:83:00.0": 3 * 1024 ** 2 + 1048576}, got)
+    make_fake_proc(proc, [(104, 9, "/dev/dri/renderD128", fdinfo("0000:03:00.0", 12, resident_vram0="1 GiB"))])
+    check(S, "DrmVram: a new DRM file is found at the next pass (rescan_s), not before",
+          dv.read(10.0) == got and dv.read(31.0)["0000:03:00.0"] == 1024 * 1024 + 1024 ** 3, dv.read(31.0))
+    check(S, "DrmVram: another account's processes are not read (uid filter) -> {}",
+          LIB.DrmVram(proc, uid=os.getuid() + 1).read(0.0) == {})
+    check(S, "DrmVram: no /proc -> None", LIB.DrmVram(os.path.join(work, "no-such-proc")).read(0.0) is None)
+
+    # --- GpuLive over a fake xe sysfs (injected time)
+    sysroot = os.path.join(work, "fake-sys-live")
+    devs = make_live_sysfs(sysroot, [(0, "0000:03:00.0"), (1, "0000:83:00.0")])
+    gl = LIB.GpuLive(sysroot, proc)
+    info, live = gl.read(100.0, 6.0)
+    check(S, "GpuLive: info per card (bdf, cap 275 W, max clock 2800 MHz, VRAM total null without the root-only file)",
+          info == [{"card": 0, "bdf": "0000:03:00.0", "cap_w": 275.0, "max_freq_mhz": 2800, "vram_total_gib": None},
+                   {"card": 1, "bdf": "0000:83:00.0", "cap_w": 275.0, "max_freq_mhz": 2800, "vram_total_gib": None}], info)
+    check(S, "GpuLive: first read has clock, temp and VRAM but no power and no busy (no interval yet)",
+          live[0] == {"card": 0, "power_w": None, "busy_pct": None, "freq_mhz": 2400, "temp_c": 61.0, "vram_used_gib": 1.0}
+          and live[1]["vram_used_gib"] == 0.0, live)
+    put(os.path.join(devs[0], "hwmon", "hwmon2", "energy1_input"), 1000000 + 400 * 2 * 1000000)   # 400 W over 2 s
+    put(os.path.join(devs[0], "tile0", "gt0", "gtidle", "idle_residency_ms"), 5000 + 500)          # idle 0.5 of 2 s
+    put(os.path.join(devs[0], "tile0", "gt0", "freq0", "act_freq"), 0)
+    put(os.path.join(devs[0], "tile0", "physical_vram_size_bytes"), 32 * 1024 ** 3)
+    info, live = gl.read(102.0, 6.0)
+    check(S, "GpuLive: second read: 400 W, 75 % busy, clock 0, VRAM total when readable; card 1 (counters still) 0 W, 100 % busy",
+          live[0]["power_w"] == 400.0 and live[0]["busy_pct"] == 75.0 and live[0]["freq_mhz"] == 0
+          and info[0]["vram_total_gib"] == 32.0 and live[1]["power_w"] == 0.0 and live[1]["busy_pct"] == 100.0, live)
+    put(os.path.join(devs[1], "tile0", "gt0", "gtidle", "idle_residency_ms"), 5000 + 2000)
+    info, live = gl.read(104.0, 6.0)
+    check(S, "GpuLive: a card idle the whole interval reads 0 % busy", live[1]["busy_pct"] == 0.0, live[1])
+    info, live = gl.read(120.0, 6.0)
+    check(S, "GpuLive: after a pause longer than the gap limit: no power, no busy (not averaged over the pause)",
+          live[0]["power_w"] is None and live[0]["busy_pct"] is None, live[0])
+    put(os.path.join(devs[0], "tile0", "gt0", "gtidle", "idle_residency_ms"), 10)   # counter went back
+    info, live = gl.read(122.0, 6.0)
+    check(S, "GpuLive: an idle counter that went back -> busy null", live[0]["busy_pct"] is None, live[0])
+    check(S, "GpuLive: empty sysfs root -> ([], [])", LIB.GpuLive("", "").read(1.0) == ([], []))
+
+    # --- MetricsHistory: rates, nulls, gaps, the fixed ring (injected time; no thread)
+    feed = {"copies": [], "waiting": 0}
+    hist = LIB.MetricsHistory(lambda: (feed["copies"], feed["waiting"]), sysfs_root="", proc_root="",
+                              interval_s=2.0, window_s=600.0, idle_s=30.0)
+
+    def m(gen, drafts=None, acc=None, steps=None, running=4.0, **kw):
+        d = {G: gen, "vllm:num_requests_running": running, "vllm:num_requests_waiting": 1.0, "xenithium:request_slots": 16.0,
+             "vllm:kv_cache_usage_perc": 0.25, "xenithium:kv_used_tokens": 262144.0, "xenithium:kv_pool_tokens": 1048576.0,
+             "xenithium:kv_spill_saves_total": 3.0, "xenithium:kv_spill_restores_total": 1.0,
+             "xenithium:kv_spill_index_moved_total": 0.0, "vllm:num_preemptions_total": 2.0}
+        if drafts is not None:
+            d[LIB.SPEC_DRAFTS_METRIC], d[LIB.SPEC_ACCEPTED_METRIC] = drafts, acc
+        if steps is not None:
+            d[LIB.STEPS_METRIC] = steps
+        d.update(kw)
+        return d
+
+    feed["copies"] = [("copy1", True, m(1000.0, 100.0, 150.0, 500.0)), ("copy2", True, None)]
+    s1 = hist.sample_once(now=0.0)
+    check(S, "history: first sample: gap, no rates, gauges and counters as read, a down copy all null",
+          s1["gap"] is True and s1["copies"][0]["tps"] is None and s1["copies"][0]["running"] == 4
+          and s1["copies"][0]["kv_used_pct"] == 25.0 and s1["copies"][0]["spill_saves"] == 3 and s1["copies"][0]["preemptions"] == 2
+          and s1["copies"][1]["metrics_ok"] is False and all(s1["copies"][1][k] is None for k in LIB.COPY_FIELDS), s1)
+    feed["copies"] = [("copy1", True, m(1800.0, 300.0, 750.0, 720.0)), ("copy2", True, m(50.0))]
+    s2 = hist.sample_once(now=2.0)
+    c = s2["copies"][0]
+    check(S, "history: rates over 2 s: 400 tok/s, 100 per request (4 running), 110 steps/s, 100 drafter steps/s",
+          s2["gap"] is False and c["tps"] == 400.0 and c["per_request_tps"] == 100.0 and c["steps_ps"] == 110.0
+          and c["spec_steps_ps"] == 100.0, c)
+    check(S, "history: tokens per step = 1 + accepted / drafter steps = 1 + 600 / 200 = 4.0 (xenithium-bench's figure)",
+          c["tok_per_step"] == 4.0, c)
+    check(S, "history: a copy back from down has no rate on its first sample",
+          s2["copies"][1]["metrics_ok"] is True and s2["copies"][1]["tps"] is None, s2["copies"][1])
+    feed["copies"] = [("copy1", True, m(10.0, 300.0, 750.0, 900.0, running=0.0))]
+    s3 = hist.sample_once(now=4.0)
+    c = s3["copies"][0]
+    check(S, "history: a counter that went back (restart) -> no rate; no drafter step -> tokens per step null; none running -> per request null",
+          c["tps"] is None and c["tok_per_step"] is None and c["per_request_tps"] is None and c["steps_ps"] == 90.0, c)
+    feed["copies"] = [("copy1", True, m(5000.0, 400.0, 900.0, 1000.0))]
+    s4 = hist.sample_once(now=30.0)
+    check(S, "history: a pause longer than 3 intervals -> gap, no rate across it", s4["gap"] is True and s4["copies"][0]["tps"] is None, s4)
+    feed["copies"] = [("copy1", True, m(float("nan"), steps=float("inf"), **{"vllm:num_requests_running": float("nan")}))]
+    s5 = hist.sample_once(now=32.0)
+    try:
+        json.dumps(s5, allow_nan=False)
+        strict = True
+    except ValueError:
+        strict = False
+    check(S, "history: NaN / Infinity readings become null (strict JSON)", strict and s5["copies"][0]["running"] is None, s5)
+    check(S, "history: sample_once and snapshot start no thread", hist.threads_started == 0 and hist.thread is None)
+
+    # the ring is fixed: capacity = window / interval, the oldest drop out; since= gives only newer samples
+    big = LIB.MetricsHistory(lambda: (feed["copies"], 0), sysfs_root="", proc_root="", interval_s=2.0, window_s=600.0)
+    feed["copies"] = [("copy%d" % i, True, m(1000.0 + i, 10.0, 20.0, 30.0)) for i in range(1, 5)]
+    for i in range(1000):
+        big.sample_once(now=2.0 * i)
+    snap = big.snapshot()
+    check(S, "ring: 1000 samples taken, 300 kept (10 min at 2 s), seq 1000, oldest 701",
+          big.capacity == 300 and len(snap["samples"]) == 300 and snap["seq"] == 1000 and snap["samples"][0]["seq"] == 701, (big.capacity, len(snap["samples"])))
+    check(S, "ring: since=990 -> the 10 newer samples; since=1000 -> none; since past the end -> none",
+          [x["seq"] for x in big.snapshot(990)["samples"]] == list(range(991, 1001)) and big.snapshot(1000)["samples"] == []
+          and big.snapshot(5000)["samples"] == [])
+    check(S, "ring: payload keys", set(snap) == {"schema_version", "instance", "interval_s", "window_s", "capacity", "idle_stop_s",
+                                                 "seq", "sampling", "cards", "samples"} and snap["schema_version"] == 1, sorted(snap))
+    # memory: a full ring of 4 copies and 16 cards, measured
+    import tracemalloc
+    cards16 = [{"card": i, "power_w": 200.5, "busy_pct": 97.5, "freq_mhz": 2800, "temp_c": 70.5, "vram_used_gib": 29.95} for i in range(16)]
+    tracemalloc.start()
+    before = tracemalloc.take_snapshot()
+    full = LIB.MetricsHistory(lambda: (feed["copies"], 0), sysfs_root="", proc_root="", interval_s=2.0, window_s=600.0)
+    full.gpu.read = lambda now, gap=None: ([], [dict(x) for x in cards16])
+    for i in range(400):
+        full.sample_once(now=2.0 * i)
+    after = tracemalloc.take_snapshot()
+    tracemalloc.stop()
+    grown = sum(st.size_diff for st in after.compare_to(before, "filename"))
+    full_json = len(json.dumps(full.snapshot()))
+    print("MEASURE  ring memory: 300 samples x (4 copies + 16 cards) = %.2f MiB in Python, %.0f KiB as one full JSON answer"
+          % (grown / 1048576.0, full_json / 1024.0))
+    check(S, "ring: memory stays bounded (full ring of 4 copies + 16 cards under 8 MiB; it does not grow past capacity)",
+          len(full.ring) == 300 and grown < 8 * 1048576, grown)
+
+    # --- the lazy sampler thread: none until read, stops after idle_s
+    calls = {"n": 0}
+
+    def counted():
+        calls["n"] += 1
+        return [("copy1", True, m(1000.0 + calls["n"]))], 0
+
+    lazy = LIB.MetricsHistory(counted, sysfs_root="", proc_root="", interval_s=0.2, idle_s=1.0)
+    time.sleep(0.5)
+    check(S, "sampler: nobody read -> no thread, no sample", lazy.thread is None and calls["n"] == 0)
+    p = lazy.read()
+    check(S, "sampler: the first read starts one thread and waits for its first sample",
+          lazy.thread is not None and lazy.threads_started == 1 and len(p["samples"]) >= 1 and p["sampling"] is True, p)
+    time.sleep(0.6)
+    lazy.read()
+    check(S, "sampler: reads while it runs start no second thread", lazy.threads_started == 1)
+    stopped = poll(lambda: lazy.thread is None, timeout=4.0, every=0.1)
+    n_stop = calls["n"]
+    time.sleep(0.6)
+    check(S, "sampler: idle_s after the last read the thread ends and sampling stops",
+          stopped is True and calls["n"] == n_stop, (stopped, n_stop, calls["n"]))
+    p = lazy.read()
+    check(S, "sampler: a later read starts it again; its first sample after the pause is a gap",
+          lazy.threads_started == 2 and p["samples"][-1]["gap"] is True, p["samples"][-1])
+    lazy.stop()
+    check(S, "sampler: stop() ends it", lazy.thread is None)
+
+    # --- the route through the router: key, headers, read-only, payload, since, --no-ui, and what it costs
+    froot = os.path.join(work, "fake-sys-route")
+    make_live_sysfs(froot, [(0, "0000:03:00.0"), (1, "0000:83:00.0<b>")])   # a markup-looking name stays data
+    pa, _ = fake("ma", extra=["--rich-metrics"])
+    pb, _ = fake("mb", extra=["--rich-metrics"])
+    err = os.path.join(work, "router-metrics.err")
+    rp, rproc = start_router([pa, pb], extra=["--sysfs", froot, "--procfs", proc, "--health-interval", "300",
+                                              "--metrics-interval", "0.5", "--metrics-idle", "2"], errpath=err)
+    poll(lambda: scrapes(pa) and scrapes(pb), timeout=10)        # the health loop's first pass scraped both
+    time.sleep(0.5)
+    base_threads = proc_threads(rproc.pid)
+    s0 = (scrapes(pa), scrapes(pb))
+    st, h, body = req(rp, "GET", "/ui/api/metrics")
+    e = json.loads(body)["error"] if st == 401 else None
+    check(S, "route: no key -> 401 envelope + WWW-Authenticate",
+          st == 401 and e == {"message": "invalid or missing API key", "type": "authentication_error", "code": 401}
+          and h.get("www-authenticate") == "Bearer", (st, e, h))
+    check(S, "route: wrong key -> 401", req(rp, "GET", "/ui/api/metrics", key="nope")[0] == 401)
+    check(S, "route: key in the query string is not a key -> 401", req(rp, "GET", "/ui/api/metrics?key=" + KEY)[0] == 401)
+    time.sleep(1.2)
+    check(S, "route: a refused read samples nothing (no scrape, no thread)",
+          (scrapes(pa), scrapes(pb)) == s0 and proc_threads(rproc.pid) == base_threads, ((scrapes(pa), scrapes(pb)), s0, proc_threads(rproc.pid), base_threads))
+    for meth in ("POST", "PUT", "DELETE"):
+        st, _, _ = req(rp, meth, "/ui/api/metrics", key=KEY, body=b"{}", headers={"Content-Type": "application/json"})
+        check(S, "route: %s (key) -> not served (read-only)" % meth, st in (404, 501), st)
+    st, h, body = req(rp, "HEAD", "/ui/api/metrics", key=KEY)
+    check(S, "route: HEAD (key) -> 200, no body, the UI security headers",
+          st == 200 and body == b"" and h.get("content-security-policy") == LIB.CSP, (st, h))
+    st, h, body = req(rp, "GET", "/ui/api/metrics", key=KEY)
+    p = json.loads(body) if st == 200 else {}
+    check(S, "route: GET (key) -> 200 JSON with Cache-Control no-store, nosniff and the unchanged CSP",
+          st == 200 and h.get("content-type") == "application/json" and h.get("cache-control") == "no-store"
+          and h.get("x-content-type-options") == "nosniff" and h.get("content-security-policy") == LIB.CSP, (st, h))
+    check(S, "route: payload: schema 1, 2 s -> 0.5 s interval as set, the two copies, the two cards",
+          p.get("schema_version") == 1 and p.get("interval_s") == 0.5 and p["samples"]
+          and [c["name"] for c in p["samples"][-1]["copies"]] == ["copy1", "copy2"] and [c["card"] for c in p["cards"]] == [0, 1], p)
+    check(S, "route: a markup-looking card address is passed as JSON data, unchanged",
+          p.get("cards") and p["cards"][1]["bdf"] == "0000:83:00.0<b>", p.get("cards"))
+    flat = body.decode("utf-8", "replace")
+    check(S, "route: never the key, nor the key file's path", KEY not in flat and KEYFILE not in flat)
+
+    def settled():
+        st, _, b = req(rp, "GET", "/ui/api/metrics", key=KEY)
+        d = json.loads(b) if st == 200 else None
+        if not d or len(d["samples"]) < 3:
+            return None
+        c = d["samples"][-1]["copies"][0]
+        return d if c["tps"] is not None and c["tok_per_step"] is not None else None
+
+    p = poll(settled, timeout=10)
+    c = p["samples"][-1]["copies"][0] if p else {}
+    check(S, "route: rates from the fake's /metrics: ~300 tok/s, 3.0 tokens per step, ~110 steps/s, counters as integers",
+          p is not None and 250 < c["tps"] < 350 and c["tok_per_step"] == 3.0 and 90 < c["steps_ps"] < 130
+          and isinstance(c["spill_saves"], int) and isinstance(c["preemptions"], int) and 9 < c["kv_used_pct"] < 16, c)
+    cards = p["samples"][-1]["cards"] if p else []
+    check(S, "route: card readings from sysfs: 0 W and 100 % busy (counters standing still), clock 2400, VRAM 1 GiB on card 0",
+          len(cards) == 2 and cards[0]["power_w"] == 0.0 and cards[0]["busy_pct"] == 100.0 and cards[0]["freq_mhz"] == 2400
+          and cards[0]["vram_used_gib"] is not None, cards)
+    seq = p["seq"] if p else 0
+    time.sleep(1.2)
+    st, _, b = req(rp, "GET", "/ui/api/metrics?since=%d" % seq, key=KEY)
+    d = json.loads(b)
+    check(S, "route: ?since=<seq> -> only the newer samples", st == 200 and d["samples"] and all(x["seq"] > seq for x in d["samples"])
+          and len(d["samples"]) <= 6, [x["seq"] for x in d["samples"]])
+    for q in ("?since=abc", "?since=-1", "?since=" + "9" * 30, "?since=1&since=2", "?x=<script>"):
+        st, _, b = req(rp, "GET", "/ui/api/metrics" + q, key=KEY)
+        check(S, "route: odd query %r -> 200, read as no since or the first since" % q, st == 200 and "samples" in json.loads(b), st)
+    logs = open(err).read()
+    check(S, "route: the log lines carry the path only (no query, no key)", "since=" not in logs and KEY not in logs
+          and "GET /ui/api/metrics 200" in logs, logs[-300:])
+
+    # what it costs: watched (a read every 0.5 s) vs nobody watching, measured on the router process
+    t0c, w0 = proc_cpu_ticks(rproc.pid), (scrapes(pa), scrapes(pb))
+    t_start = time.time()
+    while time.time() - t_start < 4.0:
+        req(rp, "GET", "/ui/api/metrics?since=%d" % seq, key=KEY)
+        time.sleep(0.5)
+    t1c, w1 = proc_cpu_ticks(rproc.pid), (scrapes(pa), scrapes(pb))
+    poll(lambda: proc_threads(rproc.pid) == base_threads + 1, timeout=1.0, every=0.05)   # the last request's thread ends
+    watched_threads = proc_threads(rproc.pid)
+    back = poll(lambda: proc_threads(rproc.pid) == base_threads, timeout=8, every=0.2)
+    time.sleep(0.6)
+    t2c, i0 = proc_cpu_ticks(rproc.pid), (scrapes(pa), scrapes(pb))
+    time.sleep(4.0)
+    t3c, i1 = proc_cpu_ticks(rproc.pid), (scrapes(pa), scrapes(pb))
+    hz = os.sysconf("SC_CLK_TCK")
+    n_watch = (w1[0] - w0[0])
+    print("MEASURE  watched 4 s (reads every 0.5 s, samples every 0.5 s, 2 copies + 2 cards): %d + %d scrapes, router CPU %.3f s"
+          " (%.1f ms per sample); threads %s vs %s idle"
+          % (w1[0] - w0[0], w1[1] - w0[1], (t1c - t0c) / hz, 1000.0 * (t1c - t0c) / hz / max(1, n_watch), watched_threads, base_threads))
+    print("MEASURE  nobody watching 4 s: %d + %d scrapes, router CPU %.3f s, threads %s"
+          % (i1[0] - i0[0], i1[1] - i0[1], (t3c - t2c) / hz, proc_threads(rproc.pid)))
+    check(S, "cost: while watched, one sampler thread and ~one scrape per copy per interval",
+          watched_threads == base_threads + 1 and 5 <= n_watch <= 12, (watched_threads, base_threads, n_watch))
+    check(S, "cost: idle_s after the last read the sampler thread is gone", back is True, proc_threads(rproc.pid))
+    check(S, "cost: nobody watching -> no scrape at all and (near) zero router CPU",
+          i1 == i0 and (t3c - t2c) <= max(2, hz // 50), (i0, i1, t3c - t2c))
+
+    # --no-ui and the single-copy UI
+    rn, _ = start_router([pa], extra=["--sysfs", "", "--no-ui"])
+    check(S, "--no-ui: /ui/api/metrics -> 404", req(rn, "GET", "/ui/api/metrics", key=KEY)[0] == 404)
+    pu, _ = start_ui("http://127.0.0.1:%d" % pa, extra=["--sysfs", "", "--key-file", KEYFILE, "--metrics-interval", "0.5"])
+    check(S, "single: no key -> 401", req(pu, "GET", "/ui/api/metrics")[0] == 401)
+    st, h, b = req(pu, "GET", "/ui/api/metrics", key=KEY)
+    d = json.loads(b) if st == 200 else {}
+    check(S, "single: GET (key) -> 200, one copy named copy1, no cards with --sysfs '', the security headers",
+          st == 200 and d["samples"] and [c["name"] for c in d["samples"][-1]["copies"]] == ["copy1"] and d["cards"] == []
+          and h.get("content-security-policy") == LIB.CSP, (st, d))
+    pu2, _ = start_ui("http://127.0.0.1:%d" % pa, extra=["--sysfs", "", "--no-ui"])
+    check(S, "single --no-ui: /ui/api/metrics -> 404", req(pu2, "GET", "/ui/api/metrics")[0] == 404)
+
+    # --- the page: the Metrics tab's code under the auditor's rules
+    html = open(INDEX, encoding="utf-8").read()
+    check(S, "page: a Metrics tab button and panel, wired into TAB_IDS",
+          'id="tab-metrics"' in html and 'id="panel-metrics"' in html and '"metrics"' in re.search(r"var TAB_IDS = \[[^\]]*\]", html).group(0))
+    check(S, "page: END_METRICS is root-relative and the only query it adds is ?since=<a number it computed>",
+          'var END_METRICS = "/ui/api/metrics";' in html and html.count("fetch(END_METRICS") == 1
+          and 'fetch(END_METRICS + ((mx.instance && mx.seq > 0) ? "?since=" + String(mx.seq) : ""),' in html
+          and "mx.seq = Math.floor(s.seq)" in html)
+    code = re.sub(r"<!--.*?-->", " ", re.sub(r"/\*.*?\*/", " ", html, flags=re.S), flags=re.S)   # outside comments
+    check(S, "page: no HTML sink in the code (innerHTML, outerHTML, insertAdjacentHTML, DOMParser, srcdoc, createContextualFragment)",
+          not re.search(r"\b(innerHTML|outerHTML|insertAdjacentHTML|DOMParser|srcdoc|createContextualFragment)\b", code))
+    check(S, "page: no inline event handler attributes set from script", not re.search(r"setAttribute\(\s*[\"']on", html)
+          and not re.search(r"\.on[a-z]+\s*=(?!=)", html))
+    check(S, "page: SVG elements only through createElementNS(SVG_NS, ...), attributes from code, text via textContent",
+          html.count("createElementNS(") == 1 and "document.createElementNS(SVG_NS, tag)" in html)
+    mxjs = html[html.index("/* ------------------------------------- Metrics tab"):html.index("/* ---------------------------------- tabs & wiring")]
+    literals = re.findall(r'"((?:[^"\\\n]|\\.)*)"', mxjs)
+    check(S, "page: the Metrics code builds no markup: no string literal with a tag, text set with textContent / el()",
+          not [x for x in literals if re.search(r"<[A-Za-z/!]", x)] and "textContent" in mxjs and "nodeValue" not in mxjs,
+          [x for x in literals if re.search(r"<[A-Za-z/!]", x)][:3])
+    check(S, "page: polling only while the panel is shown and the browser tab visible (document.hidden, selectTab, visibilitychange)",
+          "return state.authed && !document.hidden && !!p && !p.hasAttribute(\"hidden\");" in html
+          and 'if (name === "metrics") { mxStart(); } else { mxStop(); }' in html
+          and "if (document.hidden) { stopPolling(); mxStop(); }" in html)
+    check(S, "page: Lock forgets the charts (resetMetrics in lockDown)", re.search(r"function lockDown\(\) \{[^}]*resetMetrics\(\);", html) is not None)
+    dark = ["#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef", "#eb6263"]
+    light = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
+    slots_ok = all(("--mx-s%d: %s;" % (i + 1, dark[i])) in html for i in range(8)) and \
+        all(html.count("--mx-s%d: %s;" % (i + 1, light[i])) == 2 for i in range(8))
+    check(S, "page: the 8 validated series colours per theme in their fixed order (dark default, OS-light and toggle-light)", slots_ok)
+    check(S, "page: series colours are used only for lines, dots and swatches, never for text",
+          not re.search(r"\.mx-(tick|endval|note|reflabel|sub|legend|when)[^{]*\{[^}]*var\(--mx-s", html)
+          and not re.search(r"(?<![-\w])color:\s*var\(--mx-s", html))
+    check(S, "page: one y-axis per chart (a single Y scale function in the drawing code)", mxjs.count("function Y(") == 1)
+
+
+SEC_FUNS = {"lib": sec_lib, "router": sec_router, "single": sec_single, "backend": sec_backend, "auditor": sec_auditor, "bench": sec_bench,
+            "metrics": sec_metrics}
 
 
 def main():

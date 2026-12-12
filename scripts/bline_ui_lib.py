@@ -28,6 +28,10 @@
 #   load_ui_html(path) -> bytes
 #   load_sibling(module_name) -> module | None
 #   UI_SECURITY_HEADERS  (exact CSP from section 2.4)
+#   DrmVram(proc_root): VRAM held per card by this user's programs (DRM fdinfo)
+#   GpuLive(sysfs_root, proc_root): per-card power, busy %, clock, VRAM between two reads
+#   MetricsHistory(source, ...): the Metrics tab's ring buffer (GET /ui/api/metrics), sampled
+#                                only while someone reads it
 
 import collections
 import http.client
@@ -56,6 +60,10 @@ __all__ = [
     "CSP",
     "WINDOW_S",
     "GENERATION_METRIC",
+    "DrmVram",
+    "GpuLive",
+    "MetricsHistory",
+    "parse_since",
 ]
 
 # --- section 2.4: GET /ui static shell headers (exact strings from the spec) ---
@@ -711,3 +719,351 @@ class BenchRunner:
             run, result = None, None
         out["run"], out["result"] = run, result
         return out
+
+
+# --- the Metrics tab: GET /ui/api/metrics ------------------------------------------------------------------------------
+# A ring of the last 10 minutes (METRICS_WINDOW_S / METRICS_INTERVAL_S samples, a fixed number), one sample every
+# METRICS_INTERVAL_S from each copy's /metrics and the cards' xe sysfs / hwmon files. It is sampled ONLY while someone reads
+# the route: a read starts one sampler thread, and that thread ends by itself METRICS_IDLE_S after the last read. With
+# nobody watching there is no thread, no scrape and no sysfs read. Behind the key, like /ui/api/status; read-only.
+METRICS_INTERVAL_S = 2.0
+METRICS_WINDOW_S = 600.0
+METRICS_IDLE_S = 30.0
+METRICS_GAP_FACTOR = 3.0   # a sample more than 3 intervals after the one before starts a new line: no rate across a pause
+
+# xe sysfs, relative to /sys/class/drm/cardN/device; world-readable (tools/bench/power.cpp reads the same clock file)
+XE_ACT_FREQ = ("tile0/gt0/freq0/act_freq",)            # MHz now; 0 while the GT is idle
+XE_MAX_FREQ = ("tile0/gt0/freq0/rp0_freq",)            # MHz, the hardware maximum
+XE_IDLE_MS = ("tile0/gt0/gtidle/idle_residency_ms",)   # ms the GT has spent idle (C6), cumulative
+XE_VRAM_TOTAL = ("tile0/physical_vram_size_bytes",)    # root-only on most kernels: then null
+
+_SINCE_RE = re.compile(r"[0-9]{1,18}")
+_FDINFO_MEM = re.compile(r"drm-(resident|total)-(vram[0-9]+):\s*([0-9]+)\s*(B|KiB|MiB|GiB)?\s*$")
+_FDINFO_UNIT = {None: 1, "B": 1, "KiB": 1024, "MiB": 1024 ** 2, "GiB": 1024 ** 3}
+
+
+def parse_since(query):
+    """The `since` of a /ui/api/metrics query string (the page's newest sample number): 1-18 ASCII digits, else None.
+    Nothing else in the query is read."""
+    for part in (query or "").split("&"):
+        k, _, v = part.partition("=")
+        if k == "since" and _SINCE_RE.fullmatch(v):
+            return int(v)
+    return None
+
+
+def _r(v, digits):
+    """v rounded, as a finite float, or None (keeps NaN / Infinity and non-numbers out of the JSON)."""
+    f = _finite(v)
+    return None if f is None else round(f, digits)
+
+
+def _first_num(dirname, rels):
+    for rel in rels:
+        v = _read_num(dirname, rel)
+        if v is not None:
+            return v
+    return None
+
+
+class DrmVram:
+    """VRAM held on each card by this user's own programs, from the kernel's DRM fdinfo: /proc/<pid>/fdinfo/<fd> of every
+    open /dev/dri file (drm-pdev, drm-client-id, drm-resident-vramN or else drm-total-vramN). No root: only this user's
+    processes are readable, so programs of another account on the same card are not counted. One pass over /proc finds
+    the open DRM files again every rescan_s seconds; between passes only those fdinfo files are read. Two descriptors of
+    one DRM client (same drm-client-id) count once."""
+
+    MAX_FILES = 4096
+
+    def __init__(self, proc_root="/proc", rescan_s=30.0, uid=None):
+        self.proc_root = proc_root
+        self.rescan_s = float(rescan_s)
+        self.uid = os.getuid() if uid is None else uid
+        self.files = []
+        self.scanned_at = None
+
+    def _scan(self):
+        try:
+            pids = os.listdir(self.proc_root)
+        except OSError:
+            return None
+        found = []
+        for pid in pids:
+            if not pid.isdigit():
+                continue
+            base = os.path.join(self.proc_root, pid)
+            try:
+                if os.stat(base).st_uid != self.uid:
+                    continue
+                fds = os.listdir(os.path.join(base, "fd"))
+            except OSError:
+                continue
+            for fd in fds:
+                try:
+                    target = os.readlink(os.path.join(base, "fd", fd))
+                except OSError:
+                    continue
+                if target.startswith("/dev/dri/"):
+                    found.append(os.path.join(base, "fdinfo", fd))
+                    if len(found) >= self.MAX_FILES:
+                        return found
+        return found
+
+    def read(self, now):
+        """{pci address: bytes}; {} when none of this user's programs has a card open; None when /proc cannot be read."""
+        now = float(now)
+        if self.scanned_at is None or now < self.scanned_at or now - self.scanned_at >= self.rescan_s:
+            files = self._scan()
+            if files is None:
+                self.files, self.scanned_at = [], None
+                return None
+            self.files, self.scanned_at = files, now
+        clients = {}
+        for path in self.files:
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    text = f.read(65536)
+            except OSError:
+                continue   # the program closed it or ended since the last pass
+            pdev, client, mem = None, None, {}
+            for line in text.split("\n"):
+                if line.startswith("drm-pdev:"):
+                    pdev = line[len("drm-pdev:"):].strip()
+                elif line.startswith("drm-client-id:"):
+                    client = line[len("drm-client-id:"):].strip()
+                else:
+                    m = _FDINFO_MEM.match(line)
+                    if m:
+                        mem[(m.group(1), m.group(2))] = int(m.group(3)) * _FDINFO_UNIT[m.group(4)]
+            if not pdev or not mem:
+                continue
+            used = 0
+            for region in sorted({r for (_, r) in mem}):
+                used += mem.get(("resident", region), mem.get(("total", region), 0))
+            clients[(pdev, client if client else path)] = used
+        out = {}
+        for (pdev, _), used in clients.items():
+            out[pdev] = out.get(pdev, 0) + used
+        return out
+
+
+class GpuLive:
+    """Per-card readings between two calls of read(), for the Metrics tab: board power from the hwmon energy counter
+    (read_gpu_hwmon, the launcher's reader, with its own counter state), busy % = the share of the interval the GT was
+    not idle (gtidle idle_residency_ms), the actual clock (act_freq, MHz; 0 while idle), the package temperature and the
+    VRAM this user's programs hold (DrmVram). The first read, and the first after a pause longer than max_gap_s, has no
+    power and no busy %: there is no interval to measure them over."""
+
+    def __init__(self, sysfs_root="/sys", proc_root="/proc"):
+        self.sysfs_root = sysfs_root
+        self.vram = DrmVram(proc_root) if proc_root else None
+        self.tracker = MetricsTracker()
+        self.idle = {}    # card -> (now, idle_residency_ms)
+        self.last = None
+
+    def read(self, now, max_gap_s=None):
+        """(info, live): info = [{card, bdf, cap_w, max_freq_mhz, vram_total_gib}], live = [{card, power_w, busy_pct,
+        freq_mhz, temp_c, vram_used_gib}], both in card order; ([], []) without xe cards or with sysfs_root empty."""
+        now = float(now)
+        if self.last is not None and (now <= self.last or (max_gap_s is not None and now - self.last > max_gap_s)):
+            self.tracker, self.idle = MetricsTracker(), {}
+        self.last = now
+        if not self.sysfs_root:
+            return [], []
+        gpus = read_gpu_hwmon(self.sysfs_root, tracker=self.tracker, now=now)
+        vram = self.vram.read(now) if (self.vram is not None and gpus) else None
+        info, live = [], []
+        for g in gpus:
+            dev = os.path.join(self.sysfs_root, "class", "drm", "card%d" % g["card"], "device")
+            idle_ms = _first_num(dev, XE_IDLE_MS)
+            prev = self.idle.get(g["card"])
+            busy = None
+            if idle_ms is not None:
+                self.idle[g["card"]] = (now, idle_ms)
+                if prev is not None and now > prev[0] and idle_ms >= prev[1]:
+                    busy = max(0.0, min(100.0, 100.0 * (1.0 - (idle_ms - prev[1]) / ((now - prev[0]) * 1000.0))))
+            total = _first_num(dev, XE_VRAM_TOTAL)
+            used = None
+            if vram is not None and g["bdf"]:
+                used = vram.get(g["bdf"], 0) / 1024.0 ** 3
+            info.append({"card": g["card"], "bdf": g["bdf"], "cap_w": _r(g["cap_w"], 1),
+                         "max_freq_mhz": _as_int(_r(_first_num(dev, XE_MAX_FREQ), 0)),
+                         "vram_total_gib": _r(total / 1024.0 ** 3, 2) if total else None})
+            live.append({"card": g["card"], "power_w": _r(g["power_w"], 1), "busy_pct": _r(busy, 1),
+                         "freq_mhz": _as_int(_r(_first_num(dev, XE_ACT_FREQ), 0)), "temp_c": _r(g["temp_pkg_c"], 1),
+                         "vram_used_gib": _r(used, 2)})
+        return info, live
+
+
+SPEC_DRAFTS_METRIC = "vllm:spec_decode_num_drafts_total"
+SPEC_ACCEPTED_METRIC = "vllm:spec_decode_num_accepted_tokens_total"
+STEPS_METRIC = "xenithium:engine_steps_total"
+# the counters the tab shows as counters (totals since the copy started), name in the payload -> /metrics name
+COUNTER_FIELDS = (("spill_saves", "xenithium:kv_spill_saves_total"),
+                  ("spill_restores", "xenithium:kv_spill_restores_total"),
+                  ("spill_index_moved", "xenithium:kv_spill_index_moved_total"),
+                  ("preemptions", "vllm:num_preemptions_total"))
+COPY_FIELDS = ("tps", "per_request_tps", "steps_ps", "spec_steps_ps", "tok_per_step", "running", "waiting", "slots",
+               "kv_used_pct", "kv_used_tokens", "kv_pool_tokens") + tuple(k for k, _ in COUNTER_FIELDS)
+
+
+class MetricsHistory:
+    """The Metrics tab's ring buffer. source() -> (copies, port_waiting), copies = [(name, up, /metrics dict or None)]
+    (the router passes its copies, scraping each up copy's /metrics). capacity = window_s / interval_s samples, fixed;
+    the oldest drops out. Rates (tokens/s, steps/s, tokens per drafter step) are computed here, between a copy's two
+    consecutive samples; a counter that went down (the copy restarted) or a pause (no sample for 3 intervals) gives no
+    rate for that sample. Thread-safe; clock / wall are injectable for tests."""
+
+    def __init__(self, source, sysfs_root="/sys", proc_root="/proc", interval_s=METRICS_INTERVAL_S,
+                 window_s=METRICS_WINDOW_S, idle_s=METRICS_IDLE_S, clock=time.monotonic, wall=time.time):
+        self.source = source
+        self.interval_s = min(60.0, max(0.2, float(interval_s)))
+        self.window_s = float(window_s)
+        self.idle_s = min(3600.0, max(1.0, float(idle_s)))
+        self.capacity = max(1, int(math.ceil(self.window_s / self.interval_s - 1e-9)))
+        self.clock, self.wall = clock, wall
+        self.gpu = GpuLive(sysfs_root, proc_root)
+        self.ring = collections.deque(maxlen=self.capacity)
+        self.seq = 0
+        self.instance = os.urandom(4).hex()   # a new server process = a new instance: the page starts its charts again
+        self.cards = []
+        self.cv = threading.Condition()
+        self.thread = None
+        self.last_read = None
+        self.last_t = None
+        self.prev = {}                          # copy name -> (t, generation, drafts, accepted, steps)
+        self.stop_event = threading.Event()
+        self.threads_started = 0
+        self._err_at = None
+
+    # ---- sampling ----
+    def _copy_entry(self, name, up, m, now, gap):
+        e = {"name": str(name), "up": bool(up), "metrics_ok": isinstance(m, dict)}
+        if not isinstance(m, dict):
+            self.prev.pop(name, None)
+            e.update(dict.fromkeys(COPY_FIELDS))
+            return e
+        cur = (now, _finite(m.get(GENERATION_METRIC)), _finite(m.get(SPEC_DRAFTS_METRIC)),
+               _finite(m.get(SPEC_ACCEPTED_METRIC)), _finite(m.get(STEPS_METRIC)))
+        prev = None if gap else self.prev.get(name)
+        self.prev[name] = cur
+        dt = (now - prev[0]) if prev is not None else 0.0
+
+        def rate(i):
+            if prev is None or dt <= 0 or cur[i] is None or prev[i] is None or cur[i] < prev[i]:
+                return None
+            return (cur[i] - prev[i]) / dt
+
+        tps = rate(1)
+        per_step = None
+        if prev is not None and None not in (cur[2], cur[3], prev[2], prev[3]) and cur[2] > prev[2] and cur[3] >= prev[3]:
+            per_step = 1.0 + (cur[3] - prev[3]) / (cur[2] - prev[2])   # xenithium-bench's "tokens per speculative step"
+        running = _finite(m.get("vllm:num_requests_running"))
+        perc = _finite(m.get("vllm:kv_cache_usage_perc"))
+        e.update({
+            "tps": _r(tps, 1),
+            "per_request_tps": _r(tps / running, 1) if tps is not None and running else None,
+            "steps_ps": _r(rate(4), 1),
+            "spec_steps_ps": _r(rate(2), 2),
+            "tok_per_step": _r(per_step, 2),
+            "running": _as_int(m.get("vllm:num_requests_running")),
+            "waiting": _as_int(m.get("vllm:num_requests_waiting")),
+            "slots": _as_int(m.get("xenithium:request_slots")),
+            "kv_used_pct": _r(perc * 100.0, 1) if perc is not None else None,
+            "kv_used_tokens": _as_int(m.get("xenithium:kv_used_tokens")),
+            "kv_pool_tokens": _as_int(m.get("xenithium:kv_pool_tokens")),
+        })
+        for key, metric in COUNTER_FIELDS:
+            e[key] = _as_int(m.get(metric))
+        return e
+
+    def sample_once(self, now=None):
+        """Take one sample now (the sampler thread calls this every interval; tests call it with an injected now)."""
+        copies, port_waiting = self.source()
+        now = self.clock() if now is None else float(now)
+        wall = self.wall()
+        max_gap = self.interval_s * METRICS_GAP_FACTOR
+        gap = self.last_t is None or now <= self.last_t or now - self.last_t > max_gap
+        info, cards = self.gpu.read(now, max_gap)
+        names = set()
+        out = []
+        for name, up, m in copies or []:
+            names.add(name)
+            out.append(self._copy_entry(name, up, m, now, gap))
+        for name in list(self.prev):
+            if name not in names:
+                del self.prev[name]
+        sample = {"seq": 0, "t": round(now, 3), "wall": round(float(wall), 3), "gap": gap,
+                  "port_waiting": _as_int(port_waiting), "copies": out, "cards": cards}
+        with self.cv:
+            self.seq += 1
+            sample["seq"] = self.seq
+            self.ring.append(sample)
+            self.cards = info
+            self.last_t = now
+            self.cv.notify_all()
+        return sample
+
+    # ---- the lazy sampler thread ----
+    def touch(self):
+        """A reader is here: note the time and start the sampler thread if none runs."""
+        with self.cv:
+            self.last_read = self.clock()
+            if self.thread is None and not self.stop_event.is_set():
+                self.thread = threading.Thread(target=self._run, name="bline-ui-metrics", daemon=True)
+                self.threads_started += 1
+                self.thread.start()
+
+    def _run(self):
+        due = self.clock()
+        while True:
+            with self.cv:
+                if self.stop_event.is_set() or self.last_read is None or self.clock() - self.last_read > self.idle_s:
+                    self.thread = None          # nobody read for idle_s: end; the next read starts a new thread
+                    return
+            try:
+                self.sample_once()
+            except Exception as e:   # a failed sample is skipped; the exception type only, at most once a minute
+                now = self.clock()
+                if self._err_at is None or now - self._err_at >= 60.0:
+                    self._err_at = now
+                    sys.stderr.write("bline-ui: a metrics sample failed: %s\n" % type(e).__name__)
+                    sys.stderr.flush()
+            due += self.interval_s
+            delay = due - self.clock()
+            if delay < 0:            # fell behind (a slow scrape): no burst of samples to catch up
+                due, delay = self.clock(), 0.0
+            self.stop_event.wait(delay)
+
+    def stop(self):
+        self.stop_event.set()
+        with self.cv:
+            t = self.thread
+        if t is not None:
+            t.join(timeout=5)
+
+    # ---- reading ----
+    def _snapshot_locked(self, since):
+        return {"schema_version": 1, "instance": self.instance, "interval_s": self.interval_s,
+                "window_s": self.window_s, "capacity": self.capacity, "idle_stop_s": self.idle_s, "seq": self.seq,
+                "sampling": self.thread is not None, "cards": [dict(c) for c in self.cards],
+                "samples": [s for s in self.ring if since is None or s["seq"] > since]}
+
+    def snapshot(self, since=None):
+        with self.cv:
+            return self._snapshot_locked(since)
+
+    def read(self, since=None, wait_s=1.5):
+        """What GET /ui/api/metrics answers: the samples after `since` (all without it). Keeps the sampler running; when
+        it had stopped (or never ran) this waits up to wait_s for its first new sample."""
+        self.touch()
+        with self.cv:
+            fresh = bool(self.ring) and self.clock() - self.ring[-1]["t"] <= self.interval_s * METRICS_GAP_FACTOR
+            if not fresh:
+                start, end = self.seq, self.clock() + wait_s
+                while self.seq == start and not self.stop_event.is_set():
+                    left = end - self.clock()
+                    if left <= 0:
+                        break
+                    self.cv.wait(left)
+            return self._snapshot_locked(since)
