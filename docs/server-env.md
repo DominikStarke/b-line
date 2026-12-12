@@ -307,6 +307,26 @@ by cores x clock: 20 x 2,400 / (32 x 2,800) = 0.54, 16 x 2,600 / (32 x 2,800) = 
 rehearse a 12 or 16 GB card (11.8, 15.8; stricter 11.2, 15.0). A budget, not a fence: allocations past it still succeed, so
 check the card's real use too. Details, the presets and the test list: [SMALLCARD.md](SMALLCARD.md).
 
+## Windows 11 + WSL2 (WSL2 mode)
+
+Under WSL2 the card is reached through `/dev/dxg` with no `xe` driver; sysman reads no free VRAM there, a KV pool past
+the card's memory spills into Windows' shared memory instead of failing, and an idle card's memory can be paged out and
+come back wrong (a Reddit r/IntelArc user's WSL2 report; the whole story and the setup: [wsl.md](wsl.md)). WSL2 mode is
+on by itself when `/dev/dxg` exists and the kernel is Microsoft's or no `xe` driver is loaded; outside it nothing below
+applies.
+
+| variable | meaning |
+| --- | --- |
+| `XEN_WSL` | `auto` (the default, also when empty) detects; `on` / `1` forces WSL2 mode on; `off` / `0` forces it off. Another value is refused by `start-server.sh` (exit 1) and by the server (`--wsl auto|on|off`, which wins over the variable; exit 2). `start-server.sh` passes `--wsl on` / `--wsl off` when it decided, so a dry run shows it. |
+| `XEN_WSL_VRAM_MARGIN_GIB` | WSL2 mode: the free VRAM every budget reads (the hot-expert count, an auto KV pool) is Level Zero's total for the card (at most the card table's figure), less the device memory the server has allocated so far, less this margin in GiB (`0..16`; default `1.0`; another value = the default).<br><br>Gives (lower): + more hot experts (about 660 per GiB for Qwen4-35B-A3B 4-bit).<br>Takes (lower): - less room for what the count does not see (the SYCL runtime's buffers, a desktop on the same card): past the card the result is `DEVICE_LOST`, not an error at load.<br>Output: the same. |
+| `XEN_WSL_CONTEXT_CAP` | `start-server.sh`, WSL2 mode: a context or KV pool that you did not set yourself (in the environment or the settings file; a preset's or the default's) is capped at this many tokens (default `131072`; at least `4096`; `off` or `0` = no cap). `XEN_KV_POOL_TOKENS=auto` counts as not set.<br><br>Gives: + the KV pool stays in the card's memory (the report's 1M-token pool ran at 20-44 tok/s instead of 270+ in shared memory).<br>Takes: - a shorter longest conversation. |
+| `XEN_WSL_KEEPALIVE_S` | The server, after this many seconds with no request running, waiting or being read, sends itself a greedy 1-token request of a fixed prompt and checks that its answer matches the first one (a mismatch: a loud WARNING and `xenithium:idle_keepalive_mismatches_total`). `--wsl-keepalive-s` wins. Default `30` in WSL2 mode, off elsewhere; `0` = off; `1..3600`; another value is refused (exit 2).<br><br>Gives: + the card's memory is not paged out while idle (the report: replies of `!!!!!` after ~4 minutes idle until a restart; a 1-token request every 45 s prevented it).<br>Takes: - one forward pass of a 6-token prompt per interval while idle; it shows in the request and token counters. |
+
+Every server (not only in WSL2 mode) also counts replies of one punctuation token 32 or more times in a row
+(`xenithium:garbage_replies_total`, with a WARNING line): what memory that came back wrong produces. A test switch,
+`XEN_WSL_ESTIMATE=1` with WSL2 mode on, makes the engine use the estimate even where sysman reads the card (to compare
+the two on a native Linux card; [wsl.md](wsl.md#testing-on-linux)).
+
 ## Switches the server reads itself
 
 The settings in this section and the next two are read from the environment by the server itself (not by

@@ -1083,7 +1083,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     const std::vector<double> vram_free = vram_free_per_card(loader, fab, nc_);
     const bool known = !vram_free.empty();
     const double free_now = known ? *std::min_element(vram_free.begin(), vram_free.end()) : 0.0;
-    if (!known && opt.hot < 0) throw std::runtime_error("qwen38 model: sysman free VRAM unavailable; pass a hot count");
+    if (!known && opt.hot < 0) throw std::runtime_error("qwen38 model: sysman free VRAM unavailable; pass a hot count (under WSL2: XEN_WSL=1 budgets from the card's total, docs/wsl.md)");
     int64_t fit = per_total;
     double room = 0;
     if (known) {

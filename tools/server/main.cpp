@@ -41,6 +41,7 @@
 #include "xenithium/util/host_mem.hpp"
 #include "xenithium/util/json.hpp"
 #include "xenithium/util/tls.hpp"
+#include "xenithium/util/wsl.hpp"
 
 namespace core = xenithium::core;
 namespace serve = xenithium::serve;
@@ -222,6 +223,19 @@ int server_main(int argc, char **argv) {
   // device is opened or plan computed (rt/card.hpp); the flag wins over an inherited XEN_EMU_CARD
   setenv("XEN_EMU_CARD", o.emu_card.c_str(), 1);
   setenv("XEN_LAUNCH_PROFILE", o.launch_profile.c_str(), 1);  // the same way (rt/launch_profile.hpp)
+  // WSL2 mode (docs/wsl.md): decided here, before any device is opened, and handed to the device layer (l0::vram_state's
+  // memory estimate) as XEN_WSL=1 / 0, so the whole process follows one answer
+  const xenithium::util::WslProbe wsl_probe = xenithium::util::wsl_probe();
+  const bool wsl = xenithium::util::wsl_mode_of(o.wsl);
+  setenv("XEN_WSL", wsl ? "1" : "0", 1);
+  const int wsl_keepalive_s = o.wsl_keepalive_s >= 0 ? o.wsl_keepalive_s : wsl ? xenithium::util::kWslKeepaliveS : 0;
+  if (wsl)
+    std::fprintf(stderr, "server: WSL2 mode %s (%s): free VRAM is estimated from the card's total less a %.2f GiB margin "
+                         "(XEN_WSL_VRAM_MARGIN_GIB); idle keep-alive %s (docs/wsl.md)\n",
+                 xenithium::util::wsl_setting_of(o.wsl) == xenithium::util::WslSetting::automatic ? "detected" : "on (--wsl / XEN_WSL)", wsl_probe.why.c_str(), xenithium::util::wsl_margin_gib(),
+                 wsl_keepalive_s > 0 ? ("every " + std::to_string(wsl_keepalive_s) + " s idle").c_str() : "off (--wsl-keepalive-s 0)");
+  else if (wsl_probe.wsl)
+    std::fprintf(stderr, "server: WSL2 signals found (%s) but WSL2 mode is off (--wsl off / XEN_WSL=0)\n", wsl_probe.why.c_str());
   // XEN_VRAM_CAP_GIB (small-card tests, docs/SMALLCARD.md): refuse a value the budgets would silently ignore
   if (!xenithium::util::vram_cap_valid(xenithium::util::vram_cap_text())) {
     std::fprintf(stderr, "XEN_VRAM_CAP_GIB takes off or a number of GiB from 4 to 1024 (for example 11.8 for a 12 GB card)\n");
@@ -352,6 +366,8 @@ int server_main(int argc, char **argv) {
   scfg.port = o.port;
   scfg.idle_timeout_s = o.idle_timeout_s;
   scfg.sse_keepalive_ms = o.sse_keepalive_ms;
+  scfg.idle_touch_ms = wsl_keepalive_s * 1000;  // WSL2: the idle 1-token request (0 = off)
+  scfg.wsl = wsl;
   scfg.cors_origin = o.cors_origin;
   scfg.max_queue = o.max_queue;
   // The request body cap: -1 = no limit (a reverse proxy caps instead), the default 64 MiB otherwise.

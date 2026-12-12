@@ -7,6 +7,7 @@
 # compose.yaml (the default) has no docker socket, no host pid/network and no $HOME mount (issue #9 item 4).
 # XEN_COMPOSE_DEV=1 uses compose.dev.yaml instead: DEVELOPMENT ONLY, it has all four (see its warning). A variable already set in the shell
 # wins. Settings file: XEN_SETTINGS (a path inside the container, /work/... = this folder) or ./server.env.
+# Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export XEN_UID=${XEN_UID:-$(id -u)} XEN_GID=${XEN_GID:-$(id -g)}
@@ -54,6 +55,14 @@ done
 compose_file=compose.yaml
 [[ "$dev" == 1 ]] && compose_file=compose.dev.yaml
 compose=(docker compose -f "$compose_file")
+# WSL2 (docs/wsl.md): the card is /dev/dxg there, not /dev/dri; compose.wsl.yaml maps it and Windows' GPU libraries.
+# XEN_COMPOSE_WSL=0 / 1 forces it off / on.
+wsl=${XEN_COMPOSE_WSL:-}
+if [[ -z "$wsl" ]]; then wsl=0; [[ -e /dev/dxg && ! -d /dev/dri ]] && wsl=1; fi
+if [[ "$wsl" == 1 ]]; then
+  compose+=(-f compose.wsl.yaml)
+  echo "docker.sh: WSL2 (/dev/dxg, no /dev/dri): adding compose.wsl.yaml (docs/wsl.md)" >&2
+fi
 if ((${#dirs[@]})); then
   over=.cache/compose.mounts.yaml
   {

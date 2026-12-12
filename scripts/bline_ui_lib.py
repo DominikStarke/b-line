@@ -32,13 +32,18 @@
 import collections
 import http.client
 import importlib.util
+import json
 import math
 import os
 import re
+import subprocess
 import sys
+import threading
 import time
 
 __all__ = [
+    "BenchRunner",
+    "bench_summary",
     "parse_prometheus",
     "MetricsTracker",
     "power_between",
@@ -515,3 +520,194 @@ def load_sibling(module_name):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+# --- the Benchmark tab: xenithium-bench's quick suite, started from the browser -----------------------------------------
+# POST /ui/api/bench {"action": "start" | "stop"} and GET /ui/api/bench (both behind the key, as /ui/api/status). The page
+# can start ONE thing: `xenithium-bench run --suite quick` against this endpoint (about 3 minutes; the launcher's Bench
+# tab runs the same command, tools/launch/bench.cpp), stop it, and read its results. No suite, URL, flag or path comes
+# from the browser. The key goes to the benchmark in its environment (XEN_BENCH_API_KEY), never on its command line, and
+# is cut out of every log line the page is shown. Runs land where the launcher's Bench tab reads them
+# ($XEN_BENCH_RUNS, else ~/.xenithium/bench/runs), named <time>-ui-quick.
+BENCH_SUITE = "quick"
+BENCH_TAG = "ui-quick"
+BENCH_LOG_LINES = 14
+
+
+def default_bench_runs():
+    return os.environ.get("XEN_BENCH_RUNS") or os.path.join(os.path.expanduser("~"), ".xenithium", "bench", "runs")
+
+
+def _num_or_none(v):
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
+
+
+def bench_summary(results):
+    """The headline numbers of a xenithium-bench results.json (its `summary`, the fields the launcher's Bench tab reads),
+    whitelisted: numbers and short labels only, nothing else of the run file (no notes, no paths)."""
+    if not isinstance(results, dict) or results.get("tool") != "xenithium-bench":
+        return None
+    summ = results.get("summary") if isinstance(results.get("summary"), dict) else {}
+    env = results.get("env") if isinstance(results.get("env"), dict) else {}
+    config = results.get("config") if isinstance(results.get("config"), dict) else {}
+
+    def label(v):
+        return str(v)[:64] if isinstance(v, (str, int, float)) and not isinstance(v, bool) else None
+
+    def pairs(key, name_key, value_key, extra=None):
+        out = []
+        for item in summ.get(key) or []:
+            if not isinstance(item, dict):
+                continue
+            row = {name_key: label(item.get(name_key)), value_key: _num_or_none(item.get(value_key))}
+            if extra:
+                row[extra] = _num_or_none(item.get(extra))
+            out.append(row)
+        return out[:32]
+
+    return {
+        "model": label(env.get("model")),
+        "timestamp": label(env.get("timestamp")),
+        "suite": label(config.get("suite")) or BENCH_SUITE,
+        "decode_tps": _num_or_none(summ.get("decode_tps")),
+        "decode_mix": label(summ.get("decode_mix")),
+        "decode_mixes": pairs("decode_mixes", "mix", "decode_tps"),
+        "decode_by_category": pairs("decode_by_category", "category", "decode_tps"),
+        "concurrency": pairs("concurrency", "streams", "total_tps"),
+        "prefill": pairs("prefill", "depth", "prefill_tps", "ttft_ms"),
+        "deep_decode": pairs("deep_decode", "depth", "decode_tps", "ttft_ms"),
+        "peak_total_tps": _num_or_none(summ.get("peak_total_tps")),
+        "best_tokens_per_joule": _num_or_none(summ.get("best_tokens_per_joule")),
+        "quality_pct": _num_or_none(summ.get("quality_pct")),
+    }
+
+
+class BenchRunner:
+    """One benchmark at a time for the page. bench_bin: the xenithium-bench binary; runs_dir: where its runs go; url: the
+    API base it measures (this endpoint); key: the API key or None. Thread-safe (the HTTP server is threaded)."""
+
+    def __init__(self, bench_bin, runs_dir, url, key=None, clock=time.time):
+        self.bench_bin, self.runs_dir, self.url, self.key, self.clock = bench_bin, runs_dir, url, key, clock
+        self.lock = threading.Lock()
+        self.proc = None
+        self.started = None
+        self.ended = None
+        self.log_path = None
+        self.state = "idle"     # idle | running | done | failed | stopped
+        self.rc = None
+
+    def _redact(self, text):
+        if self.key:
+            text = text.replace(self.key, "(hidden)")
+        return re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", text)
+
+    def _poll_locked(self):
+        if self.proc is not None and self.state == "running":
+            rc = self.proc.poll()
+            if rc is not None:
+                self.rc = rc
+                self.ended = self.clock()
+                self.state = "done" if rc == 0 else "failed"
+                self.proc = None
+
+    def start(self):
+        """(http status, payload): 202 started, 409 one is running, 503 the benchmark tool is not built here."""
+        with self.lock:
+            self._poll_locked()
+            if self.state == "running":
+                return 409, {"error": {"message": "a benchmark is already running", "type": "conflict", "code": 409}}
+            if not (os.path.isfile(self.bench_bin) and os.access(self.bench_bin, os.X_OK)):
+                return 503, {"error": {"message": "xenithium-bench is not built here (scripts/build-host.sh xenithium-bench)",
+                                       "type": "server_error", "code": 503}}
+            os.makedirs(self.runs_dir, mode=0o700, exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(self.clock()))
+            self.log_path = os.path.join(self.runs_dir, ".%s-%d-%s.log" % (stamp, os.getpid(), BENCH_TAG))
+            env = dict(os.environ)
+            env.pop("OPENAI_API_KEY", None)
+            env.pop("XEN_BENCH_API_KEY", None)
+            if self.key:
+                env["XEN_BENCH_API_KEY"] = self.key
+            argv = [self.bench_bin, "run", "--url", self.url, "--suite", BENCH_SUITE, "--name", BENCH_TAG, "--out", self.runs_dir]
+            fd = os.open(self.log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as logf:
+                self.proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT,
+                                             env=env, cwd=self.runs_dir, start_new_session=True, close_fds=True)
+            self.started, self.ended, self.rc, self.state = self.clock(), None, None, "running"
+            return 202, {"state": "running", "suite": BENCH_SUITE}
+
+    def stop(self):
+        with self.lock:
+            self._poll_locked()
+            if self.state != "running" or self.proc is None:
+                return 409, {"error": {"message": "no benchmark is running", "type": "conflict", "code": 409}}
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+            self.rc = self.proc.returncode
+            self.proc = None
+            self.ended = self.clock()
+            self.state = "stopped"
+            return 200, {"state": "stopped"}
+
+    def _log_tail(self):
+        if not self.log_path:
+            return []
+        try:
+            with open(self.log_path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - 16384))
+                text = f.read().decode("utf-8", "replace")
+        except OSError:
+            return []
+        lines = [self._redact(l)[:300] for l in text.replace("\r", "\n").split("\n") if l.strip()]
+        return lines[-BENCH_LOG_LINES:]
+
+    def latest_result(self, since=None):
+        """(run name, summary) of the newest <time>-ui-quick run with a results.json (newer than `since`), or (None, None)."""
+        best = None
+        try:
+            names = os.listdir(self.runs_dir)
+        except OSError:
+            return None, None
+        for name in names:
+            if not name.endswith("-" + BENCH_TAG) or name.startswith("."):
+                continue
+            path = os.path.join(self.runs_dir, name, "results.json")
+            try:
+                mt = os.path.getmtime(path)
+            except OSError:
+                continue
+            if since is not None and mt < since - 1:
+                continue
+            if best is None or mt > best[0]:
+                best = (mt, name, path)
+        if best is None:
+            return None, None
+        try:
+            with open(best[2], encoding="utf-8") as f:
+                return best[1], bench_summary(json.load(f))
+        except (OSError, ValueError):
+            return best[1], None
+
+    def status(self):
+        with self.lock:
+            self._poll_locked()
+            now = self.clock()
+            out = {"state": self.state, "suite": BENCH_SUITE, "available": os.path.isfile(self.bench_bin) and os.access(self.bench_bin, os.X_OK),
+                   "elapsed_s": (round((self.ended or now) - self.started, 1) if self.started else None),
+                   "exit_code": self.rc, "log": self._log_tail() if self.state != "idle" else []}
+            state, since = self.state, self.started
+        # done: this run's results; idle: the newest earlier run's (a reload shows the last one); running, failed or
+        # stopped: none (a stopped or failed run wrote no results, and an older one must not pass for it)
+        if state == "done":
+            run, result = self.latest_result(since)
+        elif state == "idle":
+            run, result = self.latest_result(None)
+        else:
+            run, result = None, None
+        out["run"], out["result"] = run, result
+        return out

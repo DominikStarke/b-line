@@ -257,6 +257,11 @@ Linux 7.0+ kernel (`xe` driver) on Ubuntu 24.04, use the [Docker image](#-deploy
 the container, no oneAPI on the host). Testers have also reported native runs on Ubuntu 24.04.5 (see
 [Replications](#replications)), though that native path is reported-working only with exact install details unknown.
 
+**On Windows 11?** WSL2 + Docker: [docs/wsl.md](docs/wsl.md) (WSL2 mode sizes the hot experts from the card's total
+memory, caps the KV pool at 128K and keeps the idle card awake; from a Reddit r/IntelArc user's B60 report; not tested
+by us on Windows). Before installing, step 1 shows which models fit your cards and RAM, with the speed measured for
+those cards and its source, or "not measured" ([install.md](docs/install.md#which-model-the-table-in-step-1)).
+
 It serves an OpenAI API with a generated key (file, never printed). With 3 or more cards it runs several copies behind a
 small router. A built-in localhost web chat and status page is served at `/ui` (the router's port with several copies,
 `--port + 1` with one copy; `--no-ui` skips it; the key is typed once per browser tab and kept only in that tab). Every

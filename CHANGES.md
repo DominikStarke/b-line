@@ -18,6 +18,70 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
+## 1.0 candidate, user experience (Dec 2026, Eastern, unreleased): Windows 11 + WSL2 mode, a model table with measured speeds in the installer, a Benchmark tab in the web page, a 24 GB card preset
+
+Native Linux serving is unchanged: WSL2 mode only turns on under WSL2 (or with `XEN_WSL=1`), the installer installs
+what it installed before unless you pick another row, and the new presets are used only by name.
+
+- **WSL2 mode** (new [docs/wsl.md](docs/wsl.md); credit: a Reddit r/IntelArc user's WSL2 report, an Arc Pro B60 24 GB
+  under Windows 11 + WSL2 + Docker, Level Zero through `/dev/dxg`, no xe driver). Detected when `/dev/dxg` exists and the
+  kernel is Microsoft's or no `xe` driver is loaded (`util/wsl.hpp`); `XEN_WSL` / `--wsl auto|on|off` overrides.
+  - Engine: sysman reads no free VRAM under WSL2, so the hot-expert count had to be set by hand (10,240 of 10,240 ended in
+    `DEVICE_LOST`). `l0::vram_state` now gives an estimate there: Level Zero's total for the card (cut to the card
+    table's figure if the driver counts shared memory), less the device memory this process allocated (counted in
+    `l0::Context::alloc` / `free`, new `l0::device_bytes_in_use`), less `XEN_WSL_VRAM_MARGIN_GIB` (default 1.0). Every
+    budget that read sysman (the auto hot-expert count, an auto KV pool, the qwen35 pool) works from it unchanged, with
+    one log line per card saying what it budgeted from. Outside WSL2 mode the function returns what it did before. A
+    test switch, `XEN_WSL_ESTIMATE=1` (with WSL2 mode on), uses the estimate even where sysman reads the card, so the
+    two can be compared on a native Linux card.
+  - `scripts/start-server.sh`: a context or KV pool you did not set yourself is capped at `XEN_WSL_CONTEXT_CAP`
+    (131072; `off`) in WSL2 mode: the Qwen4 preset's 1M-token pool spilled into Windows' shared memory (20-44 tok/s
+    instead of 270+). Your own `XEN_CONTEXT` / `XEN_KV_POOL_TOKENS` are kept. It passes `--wsl on|off` when it decided.
+  - Server: an idle keep-alive (`--wsl-keepalive-s` / `XEN_WSL_KEEPALIVE_S`; 30 s in WSL2 mode, off elsewhere): with
+    nothing running, waiting or being read, it submits one greedy 1-token request of a fixed prompt to the engine (no
+    client sees it), so Windows does not page the idle card's memory out (the report: `!!!!!` replies after ~4 minutes
+    idle; a 1-token request every 45 s prevented it). Its answer is compared with the first one; a different token is a
+    loud WARNING and `xenithium:idle_keepalive_mismatches_total` (beside `xenithium:idle_keepalive_total` and `xenithium:idle_keepalive_failures_total`).
+  - Server, every mode: a reply of one punctuation token 32 or more times in a row logs a WARNING and counts in
+    `xenithium:garbage_replies_total`.
+  - Docker: `compose.wsl.yaml` (the container gets `/dev/dxg` instead of `/dev/dri`, `/usr/lib/wsl` read-only and
+    `XEN_WSL=1`; needs Compose 2.24.4+ for `!override`), added by `scripts/docker.sh` by itself when `/dev/dxg` is there
+    and `/dev/dri` is not (`XEN_COMPOSE_WSL` forces it); `docker/entrypoint.sh` puts `/usr/lib/wsl/lib` on the library
+    path when `/dev/dxg` exists. `scripts/install.sh` stops under WSL2 with a pointer to the Docker route.
+  - Not tested on Windows by us (no Arc card there); docs/wsl.md lists what to test.
+- **Installer: which model, and how fast** (`scripts/bline-recommend.py`, `scripts/data/expected-speed.json`). Step 1
+  shows, after the cards and RAM are found, the models this installer can set up (Qwen4-35B-A3B 4-bit and 8-bit on 1 / 2
+  cards per copy, Qwen3.8-Flash-Next on 1 / 2 / 4) with: whether each fits (the installer's own VRAM and RAM rules), the
+  measured speed for exactly these cards (B70: 439-443 / 322-334 tok/s for one user on 2 / 1 cards; B65 and B60 from the
+  testers' reports), who measured it and where it is written, and the other shipped presets (Flint, Qwen3.8-27B, Swift)
+  with their documented figures. A combination nobody measured reads "not measured" (mixed card types: "not measured
+  (mixed cards)"); no number is scaled or estimated, and a test re-finds every number in the document it cites. The
+  default is the fitting row with the highest measured one-user speed, which on every layout is what the installer
+  installed before; on a terminal (a real run, no `--yes`, no `--model` / `--bits` / `--copies-of`) it asks, and Enter
+  takes the default. `--model`, `--bits` and `--copies-of` still decide when given.
+- **Web page: a Benchmark tab.** It runs `xenithium-bench run --suite quick` against the page's own port (the launcher's
+  Bench tab command; about 3 minutes) and shows the headline table (decode, the mixes, 1 / 4 / 8 users, prompt reads,
+  decode at 32K, quality, tokens per joule). New `GET` / `POST /ui/api/bench` on the router and the single-copy UI:
+  behind the key, the same security headers, and the browser can only send `{"action": "start"}` or `{"action":
+  "stop"}` (one run at a time; nothing about the suite, URL or flags comes from the page). The key goes to the benchmark
+  as `XEN_BENCH_API_KEY` in its environment, never on its command line, and is cut out of the log lines shown; the
+  results are whitelisted to the headline numbers (no notes, no paths). `--bench-bin` / `--bench-runs` on both scripts.
+- **One 24 GB card**: presets `qwen4-35b-a3b-24gb` (text) and `qwen4-35b-a3b-24gb-vision` for one Arc Pro B60: 128K
+  context and KV pool, 4 slots, `XEN_RESERVE=1.6`, the recorded hot-expert ranking, and a hot-expert ceiling of 9,500
+  (vision off) / 8,500 (vision on), from the community reports (issue #6: the engine kept 9,051-9,182 on a native B60 at a
+  262K pool; the WSL2 report: 9,500 worked at 128K, 10,240 = `DEVICE_LOST`, 8,500 safe with vision). Named only
+  (`XEN_PRESET_EXPLICIT`): `PRESET=qwen4-35b-a3b-24gb scripts/b70/serve-1card.sh` (new `PRESET` there: the preset's slots,
+  pool, vision and reserve become that script's defaults). The B65 is a 32 GB card and keeps the normal settings.
+- Tests: new host gate `wsl-host` (detection over fake trees, the estimate and its cap, `--wsl` / `--wsl-keepalive-s` and
+  their env, the keep-alive end to end over a scripted engine: off by default, sent only when idle, never while a
+  request runs, the mismatch counted; the garbage guard); new host suites `tests/install/test-wsl.py` (start-server's
+  WSL2 caps and overrides, the presets through `serve-1card.sh`, the Docker files) and
+  `tests/install/test-recommend.py` (the speed rows and their cites, the table on typical machines, the defaults);
+  `test-ui.py` gets a `bench` section (the route's key rules, start / stop / status, one at a time, the key never shown,
+  the whitelist, a failing and a stopped run, the single-copy UI, `--no-ui`) and the auditor allows the sixth fetch root
+  `END_BENCH`; `test-install.sh` checks the table, a pick of another row (8-bit, Qwen3.8), a bad pick, flags deciding,
+  and the WSL2 stop.
+
 ## rc9 (Dec 2026, Eastern, unreleased): Tier-2 reload fix (a session could be restored from another one's saved state), spill index across restarts, media input fixes
 
 With KV spill off and no image or video input, rc9 gives the same answers as rc8. With spill on, a reload from disk now

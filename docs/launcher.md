@@ -1,5 +1,7 @@
 # The launcher: `scripts/launch.sh`
 
+<sub>Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).</sub>
+
 A full-screen terminal interface for `xenithium-server`: pick a model, edit its settings (each model keeps its own
 file, `models/<id>.env`, started from the shipped preset `models/presets/<id>.env`) with their documentation beside them, see the exact command `scripts/start-server.sh`
 will run, launch it, and watch the server load and serve.
@@ -104,6 +106,9 @@ Four tabs, `1`-`4` or `Tab`; the Chat tab is hidden for now, so the header shows
 - the tab refuses to send while no server runs (`r` launches one) or while it is still loading.
 
 **Benchmark** (`3`)
+
+(The web page at `/ui` has a Benchmark tab too: it runs the same `xenithium-bench run --suite quick` from the browser and
+writes to the same runs folder, so its runs show up here; [install.md](install.md#web-ui).)
 
 - The tab splits in two: the runs list on top, and below it a log panel that tails the
   benchmark's output (`build/launch/bench.log`) live while a run is in flight. `j` `k` scroll it,

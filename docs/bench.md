@@ -1,5 +1,7 @@
 # xenithium-bench
 
+<sub>Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).</sub>
+
 New to the tool? Start with the [benchmarking guide](bench-guide.md): suites, scenarios and how to bench another
 endpoint, step by step. This page is the full reference.
 
@@ -30,7 +32,9 @@ build/xenithium-bench html    RUN [FILE]                   # the run's HTML page
 `scripts/bench.sh [name]` wraps a run: with no `URL` it checks that the cards are free, starts this tree's server from
 `server.env`, records every effective server flag and the host as notes, samples board power, runs the benchmark and
 stops the server; with `URL=...` it only runs against that endpoint. The launcher's Benchmark tab (`3`, then `r`) runs the
-same binary against the server it started ([launcher.md](launcher.md)).
+same binary against the server it started ([launcher.md](launcher.md)). The web page at `/ui` has a Benchmark tab that
+runs `--suite quick` against its own port and shows the headline table; it can only start, stop and read that one suite
+([install.md](install.md#web-ui)).
 
 ## Options of `run`
 

@@ -1596,6 +1596,24 @@ const char *brief_of(std::string_view key) {
        "Takes (bigger): - pinned host RAM."},
       {"XEN_SPILL_BOUNCE_MIB",
        "Tier-2 KV spill with batched copies: the bounce buffer of one copy, in MiB (1-1024, default 64); with the writer also the size of one staging chunk."},
+      {"XEN_WSL",
+       "Windows 11 + WSL2 mode (docs/wsl.md): the card through /dev/dxg, no xe driver. Free VRAM is then estimated from the card's total, a context or KV pool you did not set is capped at 128K, and the idle keep-alive is on.\n"
+       "\n"
+       "`auto`  detect it (/dev/dxg with a Microsoft kernel or no xe driver; the default)\n"
+       "`on`  force it on\n"
+       "`off`  force it off"},
+      {"XEN_WSL_VRAM_MARGIN_GIB",
+       "WSL2 mode: GiB kept below the free-VRAM estimate (the card's total less what the server allocated), 0-16, default 1.0.\n"
+       "\n"
+       "Gives (lower): + more hot experts (about 660 per GiB for Qwen4-35B-A3B 4-bit).\n"
+       "Takes (lower): - less room for what the estimate does not see; past the card the result is DEVICE_LOST."},
+      {"XEN_WSL_CONTEXT_CAP",
+       "WSL2 mode, start-server.sh: a context or KV pool you did not set yourself is capped at this many tokens (default 131072; `off` = no cap). A pool past the card's memory spills into Windows' shared memory, many times slower."},
+      {"XEN_WSL_KEEPALIVE_S",
+       "Seconds without a request before the server sends itself a greedy 1-token request and checks its answer (WSL2: keeps Windows from paging the idle card's memory out).\n"
+       "\n"
+       "`empty`  30 in WSL2 mode, off elsewhere\n"
+       "`0`  off"},
   };
   for (const auto &[k, v] : t)
     if (key == k) return v;
@@ -2790,6 +2808,33 @@ std::vector<Spec> schema() {
     s.hi = 65536;
     s.allow_empty = true;
     s.unit = "MiB";
+  }
+  {
+    auto &s = add("XEN_WSL", "WSL2 mode", rt, Kind::Choice);
+    s.diag = true;
+    s.choices = {"auto", "on", "off"};
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_WSL_VRAM_MARGIN_GIB", "WSL2: VRAM margin", rt, Kind::Float);
+    s.diag = true;
+    s.lo = 0;
+    s.hi = 16;
+    s.allow_empty = true;
+    s.unit = "GiB";
+  }
+  {
+    auto &s = add("XEN_WSL_CONTEXT_CAP", "WSL2: context / KV pool cap", rt, Kind::Text);
+    s.diag = true;
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_WSL_KEEPALIVE_S", "WSL2: idle keep-alive", rt, Kind::Int);
+    s.diag = true;
+    s.lo = 0;
+    s.hi = 3600;
+    s.allow_empty = true;
+    s.unit = "s";
   }
   {
     auto &s = add("XEN_SPILL_BOUNCE_MIB", "Tier-2 spill: bounce buffer (MiB)", dg, Kind::Int);
