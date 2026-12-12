@@ -6,9 +6,12 @@
 #include <netinet/in.h>
 #include <pwd.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -691,6 +694,82 @@ void test_report() {
         "run file: an older run keeps its mode (from its corpus before the modes), its corpus under the new name; compare warns against a newer one");
 }
 
+// The login name of the account the tests run as ("" if it has none).
+std::string login_name() {
+  const passwd *pw = getpwuid(geteuid());
+  return pw ? std::string(pw->pw_name) : std::string();
+}
+
+// The page masks the home directory where a path starts with it ($HOME) and the login name where it stands as its own
+// word ($USER). Whether the home folder's name is the login name depends on the machine: a container can run the tests
+// as root with HOME=/home/<someone> (issue #6), so nothing here assumes it. The home path inside another path is not
+// $HOME; what stays of it is the path itself with only the login name masked, a whole word at a time.
+void check_home_mask(const std::string &home, const char *which) {
+  const std::string user = login_name();
+  b::Run leak = sample_run(200);
+  leak.info.notes.push_back({"XEN_MODEL", home + "/models/qwen"});
+  const std::string inside = "/mnt" + home + "/data";  // the home path inside another path
+  leak.info.notes.push_back({"XEN_DRAFTER_INT4", inside});
+  const std::string masked = b::render_html(leak);
+  CHECK(masked.find(home + "/models/qwen") == std::string::npos && masked.find("$HOME/models/qwen") != std::string::npos,
+        "html (%s): a path under the home directory is masked to $HOME", which);
+  CHECK(masked.find("/mnt$HOME") == std::string::npos, "html (%s): the home path inside another path is not $HOME", which);
+  std::string kept;  // `inside` with every word (a run of letters, digits and _) that is the login name made $USER
+  for (size_t i = 0; i < inside.size();) {
+    const auto wordy = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; };
+    size_t j = i;
+    while (j < inside.size() && wordy(inside[j])) ++j;
+    if (j == i) {
+      kept += inside[i++];
+      continue;
+    }
+    const std::string word = inside.substr(i, j - i);
+    kept += user.size() > 3 && word == user ? std::string("$USER") : word;
+    i = j;
+  }
+  CHECK(masked.find(kept) != std::string::npos, "html (%s): the home path inside another path stays as written, the login name masked (%s)", which,
+        kept.c_str());
+}
+
+// The same checks in fresh processes (the page reads HOME once per process) with HOME set by the test: to a folder
+// whose name is not the login name (issue #6's container: the tests ran as one account, HOME was another's), and to
+// one named as the login name (the usual machine).
+void test_home_mask_other_homes() {
+  const std::string user = login_name();
+  char tpl[] = "/tmp/xen-bench-home-XXXXXX";
+  if (!::mkdtemp(tpl)) {
+    CHECK(false, "html: a scratch folder for the HOME cases (mkdtemp: %s)", std::strerror(errno));
+    return;
+  }
+  const std::string base = tpl;
+  const std::string other = user == "someone_else" ? "someone_other" : "someone_else";
+  for (const std::string &name : {other, user}) {
+    if (name.empty()) continue;
+    const std::string home = base + "/" + name;
+    std::filesystem::create_directories(home);
+    std::vector<std::string> env_s{"HOME=" + home};  // this environment with HOME replaced, built before the fork
+    for (char **e = environ; *e; ++e)
+      if (std::strncmp(*e, "HOME=", 5) != 0) env_s.emplace_back(*e);
+    std::vector<char *> envp;
+    for (std::string &e : env_s) envp.push_back(e.data());
+    envp.push_back(nullptr);
+    char arg0[] = "xenithium-test-bench", arg1[] = "--home-mask";
+    char *argv_child[] = {arg0, arg1, nullptr};
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+      ::execve("/proc/self/exe", argv_child, envp.data());
+      ::_exit(127);
+    }
+    int st = 0;
+    if (pid > 0) ::waitpid(pid, &st, 0);
+    CHECK(pid > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+          "html: with HOME=%s (its folder %s the login name %s), the home path is masked only where a path starts with it",
+          home.c_str(), name == user ? "is" : "is not", user.c_str());
+  }
+  std::error_code ec;
+  std::filesystem::remove_all(base, ec);
+}
+
 void test_html() {
   b::Run run = sample_run(200);
   run.info.model = "model <27B> & co";
@@ -743,14 +822,9 @@ void test_html() {
     const size_t in_page = occurrences(b::render_html(sample_run(200)));
     CHECK(occurrences(masked) == in_page && masked.find("$USER/drafter") != std::string::npos,
           "html: the login name is masked to $USER wherever it stands as its own word (%zu in the page itself)", in_page);
-    if (const char *home = std::getenv("HOME"); home && std::strlen(home) > 1) {
-      leak.info.notes.push_back({"XEN_MODEL", std::string(home) + "/models/qwen"});
-      leak.info.notes.push_back({"XEN_DRAFTER_INT4", "/mnt" + std::string(home) + "/data"});  // the home path inside another path
-      masked = b::render_html(leak);
-      CHECK(masked.find(home) == std::string::npos && masked.find("$HOME/models/qwen") != std::string::npos, "html: a path under the home directory is masked to $HOME");
-      CHECK(masked.find("/mnt$HOME") == std::string::npos, "html: the home path inside another path is not $HOME");
-    }
   }
+  if (const char *home = std::getenv("HOME"); home && std::strlen(home) > 1) check_home_mask(home, "the HOME of this run");
+  test_home_mask_other_homes();
   if (const char *keep = std::getenv("XEN_TEST_BENCH_HTML")) std::ofstream(keep) << page;  // to look at it
 }
 
@@ -1156,7 +1230,13 @@ void test_real_world() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char **argv) {
+  if (argc > 1 && std::strcmp(argv[1], "--home-mask") == 0) {  // a child of test_home_mask_other_homes(), HOME set by it
+    const char *home = std::getenv("HOME");
+    if (home && std::strlen(home) > 1) check_home_mask(home, "HOME set by the test");
+    std::printf("home-mask (HOME=%s, login %s): %d checks, %d failed\n", home ? home : "", login_name().c_str(), g_checks, g_failures);
+    return g_failures ? 1 : 0;
+  }
   test_http_decoder();
   test_sse();
   test_stats();

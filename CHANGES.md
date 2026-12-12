@@ -119,6 +119,12 @@ only by name.
   the whitelist, a failing and a stopped run, the single-copy UI, `--no-ui`) and the auditor allows the sixth fetch root
   `END_BENCH`; `test-install.sh` checks the table, a pick of another row (8-bit, Qwen3.8), a bad pick, flags deciding,
   and the WSL2 stop.
+- **Tests: the `bench` host gate no longer fails in a container whose account is not the home folder's owner** (issue
+  #6, reported by ufaf0052: 48 of 49 host gates in their Docker build, `HOME=/home/<them>`, the tests most likely run as
+  another account such as root). Its "home path inside another path" case passed only when the login name equalled the
+  home folder's name (the login-name mask then hid the path). The check now compares with what the two rules give for
+  that path, whatever the names, and two new cases run the page in fresh processes with `HOME` set to a folder named as
+  the login name and to one that is not. The report page itself is unchanged.
 
 ## rc9 (Dec 2026, Eastern, unreleased): Tier-2 reload fix (a session could be restored from another one's saved state), spill index across restarts, media input fixes
 
