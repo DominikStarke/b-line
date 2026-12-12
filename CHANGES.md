@@ -125,6 +125,10 @@ only by name.
   home folder's name (the login-name mask then hid the path). The check now compares with what the two rules give for
   that path, whatever the names, and two new cases run the page in fresh processes with `HOME` set to a folder named as
   the login name and to one that is not. The report page itself is unchanged.
+- **Docs: community rows** in `docs/b70-cookbook.md` (issue #6, ufaf0052): rc9 against `326ce187` on one Arc Pro B60
+  with spill off, their label "1× B60, Gen3 x8, DDR3 host, pre-d22d73d8 checkpoint, spill off": the same speed within
+  the launch-to-launch spread, and the 32K cold first-token gap seen on rc2 and rc7.1 with spill on is not there with
+  spill off.
 
 ## rc9 (Dec 2026, Eastern, unreleased): Tier-2 reload fix (a session could be restored from another one's saved state), spill index across restarts, media input fixes
 

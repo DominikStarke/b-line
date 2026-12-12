@@ -664,7 +664,25 @@ A tester's own numbers from nxtlvlyt/b-line [issue #6](https://github.com/nxtlvl
 Power during decode about 119 W, about 1.7 tok/J.
 
 - **Speed is the same on the three builds:** decode, concurrency and prefill agree within the run-to-run spread (build A alone spans 248 to 261 tok/s between launches). The tester's earlier 261 vs about 310 tok/s comparison came from their own non-streaming script and is withdrawn; `xenithium-bench` shows no gap.
-- **One consistent difference, the cold TTFT of the 32K deep-decode step:** A reads 8.94 s on all four launches, B and C read 9.67 to 11.34 s. The plain 32K prefill TTFT in the same runs is the same everywhere (about 8.54 s). The B and C logs show `Tier-2 save of slot N (4096 / 7936 tokens) held the scheduler 1380-2295 ms` with the spill folder on a consumer NVMe drive. The tester has not confirmed the cause with a spill-off run. On our side the Qwen4 launch path did not turn the background spill writer on (only the Qwen3.8 one did); a fix that turns it on is queued.
+- **One consistent difference, the cold TTFT of the 32K deep-decode step:** A reads 8.94 s on all four launches, B and C read 9.67 to 11.34 s. The plain 32K prefill TTFT in the same runs is the same everywhere (about 8.54 s). The B and C logs show `Tier-2 save of slot N (4096 / 7936 tokens) held the scheduler 1380-2295 ms` with the spill folder on a consumer NVMe drive. The rc9 runs below, with spill off, show no such gap, which fits that cause. On our side the Qwen4 launch path did not turn the background spill writer on (only the Qwen3.8 one did) until rc8, which turns it on whenever spill is on.
+
+**rc9 against `326ce187`, spill off** (12 Dec 2026; their label for these rows: **"1× B60, Gen3 x8, DDR3 host, pre-d22d73d8 checkpoint, spill off"**). The tester moved this B60 server from `326ce187` to rc9 (`a7e4885`) and runs it in production.
+
+- **Build:** the Docker route as before: the engine compiled inside the `deps` stage image with `scripts/b70/build.sh --test` (rc9's `deps` stage is the same as `326ce187`'s: Ubuntu 26.04, oneAPI 2026.2), nothing installed on the host. Host tests 48 of 49: the `bench` failure was the test's own assumption that the login name is the home folder's name, fixed in rc10 (CHANGES).
+- **Bench:** the same method and labels as the table above (rc2's `xenithium-bench` binary, `--suite quick --thinking off`, seed 1, loopback, a fresh launch for every run, clocks and ASPM at defaults), window A C C A. Both builds in the same image with the same five preset keys plus `XEN_THINKING_BUDGET=8192 XEN_EFFORT_RAISE=1 XEN_MTP_DEPTH=0`. KV spill off for both.
+
+| tok/s unless noted; label: 1× B60, Gen3 x8, DDR3 host, pre-d22d73d8 checkpoint, spill off | decode, benchmark mix | agentic mix | C=1 total | C=4 total | C=8 total | prefill 32K | 32K deep-decode, cold TTFT |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| A5 326ce187 | 251 | 238 | 202 | 335 | 331 | 3,674 | 8.94 s |
+| C1 rc9 | 253 | 244 | 203 | 344 | 339 | 3,666 | 8.96 s |
+| C2 rc9 | 251 | 239 | 208 | 329 | 331 | 3,671 | 8.95 s |
+| A6 326ce187 | 258 | 241 | 205 | 338 | 333 | 3,674 | 8.94 s |
+
+- Hot experts 9182 on `326ce187`, 9172 on rc9; 0 failed requests in all four runs.
+- **Speed:** rc9 is within `326ce187`'s own launch-to-launch spread.
+- **32K cold TTFT:** with spill off, rc9 reads the same as `326ce187` (8.95-8.96 s against 8.94 s). The 0.7 to 2.4 s gap on rc2 and rc7.1 above was with spill on. The tester has not run rc8's background writer with spill on, so whether it closes the gap is not measured.
+- **After the switch:** `json_object` 20/20; tool calling, 20 cases: 20/20 with `reasoning_effort: "low"` (what their clients send), 17/20 with thinking off (the same as `326ce187` with thinking off).
+- Moving straight from a commit older than rc2: rc2's loopback default ([#9](https://github.com/nxtlvlyt/b-line/issues/9)) refuses a `0.0.0.0` bind without a key (exit 2), as documented. Their port is behind an authenticating proxy, so they set `XEN_ALLOW_INSECURE_BIND=1`.
 
 #### 2 x Arc Pro B70, Qwen3.8-Flash-Next on rc3 and rc7 (issue #16)
 
