@@ -1826,9 +1826,11 @@ def sec_latency(work):
     # --- the page: charts, download, escaping
     html = open(INDEX, encoding="utf-8").read()
     ids = re.findall(r'\{ id: "([a-z0-9]+)", title: ', html)
-    for want_id in ("ttft", "itl", "e2e", "queue", "pfdec", "prefix", "accept", "rate", "plen", "glen", "temp"):
+    for want_id in ("ttft", "itl", "e2e", "queue", "pfdec", "prefix", "accept", "rate", "ended", "plen", "glen", "temp"):
         check(S, "page: chart %s defined" % want_id, want_id in ids, ids)
-    check(S, "page: 20 charts in all (the 9 of c583 + 11)", len(ids) == 20, len(ids))
+    check(S, "page: 21 charts in all (the 9 of c583 + 12)", len(ids) == 21, len(ids))
+    check(S, "page: requests started / ended and prefill speed are trailing-window averages and say so",
+          "function mxTrail(" in html and html.count("mxTrail(function") >= 3 and "smoothed as a trailing 30 s average" in html)
     check(S, "page: a Last 10 min / Last hour switch and CSV / JSON download buttons",
           all(x in html for x in ('id="mx-view-live"', 'id="mx-view-hour"', 'id="mx-dl-csv"', 'id="mx-dl-json"')))
     check(S, "page: the download is built in the page (Blob + object URL + download attribute), no fetch, no data: URL, no new network use",

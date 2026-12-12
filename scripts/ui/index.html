@@ -2036,6 +2036,20 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     }
     return out;
   }
+  /* a trailing mean over the last latWindow seconds of readings (15 of 2 s live, 6 of 10 s in the hour view): the same window
+     the percentile charts use; readings without a value are skipped, a window with none gives no point */
+  function mxTrail(fn) {
+    var raw = null, n = Math.max(1, Math.round(mx.latWindow / (mx.interval > 0 ? mx.interval : 2)));
+    return function (s) {
+      var i, k, tot, c;
+      if (raw === null) { raw = []; for (i = 0; i < mx.samples.length; i += 1) { raw.push(fn(mx.samples[i])); } }
+      i = mx.samples.indexOf(s);
+      if (i < 0) { return fn(s); }
+      tot = 0; c = 0;
+      for (k = Math.max(0, i - n + 1); k <= i; k += 1) { if (raw[k] !== null && raw[k] !== undefined) { tot += raw[k]; c += 1; } }
+      return c ? tot / c : null;
+    };
+  }
   function mxFinishReasons() {
     var order = ["stop", "length", "cancelled", "error", "expired"], seen = {}, out = [], i, j, k, cs, fp;
     for (i = 0; i < mx.samples.length; i += 1) {
@@ -2106,9 +2120,9 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
       sub: "Time a request waited for a slot. " + MX_LAT_SUB,
       series: function () { return mxPct3("queue", 1000); } },
     { id: "pfdec", title: "Prefill and decode speed (tok/s)", unit: "tok/s", digits: 0,
-      sub: "Prompt tokens the engine prefilled per second, next to the tokens it generated per second.",
+      sub: "Prompt tokens the engine prefilled per second, smoothed as a trailing 30 s average (60 s in the hour view) because prefill comes in bursts, next to the tokens it generated per second (as read, not smoothed).",
       series: function () {
-        return [mxSeries("prefill", "prefill (prompt tokens)", 1, function (s) { return mxSum(s, "prompt_tps"); }),
+        return [mxSeries("prefill", "prefill (prompt tokens), trailing average", 1, mxTrail(function (s) { return mxSum(s, "prompt_tps"); })),
                 mxSeries("decode", "decode (generated tokens)", 2, function (s) { return mxSum(s, "tps"); })];
       } },
     { id: "prefix", title: "Prefix-cache hit rate (%)", unit: "%", digits: 1, fixed: [0, 100],
@@ -2117,14 +2131,19 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     { id: "accept", title: "Drafter acceptance (%)", unit: "%", digits: 1, fixed: [0, 100],
       sub: "Draft tokens the model accepted out of those proposed in each interval; empty without a drafter or when idle.",
       series: function () { return mxCopySeries("spec_accept_pct", null, "drafter acceptance"); } },
-    { id: "rate", title: "Requests per second", unit: "requests/s", digits: 2,
-      sub: "Requests that started and requests that ended, by the reason they ended.",
+    { id: "rate", title: "Requests started per second", unit: "requests/s", digits: 2,
+      sub: "Requests that began, as a trailing 30 s rate (60 s in the hour view): one reading of 2 s holds too few requests to give a steady rate.",
       series: function () {
-        var out = [mxSeries("started", "started", 1, function (s) { return mxSum(s, "started_ps"); })], rs = mxFinishReasons(), i;
+        return [mxSeries("started", "started", 1, mxTrail(function (s) { return mxSum(s, "started_ps"); }))];
+      } },
+    { id: "ended", title: "Requests ended per second, by reason", unit: "requests/s", digits: 2,
+      sub: "Requests that ended, one line per reason, as a trailing 30 s rate (60 s in the hour view).",
+      series: function () {
+        var out = [], rs = mxFinishReasons(), i;
         for (i = 0; i < rs.length; i += 1) {
           (function (r, slot) {
-            out.push(mxSeries("fin:" + r, "ended: " + r, slot, function (s) { return mxFinishRate(s, r); }));
-          }(rs[i], i + 2));
+            out.push(mxSeries("fin:" + r, r, slot, mxTrail(function (s) { return mxFinishRate(s, r); })));
+          }(rs[i], i + 1));
         }
         return out;
       } },

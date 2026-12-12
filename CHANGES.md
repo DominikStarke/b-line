@@ -106,7 +106,7 @@ only by name.
   queue and prefill histograms keep their names and now use vLLM's bucket layouts plus finer bounds; one clock read and
   one bucket add per request per step, 10 ns each in a host micro-benchmark). The tab charts p50 / p90 / p99 of the first
   token, the inter-token gap, end-to-end and queue time, prompt and output lengths (from histogram deltas), prefill next to
-  decode speed, prefix-cache hit rate, drafter acceptance, request rate by finish reason and card temperature; "Last hour"
+  decode speed (prefill as a trailing 30 s average), prefix-cache hit rate, drafter acceptance, requests started and ended per second by reason (trailing 30 s rates; 60 s in the hour view) and card temperature; "Last hour"
   keeps 360 readings of 10 s in bounded memory; the readings on screen download as CSV or JSON.
 - **Web page: a Metrics tab.** Live charts of the last 10 minutes, a reading every 2 s: decode speed (all requests, per
   request), requests running / waiting, KV cache use, engine steps per second, tokens per step with the drafter, each
