@@ -137,7 +137,8 @@ const char *brief_of(std::string_view key) {
        "Takes: - speed of each single stream (the streams share every step).\n"
        "KV context: on qwen35 / llama / flint every slot keeps its own state in VRAM, so more slots leave a smaller pool. On qwen38 the pool grows with the slots, up to 4 contexts.\n"
        "\n"
-       "Limits: qwen38 and qwen35 up to 16, llama and flint up to 8. qwen38 on four cards takes up to 64; each slot above 16 takes about 0.05 GiB of VRAM per card."},
+       "Limits: qwen38 and qwen35 up to 16, llama and flint up to 8. qwen38 on four cards takes up to 64; each slot above 16 takes about 0.05 GiB of VRAM per card.\n"
+       "Opt-in: qwen38 on one or two cards takes 17 to 32 slots with XEN_SLOTS_WIDE=1 (set in the server's environment) and XEN_STEP_ROWS 32. More total speed with many users, slower per user above 16 streams (drafting turns off). Each slot above 16 takes about 0.1 GiB per card on one card, 0.05 on two (docs/server-env.md)."},
       {"XEN_CONTEXT",
        "The longest conversation ONE request may reach, prompt plus answer. It is the API's `max_model_len`.\n"
        "\n"
@@ -568,6 +569,15 @@ const char *brief_of(std::string_view key) {
        "Gives (1): + a free card for a second server.\n"
        "Takes (1): - decode and prompt reading speed (far fewer experts fit in VRAM), - KV pool.\n"
        "Note: each card count keeps its own settings in `models/<id>.tp<N>.env`. Changing this loads that file; `s` saves into it."},
+      {"XEN_SLOTS_WIDE",
+       "Lets qwen38 on one or two cards run 17 to 32 slots (XEN_SLOTS); without it they stop at 16. Four cards take 64 either way.\n"
+       "\n"
+       "`empty`  off (the default): more than 16 slots on one or two cards are refused at start\n"
+       "`1`  on: 17 to 32 slots; needs XEN_STEP_ROWS 32\n"
+       "\n"
+       "Gives (1): + total speed with many users, a few percent more in all at 32 users (5 to 6 % in our test on Arc Pro B70 cards).\n"
+       "Takes (1): - speed of each user above 16 streams (drafting turns off; each user gets about half the speed at 32 users), - VRAM: about 0.1 GiB per slot above 16 on one card, 0.05 on two, so the KV pool and the hot experts get less.\n"
+       "Output: the same."},
       {"XEN_W8_ONE_CARD",
        "Serve a qwen38 bake whose experts are 8-bit (`BITS=8`, qwen4-quant.md) on one card: the int8 experts alone take 30.1 GiB of a 31.3 GiB card, so the server refuses it on one card unless this is set.\n"
        "\n"
@@ -1707,6 +1717,12 @@ std::vector<Spec> schema() {
   {  // the int8-experts escape hatch: qwen38's serve.cpp refuses a BITS=8 bake on one card unless this is set;
     // scripts/b70/serve-1card.sh sets it. Not a start-server.sh setting, so .diag as XEN_PF_LOG.
     auto &s = add("XEN_W8_ONE_CARD", "One-card int8 experts", cap, Kind::Bool);
+    s.diag = true;
+    s.scope = Scope::Qwen38;
+    s.allow_empty = true;
+  }
+  {  // the opt-in for 17..32 slots on one or two cards (the server reads it itself; not a start-server.sh setting: .diag)
+    auto &s = add("XEN_SLOTS_WIDE", "17 to 32 slots on one or two cards", cap, Kind::Bool);
     s.diag = true;
     s.scope = Scope::Qwen38;
     s.allow_empty = true;
@@ -3699,7 +3715,11 @@ std::vector<Issue> validate(const Catalog &cat, const Values &vals, std::string_
     if (get("XEN_STEP_ROWS") == "8" && parse_int(get("XEN_SLOTS"), slots) && slots > 8) out.push_back({"XEN_STEP_ROWS", "8-row steps hold at most 8 streams: XEN_SLOTS 1..8", true});
     if ((get("XEN_STEP_ROWS") == "64" || get("XEN_STEP_ROWS") == "128") && get("XEN_Q38_TP") != "4")
       out.push_back({"XEN_STEP_ROWS", get("XEN_STEP_ROWS") + "-row steps need four cards: XEN_Q38_TP 4", true});
-    if (parse_int(get("XEN_SLOTS"), slots) && slots > 16 && get("XEN_Q38_TP") != "4") out.push_back({"XEN_SLOTS", "more than 16 slots need four cards: XEN_Q38_TP 4", true});
+    if (parse_int(get("XEN_SLOTS"), slots) && slots > 16 && get("XEN_Q38_TP") != "4") {  // one or two cards: 17..32 only with XEN_SLOTS_WIDE=1 and 32-row steps
+      if (slots > 32) out.push_back({"XEN_SLOTS", "more than 32 slots need four cards: XEN_Q38_TP 4", true});
+      else if (get("XEN_SLOTS_WIDE") != "1") out.push_back({"XEN_SLOTS", "more than 16 slots need four cards (XEN_Q38_TP 4), or XEN_SLOTS_WIDE 1 on one or two cards (up to 32, with XEN_STEP_ROWS 32)", true});
+      else if (get("XEN_STEP_ROWS") != "32") out.push_back({"XEN_STEP_ROWS", "more than 16 slots on one or two cards need 32-row steps: XEN_STEP_ROWS 32", true});
+    }
   }
   if (arch != "qwen38" && (get("XEN_STEP_ROWS") == "64" || get("XEN_STEP_ROWS") == "128"))
     out.push_back({"XEN_STEP_ROWS", get("XEN_STEP_ROWS") + "-row steps run on qwen38 only (four cards)", true});

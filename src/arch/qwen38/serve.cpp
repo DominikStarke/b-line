@@ -13,8 +13,10 @@
 #include <sstream>
 #include <string_view>
 
+#include "xenithium/arch/common/dflash.hpp"
 #include "xenithium/arch/common/drafter_archs.hpp"
 #include "xenithium/arch/common/vision.hpp"
+#include "xenithium/arch/qwen38/decode_tuning.hpp"
 #include "xenithium/arch/qwen38/model.hpp"
 #include "xenithium/arch/qwen38/step_model.hpp"
 #include "xenithium/arch/qwen38/step_vram.hpp"
@@ -179,6 +181,37 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   return mo;
 }
 
+// XEN_SLOTS_WIDE (17..32 slots on one or two cards): the checks both the load and --plan run, before anything loads.
+// Read only when slots > 16 on one or two cards (slots_wide_on); without the flag nothing here runs and the Model refuses
+// such a count with its own message, as before. "" = fine.
+std::string wide_slots_problem(const serve::Options &o) {
+  if (!slots_wide_on(o.slots, o.tp, std::getenv("XEN_SLOTS_WIDE"))) return "";
+  return slots_problem(o.slots, o.tp, step_rows_of(o), true);
+}
+
+// The VRAM each slot above 16 takes per card on one or two cards, from the allocations (compute_slot_vram), in GiB.
+// The drafter's sizes come from its config.json (a drafter that cannot be read counts as RadixArk's 5-layer one).
+double wide_slot_gib(const serve::Options &o, const Config &c, bool dflash, const ModelOptions &mo) {
+  SlotVramSpec sp;
+  sp.cards = o.tp;
+  sp.linear_layers = c.layers - c.full_layers();
+  sp.qsa_layers = c.full_layers();
+  sp.gdn_nk = c.lin_k_heads, sp.gdn_nv = c.lin_v_heads, sp.gdn_dk = c.lin_k_dim, sp.gdn_dv = c.lin_v_dim;
+  sp.hidden = c.hidden, sp.hc_streams = c.hc;
+  sp.context = o.context;
+  sp.has_dflash = dflash;
+  if (dflash) {
+    sp.dflash_ctx_defer = mo.dflash_ctx_defer;
+    try {
+      const arch::DFlashConfig dc = arch::DFlashConfig::load(mo.dflash_dir);
+      sp.dflash_layers = dc.layers, sp.dflash_kv_heads = dc.kv_heads, sp.dflash_head_dim = dc.head_dim, sp.dflash_window = dc.window;
+      sp.dflash_hidden = dc.hidden, sp.dflash_target_layers = static_cast<int>(dc.target_layers.size());
+    } catch (const std::exception &) {
+    }
+  }
+  return static_cast<double>(compute_slot_vram(sp).total) / 1073741824.0;
+}
+
 // --plan: the memory a launch will have, before it. An ESTIMATE of the load's own arithmetic, per card:
 //   room    = the card - the weights - the runtime (scratch, states, graphs, staging) - the reserve
 //   KV pool = a number: that many tokens; auto: the room every routed expert leaves (room - all experts), at least
@@ -233,8 +266,15 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
     step128_extra_gib = static_cast<double>(std::max<int64_t>(0, step_vram_delta_vs64(sv))) / G;
   }
   // + the 64-row step's scratch (+ exact 128-row step delta when opted in)
+  // the fitted 0.0525 GiB per slot holds for the first 16; each slot above 16 (XEN_SLOTS_WIDE, one or two cards) is counted
+  // from the allocations: about 0.1 GiB on one card with the drafter, 0.05 on two (compute_slot_vram)
+  double wide_extra_gib = 0.0;
+  if (o.slots > kernels::kSegs16 && o.tp != 4) {
+    if (const std::string why = wide_slots_problem(o); !why.empty()) throw serve::OptionError(why);
+    wide_extra_gib = (o.slots - kernels::kSegs16) * (wide_slot_gib(o, c, !mo.dflash_dir.empty(), mo) - 0.0525);
+  }
   const double kRuntimeGiB = 1.153 + 0.0525 * o.slots + 0.000533 * std::max(0, chunk_rows - 512) +
-                             (sr > kernels::kStepRows32 ? 0.42 : 0.0) + step128_extra_gib;
+                             (sr > kernels::kStepRows32 ? 0.42 : 0.0) + step128_extra_gib + wide_extra_gib;
   const auto ck = model::Checkpoint::open(o.model_dir);
   const auto arch = model::open_arch(cfg);
   model::DeployParams p;
@@ -299,6 +339,16 @@ class Backend final : public serve::Backend {
       throw serve::OptionError("--mtp-depth takes 1.." + std::to_string(StepModelAdapter::kDepth) + " (the MTP depth of one decoding sequence)");
     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
     const auto cards = serve::cards_for(*loader_, o_.tp, o_.card, "qwen38", true, true);  // TP2 + EP2, TP1 or TP4
+    if (o_.slots > kernels::kSegs16 && o_.tp != 4) {  // XEN_SLOTS_WIDE: the limit and the step budget, then the memory, before anything loads
+      if (const std::string why = wide_slots_problem(o_); !why.empty()) throw serve::OptionError(why);
+      if (slots_wide_on(o_.slots, o_.tp, std::getenv("XEN_SLOTS_WIDE"))) {
+        const ModelOptions pm = model_options(o_, cfg);
+        (void)plan(o_, cfg, {});  // throws (the model, or the KV pool, does not fit the card) with the GiB short
+        const double per = wide_slot_gib(o_, Config::parse(cfg), !pm.dflash_dir.empty(), pm);
+        std::fprintf(stderr, "server: XEN_SLOTS_WIDE=1: %d slots; each slot above 16 takes about %.3f GiB per card (GDN states, drafter rings, buffers), %.2f GiB in all\n", o_.slots, per,
+                     (o_.slots - kernels::kSegs16) * per);
+      }
+    }
     const ModelOptions mo = model_options(o_, cfg);
     // queue profiling only for XEN_PF_PROFILE (its phase splits read event times)
     fab_ = std::make_unique<Fabric>(*loader_, cards, util::env_flag("XEN_PF_PROFILE"));
@@ -408,6 +458,8 @@ class Backend final : public serve::Backend {
     m.set_learning(true);
     std::fprintf(stderr, "server: warm-up took %.0f ms (step graphs recorded %d, drafter graphs %d)\n", ms, m.graphs_recorded() - g0, m.mtp_graphs_recorded() - d0);
     serve::log_warm_up_wire_errors(m.wire_errors());
+    if (o_.slots > kernels::kSegs16 && slots_wide_on(o_.slots, o_.tp, std::getenv("XEN_SLOTS_WIDE")))  // for the card check: the free VRAM against the per-slot figure above
+      std::fprintf(stderr, "server: XEN_SLOTS_WIDE=1: VRAM free on the tighter card after warm-up %.3f GiB\n", serve::vram_free_gib(*loader_, *fab_));
     // The same graphs at every longer QSA bound bucket, recorded without running, so the first request past 65,536
     // tokens (131,072, ...) does not record them. With --conf-rows the layout set comes between: first the buckets
     // the layouts cover (up to kLayoutBoundMax), then the layouts there, then the longer buckets. The graph VRAM the

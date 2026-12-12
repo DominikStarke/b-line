@@ -130,9 +130,11 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   // pending logs hold 8 rows, its 8-row core runs the segments of more than 4 rows or accepts
   seg_rows_max_ = opt.dflash_dir.empty() || opt.calib ? k::kGdnRows : k::kGdnMaxRows;
   if (cap_ > k::kQsaMaxTokens) throw std::runtime_error("qwen38 model: context above the select limit (1,048,576)");
-  // 17-64 slots on four cards (opt-in: more streams in one step)
-  if (opt.slots < 1 || opt.slots > (nc_ == k::kWireCardsMax ? k::kMaxSegs : k::kSegs16))
-    throw std::invalid_argument("qwen38 model: slots 1.." + std::to_string(nc_ == k::kWireCardsMax ? k::kMaxSegs : k::kSegs16) + " (" + std::to_string(nc_) + " cards)");
+  // 17-64 slots on four cards (opt-in: more streams in one step); 17-32 on one or two cards only with XEN_SLOTS_WIDE=1
+  // (read only when slots > 16 on one or two cards: any other launch is checked as before)
+  const int slots_hi = slots_max_for(nc_, slots_wide_on(opt.slots, nc_, std::getenv("XEN_SLOTS_WIDE")));
+  if (opt.slots < 1 || opt.slots > slots_hi)
+    throw std::invalid_argument("qwen38 model: slots 1.." + std::to_string(slots_hi) + " (" + std::to_string(nc_) + " cards)");
   if (opt.step_rows_cap != 0 && opt.step_rows_cap != k::kStepRows32 && opt.step_rows_cap != k::kStepRows64 && opt.step_rows_cap != k::kMaxRows)
     throw std::invalid_argument("qwen38 model: step_rows_cap 0, 32, 64 or 128");
   step_cap_ = opt.step_rows_cap > 0 ? opt.step_rows_cap : k::kStepRows32;

@@ -364,6 +364,15 @@ We did not measure these two settings on their own, so we cannot say how much ea
 power. Check the sysfs paths on your system first: the layout differs between kernel and driver versions (ours:
 kernel 7.3.7, xe driver).
 
+### 6c. More than 16 users on one or two cards (opt-in, off by default)
+
+More total throughput with many users, slower per user above 16 streams, because drafting turns off. One and two cards stop at
+16 slots; `XEN_SLOTS_WIDE=1` lets them run 17 to 32. Measured on Arc Pro B70 32 GB, Qwen4 with the DFlash2 drafter, 12 Dec 2026:
+2 cards 1,178 tok/s in all at 16 users and 1,248 at 32 (+5.9 %), each user 80 then 42 tok/s; 1 card 810 and 850 (+4.9 %), each user
+56 then 28 tok/s. Each extra slot takes about 0.10 GiB of VRAM per card on one card and 0.05 on two (the KV pool and the hot experts
+get that much less). Turn it on with `XEN_SLOTS_WIDE=1 XEN_SLOTS=32 XEN_STEP_ROWS=32`; off by removing `XEN_SLOTS_WIDE`. Details and
+limits: [server-env.md](server-env.md#opt-in-17-to-32-slots-on-one-or-two-cards-xen_slots_wide).
+
 ### 7. Bench
 
 Concurrency and 64K rows (Xenithium's `xenithium-bench`, a client only; it can measure any OpenAI-compatible server
