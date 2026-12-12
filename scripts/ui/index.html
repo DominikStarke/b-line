@@ -395,6 +395,7 @@ pre.snippet-body {
       <button type="button" role="tab" id="tab-status" aria-controls="panel-status" aria-selected="false">Status</button>
       <button type="button" role="tab" id="tab-setup" aria-controls="panel-setup" aria-selected="false">Setup</button>
       <button type="button" role="tab" id="tab-models" aria-controls="panel-models" aria-selected="false">Models</button>
+      <button type="button" role="tab" id="tab-bench" aria-controls="panel-bench" aria-selected="false">Benchmark</button>
     </nav>
 
     <!-- Chat panel -->
@@ -476,6 +477,30 @@ pre.snippet-body {
         <div id="model-list-wrap"><p class="muted">Not loaded yet.</p></div>
       </div>
     </section>
+
+    <!-- Benchmark panel -->
+    <section id="panel-bench" role="tabpanel" aria-labelledby="tab-bench" tabindex="0" hidden>
+      <div class="card">
+        <h2>Benchmark</h2>
+        <p class="muted">
+          Runs <span class="mono">xenithium-bench</span>'s quick suite against this endpoint (about 3 minutes: decode,
+          1 / 4 / 8 users at once, prompt reads to 32K, decode at 32K). It sends real requests, so anyone else using the
+          server sees it slower meanwhile. That is all this tab can do: start, stop, and read the results
+          (<span class="mono">POST / GET /ui/api/bench</span>).
+        </p>
+        <div class="models-tools">
+          <button type="button" id="bench-start">Run the quick benchmark</button>
+          <button type="button" id="bench-stop" class="ghost" disabled>Stop</button>
+          <button type="button" id="bench-refresh" class="ghost">Refresh</button>
+        </div>
+        <p class="msg-line" id="bench-msg" role="status" aria-live="polite"></p>
+        <pre class="snippet-body" id="bench-log" tabindex="0" hidden></pre>
+      </div>
+      <div class="card section-space">
+        <h2>Results</h2>
+        <div id="bench-results"><p class="muted">No run yet.</p></div>
+      </div>
+    </section>
   </section>
 </main>
 
@@ -503,6 +528,8 @@ pre.snippet-body {
   var END_STATUS = "/ui/api/status";
   var END_PICKER = "/ui/api/models";
   var END_HEALTH = "/health";
+  var END_BENCH = "/ui/api/bench";
+  var BENCH_POLL_MS = 3000;    /* while a benchmark runs and the tab is visible */
   var POLL_MS = 2000;          /* §2.6: /ui/api/status polled every 2 s */
   var MAX_HISTORY = 40;        /* messages kept in the conversation sent to the model */
   var PLACEHOLDER_KEY_PATH = "<API_KEY_FROM_FILE>";
@@ -1585,8 +1612,155 @@ pre.snippet-body {
     renderPicker();
   }
 
+  /* ------------------------------------ Benchmark tab ---------------------------------
+     GET /ui/api/bench: {state, suite, available, elapsed_s, exit_code, log[], run, result}; POST {"action": "start" |
+     "stop"}. Everything shown is built with createElement + textContent (log lines included). */
+  var bench = { data: null, loading: false, timer: null };
+
+  function benchCell(v, digits) {
+    if (v === null || v === undefined) { return "-"; }
+    return num(v, digits === undefined ? 0 : digits);
+  }
+  function benchTable(title, head, rows) {
+    var box = el("div", "section-space");
+    box.appendChild(el("h3", null, title));
+    var table = el("table", "models");
+    var thead = el("thead");
+    var hrow = el("tr");
+    var i, j, tr;
+    for (i = 0; i < head.length; i += 1) { hrow.appendChild(el("th", null, head[i])); }
+    thead.appendChild(hrow);
+    table.appendChild(thead);
+    var tbody = el("tbody");
+    for (i = 0; i < rows.length; i += 1) {
+      tr = el("tr");
+      for (j = 0; j < rows[i].length; j += 1) { tr.appendChild(el("td", j === 0 ? "mono" : null, rows[i][j])); }
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    box.appendChild(table);
+    return box;
+  }
+  function renderBench(data) {
+    if (data !== undefined) { bench.data = (data && typeof data === "object") ? data : null; }
+    var d = bench.data;
+    var running = !!(d && d.state === "running");
+    var startBtn = $("bench-start"), stopBtn = $("bench-stop");
+    if (startBtn) { startBtn.disabled = running || !!(d && d.available === false); }
+    if (stopBtn) { stopBtn.disabled = !running; }
+    var log = $("bench-log");
+    if (log) {
+      var lines = (d && Array.isArray(d.log)) ? d.log : [];
+      setText(log, lines.join("\n"));
+      setHidden(log, lines.length === 0);
+    }
+    var msg = "", kind = null;
+    if (!d) { msg = "Not loaded yet - press Refresh."; }
+    else if (d.available === false) { msg = "xenithium-bench is not built on this machine (scripts/build-host.sh xenithium-bench)."; kind = "warn"; }
+    else if (running) { msg = "Running the " + d.suite + " suite: " + intStr(d.elapsed_s) + " s so far (about 180 s in all)."; }
+    else if (d.state === "done") { msg = "Finished in " + intStr(d.elapsed_s) + " s."; kind = "ok"; }
+    else if (d.state === "failed") { msg = "The benchmark ended with exit code " + intStr(d.exit_code) + " - its last lines are above."; kind = "bad"; }
+    else if (d.state === "stopped") { msg = "Stopped."; kind = "warn"; }
+    setMsg($("bench-msg"), msg, kind);
+    var wrap = $("bench-results");
+    if (!wrap) { return; }
+    clearNode(wrap);
+    var r = d && d.result;
+    if (!r) {
+      wrap.appendChild(el("p", "muted", running ? "Results appear when the run finishes." : "No run yet."));
+      return;
+    }
+    var i, rows = [];
+    wrap.appendChild(el("p", "muted", "Run " + (d.run || "?") + (r.model ? " - model " + r.model : "") + (r.timestamp ? " - " + r.timestamp : "") +
+      " (suite " + (r.suite || "quick") + "; the launcher's Bench tab and xenithium-bench compare read the same run)."));
+    rows.push(["Decode, 1 user" + (r.decode_mix ? " (" + r.decode_mix + ")" : ""), benchCell(r.decode_tps, 1) + " tok/s"]);
+    for (i = 0; r.decode_mixes && i < r.decode_mixes.length; i += 1) {
+      rows.push(["Decode, " + (r.decode_mixes[i].mix || "?"), benchCell(r.decode_mixes[i].decode_tps, 1) + " tok/s"]);
+    }
+    if (r.peak_total_tps !== null && r.peak_total_tps !== undefined) { rows.push(["Peak total", benchCell(r.peak_total_tps, 0) + " tok/s"]); }
+    if (r.quality_pct !== null && r.quality_pct !== undefined) { rows.push(["Answer quality", benchCell(r.quality_pct, 1) + " %"]); }
+    if (r.best_tokens_per_joule) { rows.push(["Best tokens per joule", benchCell(r.best_tokens_per_joule, 2)]); }
+    wrap.appendChild(benchTable("Headline", ["What", "Result"], rows));
+    if (r.concurrency && r.concurrency.length) {
+      rows = [];
+      for (i = 0; i < r.concurrency.length; i += 1) { rows.push([String(r.concurrency[i].streams || "?"), benchCell(r.concurrency[i].total_tps, 0) + " tok/s"]); }
+      wrap.appendChild(benchTable("Users at once", ["Users", "All together"], rows));
+    }
+    if (r.prefill && r.prefill.length) {
+      rows = [];
+      for (i = 0; i < r.prefill.length; i += 1) { rows.push([String(r.prefill[i].depth || "?"), benchCell(r.prefill[i].prefill_tps, 0) + " tok/s", benchCell(r.prefill[i].ttft_ms, 0) + " ms"]); }
+      wrap.appendChild(benchTable("Prompt reading", ["Prompt", "Read speed", "First token"], rows));
+    }
+    if (r.deep_decode && r.deep_decode.length) {
+      rows = [];
+      for (i = 0; i < r.deep_decode.length; i += 1) { rows.push([String(r.deep_decode[i].depth || "?"), benchCell(r.deep_decode[i].decode_tps, 1) + " tok/s"]); }
+      wrap.appendChild(benchTable("Decode deep in a long prompt", ["Depth", "Decode"], rows));
+    }
+    if (r.decode_by_category && r.decode_by_category.length) {
+      rows = [];
+      for (i = 0; i < r.decode_by_category.length; i += 1) { rows.push([String(r.decode_by_category[i].category || "?"), benchCell(r.decode_by_category[i].decode_tps, 1) + " tok/s"]); }
+      wrap.appendChild(benchTable("Decode by kind of text", ["Kind", "Decode"], rows));
+    }
+  }
+  function benchSchedule() {
+    if (bench.timer) { clearTimeout(bench.timer); bench.timer = null; }
+    if (bench.data && bench.data.state === "running") {
+      bench.timer = setTimeout(function () {
+        bench.timer = null;
+        var panel = $("panel-bench");
+        if (!document.hidden && panel && !panel.hasAttribute("hidden")) { refreshBench(); } else { benchSchedule(); }
+      }, BENCH_POLL_MS);
+    }
+  }
+  function refreshBench() {
+    if (!state.authed || bench.loading) { return; }
+    bench.loading = true;
+    fetch(END_BENCH, { method: "GET", headers: bearer(), cache: "no-store" }).then(function (resp) {
+      if (resp.status === 401 || resp.status === 403) {
+        setMsg($("bench-msg"), "The endpoint rejected the key (HTTP " + resp.status + "). Lock and re-enter it.", "bad");
+        return null;
+      }
+      if (!resp.ok) {
+        setMsg($("bench-msg"), "Endpoint returned HTTP " + resp.status + " on " + END_BENCH + " (a server without the Benchmark tab?).", "bad");
+        return null;
+      }
+      return resp.json().then(function (data) { renderBench(data); });
+    }).catch(function () {
+      setMsg($("bench-msg"), "Cannot reach " + END_BENCH + " on this endpoint.", "bad");
+    }).then(function () {
+      bench.loading = false;
+      benchSchedule();
+    });
+  }
+  function benchAction(action) {
+    if (!state.authed) { return; }
+    var h = bearer();
+    h["Content-Type"] = "application/json";
+    fetch(END_BENCH, { method: "POST", headers: h, cache: "no-store", body: JSON.stringify({ action: action }) }).then(function (resp) {
+      return resp.json().then(function (data) {
+        if (!resp.ok) {
+          var m = (data && data.error && data.error.message) ? String(data.error.message) : ("HTTP " + resp.status);
+          setMsg($("bench-msg"), "Could not " + action + " the benchmark: " + m, "bad");
+        }
+      }, function () { setMsg($("bench-msg"), "HTTP " + resp.status + " on " + END_BENCH + ".", "bad"); });
+    }).catch(function () {
+      setMsg($("bench-msg"), "Cannot reach " + END_BENCH + " on this endpoint.", "bad");
+    }).then(function () { refreshBench(); });
+  }
+  function startBench() { benchAction("start"); }
+  function stopBench() { benchAction("stop"); }
+  function wireBench() {
+    var b = $("bench-start");
+    if (b) { b.addEventListener("click", startBench); }
+    b = $("bench-stop");
+    if (b) { b.addEventListener("click", stopBench); }
+    b = $("bench-refresh");
+    if (b) { b.addEventListener("click", refreshBench); }
+    renderBench();
+  }
+
   /* ---------------------------------- tabs & wiring ---------------------------------- */
-  var TAB_IDS = ["chat", "status", "setup", "models"];
+  var TAB_IDS = ["chat", "status", "setup", "models", "bench"];
 
   function selectTab(name) {
     var i, tab, panel;
@@ -1598,6 +1772,7 @@ pre.snippet-body {
     }
     if (name === "setup" && state.authed) { checkStatusOnce(); }
     if (name === "models" && state.authed) { refreshModels(); }
+    if (name === "bench" && state.authed) { refreshBench(); }
   }
 
   function wireTabs() {
@@ -1630,6 +1805,7 @@ pre.snippet-body {
     labelThemeButton();
     wireTabs();
     wirePicker();
+    wireBench();
     selectTab("chat");
 
     $("connect-btn").addEventListener("click", function () {
@@ -1692,6 +1868,11 @@ pre.snippet-body {
     refreshModels: refreshModels,
     renderPicker: renderPicker,
     pickerState: pk,
+    renderBench: renderBench,
+    refreshBench: refreshBench,
+    startBench: startBench,
+    stopBench: stopBench,
+    benchState: bench,
     state: state
   };
 

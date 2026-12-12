@@ -11,6 +11,9 @@
 #   backend  - tests/install/fake-backend.py contract: auth matrix, SSE, metrics, dies.
 #   auditor  - static audit of scripts/ui/index.html: no external URLs, no script src,
 #              no eval, storage keys, viewport, END_* fetch roots, credit footer.
+#   bench    - the Benchmark tab's /ui/api/bench over a stand-in xenithium-bench: the key rules, start / stop /
+#              status, one run at a time, the key only in the benchmark's environment and never in what the page
+#              sees, the results whitelist, the router and the single-copy UI, --no-ui.
 # Host-only (no GPU needed), stdlib-only, no real keys (fake constant only).
 #   python3 -I tests/install/test-ui.py [WORKDIR] [--section NAME]...
 import argparse
@@ -36,7 +39,7 @@ BLINE_UI = os.path.join(SCRIPTS, "bline-ui.py")
 FAKE = os.path.join(HERE, "fake-backend.py")
 INDEX = os.path.join(SCRIPTS, "ui", "index.html")
 KEY = "bline-testkey-0123456789"          # fake constant, never a real key
-SECTIONS = ["lib", "router", "single", "backend", "auditor"]
+SECTIONS = ["lib", "router", "single", "backend", "auditor", "bench"]
 
 _spec = importlib.util.spec_from_file_location("bline_ui_lib", os.path.join(SCRIPTS, "bline_ui_lib.py"))
 LIB = importlib.util.module_from_spec(_spec)
@@ -1004,18 +1007,154 @@ def sec_auditor(work):
     check(S, "viewport meta present with width=device-width", m is not None and "width=device-width" in m.group(1), m)
     calls = re.findall(r"fetch\(\s*([A-Za-z_][\w.]*)", html)
     check(S, "every fetch() root is an END_* constant", len(calls) >= 4 and all(c.startswith("END_") for c in calls), calls)
-    check(S, "fetch roots are exactly the five END_* constants",
-          set(calls) == {"END_MODELS", "END_CHAT", "END_STATUS", "END_HEALTH", "END_PICKER"}, sorted(set(calls)))
+    check(S, "fetch roots are exactly the six END_* constants",
+          set(calls) == {"END_MODELS", "END_CHAT", "END_STATUS", "END_HEALTH", "END_PICKER", "END_BENCH"}, sorted(set(calls)))
     for const, val in (("END_MODELS", '"/v1/models"'), ("END_CHAT", '"/v1/chat/completions"'),
                        ("END_STATUS", '"/ui/api/status"'), ("END_PICKER", '"/ui/api/models"'),
-                       ("END_HEALTH", '"/health"')):
+                       ("END_HEALTH", '"/health"'), ("END_BENCH", '"/ui/api/bench"')):
         check(S, "constant %s is root-relative %s" % (const, val),
               ("var %s = %s;" % (const, val)) in html)
     check(S, "credit footer present", "B-Line, built on Niluthon's Xenithium" in html)
     check(S, "shell never embeds the API key", KEY not in html)
 
 
-SEC_FUNS = {"lib": sec_lib, "router": sec_router, "single": sec_single, "backend": sec_backend, "auditor": sec_auditor}
+    check(S, "Benchmark tab: a tab button and its panel, wired into TAB_IDS",
+          'id="tab-bench"' in html and 'id="panel-bench"' in html and '"bench"]' in html)
+    check(S, "Benchmark tab: the page can only POST start or stop (no suite, url or flag from the browser)",
+          "action: action" in html and re.search(r"benchAction\(\"start\"\)", html) is not None
+          and re.search(r"benchAction\(\"stop\"\)", html) is not None and "--suite" not in html)
+
+
+FAKE_BENCH = r"""#!/usr/bin/env python3
+# a stand-in xenithium-bench for test-ui.py: records its argv and the key it got, prints progress, writes a run.
+# Its control file (beside FAKE_BENCH_ARGV, read at start): {"sleep": seconds per step, "fail": true}.
+import json, os, sys, time
+a = sys.argv[1:]
+ctl_path = os.path.join(os.path.dirname(os.environ["FAKE_BENCH_ARGV"]), "fake-bench.ctl")
+ctl = json.load(open(ctl_path)) if os.path.exists(ctl_path) else {}
+out = a[a.index("--out") + 1]; tag = a[a.index("--name") + 1]
+with open(os.environ["FAKE_BENCH_ARGV"], "w") as f:
+    json.dump({"argv": a, "key": os.environ.get("XEN_BENCH_API_KEY"), "openai": os.environ.get("OPENAI_API_KEY")}, f)
+print("xenithium-bench: http://x/v1, model m; suite quick -> " + out, flush=True)
+print("sending with key " + str(os.environ.get("XEN_BENCH_API_KEY")), flush=True)
+for i in range(3):
+    print("decode pass %d" % i, flush=True)
+    time.sleep(float(ctl.get("sleep", 0.2)))
+if ctl.get("fail"):
+    print("error: the endpoint went away", flush=True); sys.exit(3)
+d = os.path.join(out, time.strftime("%Y%m%d-%H%M%S") + "-" + tag)
+os.makedirs(d, exist_ok=True)
+json.dump({"tool": "xenithium-bench", "env": {"model": "qwen4-35b-a3b", "timestamp": "2026-12-12T10:00:00", "notes": {"server_cmd": "/home/someone/secret-path"},
+           "host": "box"}, "config": {"suite": "quick", "corpus": "generic"},
+           "summary": {"decode_tps": 321.5, "decode_mix": "benchmark", "decode_mixes": [{"mix": "benchmark", "decode_tps": 321.5}, {"mix": "agentic", "decode_tps": 300.25}],
+                       "decode_by_category": [{"category": "code", "decode_tps": 402.0}], "concurrency": [{"streams": "1", "total_tps": 310}, {"streams": "4", "total_tps": 690}],
+                       "prefill": [{"depth": "32,000", "prefill_tps": 7100, "ttft_ms": 4500}], "deep_decode": [{"depth": "32,000", "decode_tps": 250, "ttft_ms": 4700}],
+                       "peak_total_tps": 690, "best_tokens_per_joule": 1.75, "quality_pct": 97.1, "quality_misses": [{"item": "x", "got": "/etc/passwd"}]}},
+          open(os.path.join(d, "results.json"), "w"))
+print("done", flush=True)
+"""
+
+
+def sec_bench(work):
+    S = "bench"
+    fb = os.path.join(work, "fake-bench")
+    with open(fb, "w") as f:
+        f.write(FAKE_BENCH)
+    os.chmod(fb, 0o755)
+    argv_file = os.path.join(work, "fake-bench-argv.json")
+    os.environ["FAKE_BENCH_ARGV"] = argv_file
+    os.environ["OPENAI_API_KEY"] = "sk-not-for-the-bench"
+    runs = os.path.join(work, "bench-runs")
+    ctl = os.path.join(work, "fake-bench.ctl")
+
+    def control(**kw):
+        with open(ctl, "w") as f:
+            json.dump(kw, f)
+
+    # the library alone
+    summ = LIB.bench_summary({"tool": "xenithium-bench", "env": {"model": "m", "notes": {"k": "/secret"}, "endpoint": "http://h/v1"},
+                              "config": {"suite": "quick"}, "summary": {"decode_tps": 300.5, "concurrency": [{"streams": "4", "total_tps": 600}],
+                                                                       "quality_misses": [{"got": "/etc/passwd"}]}})
+    check(S, "bench_summary: headline numbers kept", summ["decode_tps"] == 300.5 and summ["concurrency"] == [{"streams": "4", "total_tps": 600.0}], summ)
+    flat = json.dumps(summ)
+    check(S, "bench_summary: notes, endpoint and quality misses are not passed on", "/secret" not in flat and "http://h" not in flat and "/etc/passwd" not in flat, flat)
+    check(S, "bench_summary: not a xenithium-bench run -> None", LIB.bench_summary({"tool": "other"}) is None and LIB.bench_summary([]) is None)
+    br = LIB.BenchRunner(os.path.join(work, "no-such-bench"), runs, "http://127.0.0.1:1/v1", KEY)
+    st, p = br.start()
+    check(S, "runner: no benchmark binary -> 503 naming the build command", st == 503 and "build-host.sh xenithium-bench" in p["error"]["message"], (st, p))
+    check(S, "runner: status says available false, state idle", br.status()["available"] is False and br.status()["state"] == "idle")
+
+    # through the router (keyed)
+    pf, _ = fake("bench-copy")
+    rp, _ = start_router([pf], extra=["--bench-bin", fb, "--bench-runs", runs])
+    st, _, _ = req(rp, "GET", "/ui/api/bench")
+    check(S, "router: GET /ui/api/bench without key -> 401", st == 401, st)
+    st, _, _ = req(rp, "POST", "/ui/api/bench", body=b'{"action":"start"}', headers={"Content-Type": "application/json"})
+    check(S, "router: POST start without key -> 401 (nothing started)", st == 401 and not os.path.exists(argv_file), st)
+    st, h, body = req(rp, "GET", "/ui/api/bench", key=KEY)
+    p = json.loads(body)
+    check(S, "router: GET (key) -> idle, available, quick suite, the UI security headers",
+          st == 200 and p["state"] == "idle" and p["available"] is True and p["suite"] == "quick" and h.get("content-security-policy") == LIB.CSP, (st, p))
+    for bad in (b'{"action":"rm -rf"}', b'not json', b'{"suite":"full"}'):
+        st, _, _ = req(rp, "POST", "/ui/api/bench", key=KEY, body=bad, headers={"Content-Type": "application/json"})
+        check(S, "router: POST %r -> 400" % bad[:20], st == 400, st)
+    st, _, _ = req(rp, "POST", "/ui/api/bench", key=KEY, body=b"x" * 5000, headers={"Content-Type": "application/json"})
+    check(S, "router: POST body over 4 KiB -> 400", st == 400, st)
+    control(sleep=0.4)
+    st, _, body = req(rp, "POST", "/ui/api/bench", key=KEY, body=b'{"action":"start"}', headers={"Content-Type": "application/json"})
+    check(S, "router: POST start (key) -> 202 running", st == 202 and json.loads(body)["state"] == "running", (st, body))
+    st, _, body = req(rp, "POST", "/ui/api/bench", key=KEY, body=b'{"action":"start"}', headers={"Content-Type": "application/json"})
+    check(S, "router: a second start while one runs -> 409", st == 409, (st, body))
+    p = poll(lambda: (lambda d: d if d["state"] == "running" and d["log"] else None)(json.loads(req(rp, "GET", "/ui/api/bench", key=KEY)[2])), timeout=10)
+    check(S, "router: running state shows the log tail", p is not None and any("decode pass" in l for l in p["log"]), p)
+    p = poll(lambda: (lambda d: d if d["state"] != "running" else None)(json.loads(req(rp, "GET", "/ui/api/bench", key=KEY)[2])), timeout=20)
+    check(S, "router: the run finishes -> done, exit 0", p is not None and p["state"] == "done" and p["exit_code"] == 0, p)
+    flat = json.dumps(p)
+    check(S, "router: the key never reaches the page (log line redacted to (hidden))", KEY not in flat and any("(hidden)" in l for l in p["log"]), p["log"] if p else None)
+    check(S, "router: results whitelisted: decode 321.5, mixes, 1 / 4 users, prefill 32K, quality; no notes or paths",
+          p and p["result"]["decode_tps"] == 321.5 and len(p["result"]["decode_mixes"]) == 2 and p["result"]["concurrency"][1]["total_tps"] == 690.0
+          and p["result"]["prefill"][0]["depth"] == "32,000" and p["result"]["quality_pct"] == 97.1 and "/home/someone" not in flat and "/etc/passwd" not in flat
+          and p["run"].endswith("-ui-quick"), p)
+    a = json.load(open(argv_file))
+    check(S, "the benchmark: argv = run --url <this port>/v1 --suite quick --name ui-quick --out <runs>, no key in it",
+          a["argv"] == ["run", "--url", "http://127.0.0.1:%d/v1" % rp, "--suite", "quick", "--name", "ui-quick", "--out", runs] and KEY not in " ".join(a["argv"]), a)
+    check(S, "the benchmark: the key only in XEN_BENCH_API_KEY; OPENAI_API_KEY not passed on", a["key"] == KEY and a["openai"] is None, a)
+    check(S, "the runs folder is private (0700) and the log file 0600",
+          (os.stat(runs).st_mode & 0o777) == 0o700 and all((os.stat(os.path.join(runs, n)).st_mode & 0o777) == 0o600 for n in os.listdir(runs) if n.endswith(".log")))
+    # stop a long run
+    control(sleep=5)
+    os.remove(argv_file)
+    st, _, _ = req(rp, "POST", "/ui/api/bench", key=KEY, body=b'{"action":"start"}', headers={"Content-Type": "application/json"})
+    poll(lambda: os.path.exists(argv_file), timeout=10)
+    st, _, body = req(rp, "POST", "/ui/api/bench", key=KEY, body=b'{"action":"stop"}', headers={"Content-Type": "application/json"})
+    p = json.loads(req(rp, "GET", "/ui/api/bench", key=KEY)[2])
+    check(S, "router: POST stop -> 200, state stopped", st == 200 and p["state"] == "stopped", (st, p))
+    st, _, _ = req(rp, "POST", "/ui/api/bench", key=KEY, body=b'{"action":"stop"}', headers={"Content-Type": "application/json"})
+    check(S, "router: stop with nothing running -> 409", st == 409, st)
+    # a failing run
+    control(sleep=0.05, fail=True)
+    req(rp, "POST", "/ui/api/bench", key=KEY, body=b'{"action":"start"}', headers={"Content-Type": "application/json"})
+    p = poll(lambda: (lambda d: d if d["state"] != "running" else None)(json.loads(req(rp, "GET", "/ui/api/bench", key=KEY)[2])), timeout=20)
+    check(S, "router: a failing run -> failed, its exit code and last line, no stale result shown",
+          p and p["state"] == "failed" and p["exit_code"] == 3 and any("went away" in l for l in p["log"]) and p["result"] is None, p)
+
+    # the single-copy UI has the same route; --no-ui has none
+    control(sleep=0.05)
+    pu, _ = start_ui("http://127.0.0.1:%d" % pf, extra=["--sysfs", "", "--key-file", KEYFILE, "--bench-bin", fb, "--bench-runs", runs])
+    st, _, body = req(pu, "GET", "/ui/api/bench", key=KEY)
+    p = json.loads(body)
+    check(S, "single: GET (key) -> the latest finished ui-quick run of the runs folder", st == 200 and p["state"] == "idle" and p["result"] and p["result"]["decode_tps"] == 321.5, (st, p))
+    check(S, "single: GET without key -> 401", req(pu, "GET", "/ui/api/bench")[0] == 401)
+    st, _, body = req(pu, "POST", "/ui/api/bench", key=KEY, body=b'{"action":"start"}', headers={"Content-Type": "application/json"})
+    poll(lambda: json.loads(req(pu, "GET", "/ui/api/bench", key=KEY)[2])["state"] != "running", timeout=20)
+    a = json.load(open(argv_file))
+    check(S, "single: the benchmark measures the UI port itself", st == 202 and a["argv"][2] == "http://127.0.0.1:%d/v1" % pu, (st, a))
+    rp2, _ = start_router([pf], extra=["--no-ui", "--bench-bin", fb])
+    check(S, "--no-ui: /ui/api/bench -> 404", req(rp2, "GET", "/ui/api/bench", key=KEY)[0] == 404)
+    os.environ.pop("OPENAI_API_KEY", None)
+
+
+SEC_FUNS = {"lib": sec_lib, "router": sec_router, "single": sec_single, "backend": sec_backend, "auditor": sec_auditor, "bench": sec_bench}
 
 
 def main():

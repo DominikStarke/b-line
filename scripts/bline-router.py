@@ -28,6 +28,8 @@
 # GET /ui and /ui/ (no key): the dashboard shell from --ui-path, with the UI security headers.
 # GET /ui/api/status (key needed): the section 2.4 status JSON, built by bline_ui_lib.py.
 # GET /ui/api/models (key needed): the model picker's hardware + fit JSON (bline_ui_lib.build_models_payload).
+# GET / POST /ui/api/bench (key needed): the Benchmark tab - start or stop xenithium-bench's quick suite against this
+# port, and its state, log tail and results (bline_ui_lib.BenchRunner; nothing but the quick suite can be started).
 # --no-ui turns the /ui routes off; without scripts/bline_ui_lib.py next to this script they do not exist.
 import argparse
 import hashlib
@@ -209,8 +211,19 @@ def sticky_key(path, body):
     return hashlib.sha256("\x00".join(parts).encode("utf-8", "replace")).hexdigest()
 
 
+def bench_url(listen):
+    """The API base the Benchmark tab measures: this port itself (0.0.0.0 -> the loopback)."""
+    host, _, port = listen.rpartition(":")
+    return "http://%s:%s/v1" % ("127.0.0.1" if host in ("0.0.0.0", "") else host, port)
+
+
 def make_handler(pool, key, args, tracker=None):
     ui_on = UI is not None and not getattr(args, "no_ui", False)
+    bench = None
+    if ui_on and hasattr(UI, "BenchRunner"):
+        bench = UI.BenchRunner(getattr(args, "bench_bin", None) or os.path.join(REPO_DIR, "build", "xenithium-bench"),
+                               getattr(args, "bench_runs", None) or UI.default_bench_runs(),
+                               bench_url(getattr(args, "listen", None) or "127.0.0.1:8000"), key)
 
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -282,6 +295,30 @@ def make_handler(pool, key, args, tracker=None):
             self._send(200, payload, extra=dict(UI.UI_SECURITY_HEADERS))
             return self._log(200, None, t0)
 
+        def _serve_bench(self, t0, n):
+            # GET: state + log tail + the latest results. POST {"action": "start" | "stop"}: the only two things the page
+            # may do. The body is read only here, after the key check, and capped small.
+            if self.command == "POST":
+                if n <= 0 or n > 4096:
+                    self._err(400, "send {\"action\": \"start\"} or {\"action\": \"stop\"}", "invalid_request_error")
+                    return self._log(400, None, t0)
+                raw = self.rfile.read(n)
+                try:
+                    action = json.loads(raw.decode("utf-8")).get("action")
+                except (ValueError, AttributeError, UnicodeDecodeError):
+                    action = None
+                if action == "start":
+                    st, payload = bench.start()
+                elif action == "stop":
+                    st, payload = bench.stop()
+                else:
+                    self._err(400, "send {\"action\": \"start\"} or {\"action\": \"stop\"}", "invalid_request_error")
+                    return self._log(400, None, t0)
+                self._send(st, payload, extra=dict(UI.UI_SECURITY_HEADERS))
+                return self._log(st, None, t0)
+            self._send(200, bench.status(), extra=dict(UI.UI_SECURITY_HEADERS))
+            return self._log(200, None, t0)
+
         def do_GET(self): self._handle()
         def do_POST(self): self._handle()
         def do_HEAD(self): self._handle()
@@ -320,6 +357,11 @@ def make_handler(pool, key, args, tracker=None):
                         return self._log(401, None, t0)
                     return (self._serve_status if path == "/ui/api/status" else self._serve_models)(t0)
                 return self._serve_ui(t0)        # before the key check: the shell itself holds no secrets
+            if path == "/ui/api/bench" and bench is not None and self.command in ("GET", "HEAD", "POST"):
+                if not self._authorized():
+                    self._err(401, "invalid or missing API key", "authentication_error", {"WWW-Authenticate": "Bearer"})
+                    return self._log(401, None, t0)
+                return self._serve_bench(t0, n)
             if not path.startswith("/v1/") and path != "/router/status":
                 self._err(404, "not found", "NotFoundError")
                 return self._log(404, None, t0)
@@ -491,6 +533,8 @@ def main():
     ap.add_argument("--api-base", default=None, help="API base URL shown by /ui/api/status; default http://<listen>/v1")
     ap.add_argument("--sysfs", default="/sys", help="sysfs root to read GPU hwmon from (empty string disables)")
     ap.add_argument("--no-ui", action="store_true", help="do not serve /ui, /ui/api/status and /ui/api/models")
+    ap.add_argument("--bench-bin", default=None, help="the xenithium-bench binary the Benchmark tab runs (default <repo>/build/xenithium-bench)")
+    ap.add_argument("--bench-runs", default=None, help="where its runs go (default $XEN_BENCH_RUNS, else ~/.xenithium/bench/runs)")
     args = ap.parse_args()
     if args.key_file_display is None:
         args.key_file_display = args.key_file
