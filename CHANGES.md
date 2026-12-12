@@ -18,11 +18,26 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
-## 1.0 candidate (rc10) (Dec 2026, Eastern, unreleased): Windows 11 + WSL2 mode, a model table with measured speeds in the installer, a Benchmark tab in the web page, a 24 GB card preset, the optional DBlaze-FT drafter
+## 1.0 candidate (rc10) (Dec 2026, Eastern, unreleased): no more pauses while the spill index is written, Windows 11 + WSL2 mode, a model table with measured speeds in the installer, a Benchmark tab in the web page, a 24 GB card preset, the optional DBlaze-FT drafter
 
-Native Linux serving is unchanged: WSL2 mode only turns on under WSL2 (or with `XEN_WSL=1`), the installer installs
-what it installed before unless you pick another row, and the new presets are used only by name.
+rc10 gives the same answers as rc9. With KV spill on, the spill index is written on its own thread, so a busy disk no
+longer pauses every user. Everything else is opt-in or only for new setups: WSL2 mode only turns on under WSL2 (or with
+`XEN_WSL=1`), the installer installs what it installed before unless you pick another row, and the new presets are used
+only by name.
 
+- **Engine: no pause for everyone while the spill index is written** (Tier-2 KV spill on: `--kv-spill-dir`,
+  `XEN_KV_SPILL_DIR`, or the installer's copies, which turn it on). rc9 rewrote `<spill dir>/index.bin` after every
+  Tier-2 save and waited for its `fsync` on the scheduler thread; with the disk busy that held every user for 1 to 9 s
+  (rc9's own 30-minute test: two saves held everyone 2.0 and 2.7 s). The index is now written on its own thread
+  (`KvSpillIndexFlusher` in `kv_spill.hpp`): the scheduler only copies the list (memory, no I/O), the thread adds the
+  checksum and writes it (temporary file, `fsync`, rename, then an `fsync` of the folder, which rc9 skipped). Saves
+  coalesce, so the file always holds one whole index, at most one write behind. Answers, the file's format and the
+  reload by record id are unchanged. Measured on 2 x B70, 16 users with spill on and a second program writing to the
+  same NVMe for the whole load: 10-second windows with fewer than half the usual decode steps (under 150), 7 of 116 on
+  rc9, 0 of 118 with this change (median per-user speed 57.4 -> 60.5 tok/s); after a restart, 28 of 28 answers identical
+  to before it. After a crash (not a clean stop) the index can miss the saves of its last write: those conversations are
+  read again from the start (never from another one's state), and their files stay in the folder until the size cap
+  removes them.
 - **WSL2 mode** (new [docs/wsl.md](docs/wsl.md); credit: a Reddit r/IntelArc user's WSL2 report, an Arc Pro B60 24 GB
   under Windows 11 + WSL2 + Docker, Level Zero through `/dev/dxg`, no xe driver). Detected when `/dev/dxg` exists and the
   kernel is Microsoft's or no `xe` driver is loaded (`util/wsl.hpp`); `XEN_WSL` / `--wsl auto|on|off` overrides.

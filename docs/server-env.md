@@ -374,8 +374,10 @@ folder's bytes, `--kv-spill-records N` (default 64, `0` = no bound) how many con
 used go first), `--kv-spill-min-tokens` (default 1024) skips short ones.
 
 - Restarts (rc9, PR #17): the list of saved conversations is kept in `DIR/index.bin`, rewritten after every save
-  (temporary file, `fsync`, rename; mode 0600) and read at start (`engine: Tier-2 KV spill restored N persistent
-  sequence(s)`); records whose files are gone are dropped. On a clean stop (SIGTERM) the conversations parked on the
+  (temporary file, `fsync`, rename, `fsync` of the folder; mode 0600) and read at start (`engine: Tier-2 KV spill
+  restored N persistent sequence(s)`); records whose files are gone are dropped. Since rc10 the file is written on its
+  own thread, so no request waits for the disk; it is at most one write behind (after a crash, the last saves can be
+  missing from it: those conversations are read again from the start). On a clean stop (SIGTERM) the conversations parked on the
   cards are written first, for at most 20 s (`shutdown flush wrote N slot(s)`). `index.bin` carries a tag of the model
   folder and files, KV format, card count, drafter and the spill layout version: a server started with another one
   drops it and deletes the old records (`belongs to another model or configuration`).
