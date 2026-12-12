@@ -40,6 +40,60 @@ scripts/install.sh               # asks before each download and each sudo step
 Run it as your own user, not with sudo: it asks for sudo itself for the few steps that need root, and refuses to run as
 root.
 
+Windows 11: `install.sh` sets up native Linux only (under WSL2 it stops and says so); run B-Line with Docker under WSL2
+instead: [wsl.md](wsl.md).
+
+### Which model: the table in step 1
+
+After it has found the cards (how many, B70 / B65 / B60 or a small card) and the free RAM, step 1 shows what this
+installer can set up on them and how fast each runs, **measured, with who measured it and where it is written**:
+
+```
+Models this installer can set up on 1 x Arc Pro B60, 120 GiB RAM free. Speeds are measured (the source is named), never estimated:
+   #   model                      cards/copy  copies   fits               1 user         many users               measured by (source)
+   1   Qwen4-35B-A3B 4-bit        1           1        yes                201-264 tok/s  273 tok/s at 16 users    testers (r/IntelArc; issue #6 on xenithium-bench quick) (README.md tester table; docs/b70-cookbook.md (#6, ufaf0052))
+   2   Qwen4-35B-A3B 8-bit        1           1        yes                not measured
+   3   Qwen3.8-Flash-Next 4-bit   1           1        needs 32 GB cards  not measured
+   Also shipped as presets, set up with scripts/bline-ctl.sh models install <id> (not by this installer), 1 user:
+     ...
+  ok    model: #1, Qwen4-35B-A3B 4-bit, 1 card(s) per copy (the default: the fastest measured that fits)
+```
+
+- The speeds come from `scripts/data/expected-speed.json`: every figure is quoted from the README, the cookbook or a
+  doc named in its row, and `tests/install/test-recommend.py` checks that every number is still in that document. A
+  model, card count or card type nobody measured reads **not measured**; mixed card types read **not measured (mixed
+  cards)**. Nothing is scaled or guessed.
+- "fits" uses the installer's own rules: Qwen3.8-Flash-Next needs 32 GB cards, the 10-16 GB cards take only the 4-bit
+  model on one card each, and the RAM per copy is the installer's (29 GiB for Qwen4, 3 GiB with the low-RAM settings,
+  59 GiB for an 8-bit copy on one card, 32 / 48 / 64 GiB for Qwen3.8 on 4 / 2 / 1 cards).
+- The default is the fitting choice with the highest measured 1-user speed. On every layout the installer knew before,
+  that is what it installed before (Qwen4-35B-A3B 4-bit, copies of 2 cards). In a real run on a terminal it asks
+  (Enter takes the default); with `--yes`, `--dry-run`, no terminal, or your own `--model` / `--bits` / `--copies-of`,
+  it does not ask, and your flags decide.
+
+### One 24 GB card
+
+On an Arc Pro B60 (24 GB) the installer writes its 24 GB settings into `copies.env` (`XEN_CONTEXT=131072 XEN_SLOTS=4
+XEN_KV_POOL_TOKENS=262144 XEN_RESERVE=1.6 XEN_VISION=0`; issue #6). For one card started by hand there are two presets,
+picked by name only:
+
+```bash
+PRESET=qwen4-35b-a3b-24gb CARD=0 DRAFTER=~/models-qwen4/Qwen4-35B-A3B-Dflash2 scripts/b70/serve-1card.sh
+PRESET=qwen4-35b-a3b-24gb-vision ...     # the same with image input
+```
+
+| preset | context and KV pool | vision | hot experts (a ceiling) | where the numbers come from |
+| --- | --- | --- | --- | --- |
+| `qwen4-35b-a3b-24gb` | 131,072 tokens (one pool, ~1.1 GiB), 4 slots | off | 9,500 of 10,240 | native B60, 262K pool: the engine kept 9,051-9,182 (issue #6, two testers); WSL2 B60 at 128K: 9,500 worked, all 10,240 ended in `DEVICE_LOST` (r/IntelArc) |
+| `qwen4-35b-a3b-24gb-vision` | the same | on (~0.9 GB) | 8,500 | WSL2 B60 with vision on: 8,500 safe (r/IntelArc) |
+
+Both keep `XEN_RESERVE=1.6`, the DFlash 2 drafter (from `serve-1card.sh`) and the recorded hot-expert ranking (about
+700-1,200 experts stay in host RAM, so which ones are hot matters). The hot count is a ceiling: the engine keeps the
+smaller of it and what fits, and says so in its log. Speed on one B60 (tester reports, not ours): 201 tok/s for one user
+and 273 for 16 together (r/IntelArc), 248-264 tok/s on `xenithium-bench run --suite quick` (issue #6). Not measured with
+these exact presets yet. A 32 GB host: add `XEN_PLE_RESIDENT=0 XEN_PREFIX_CACHE_GIB=3` ("Low-RAM hosts" below). The Arc
+Pro B65 is a 32 GB card: it takes the normal settings.
+
 ## Qwen3.8-Flash-Next (`--model qwen38`)
 
 Full hardware, PCIe topology, expected speeds, settings, and model-download plan: [docs/qwen38.md](qwen38.md).
@@ -358,7 +412,7 @@ With one copy there is no router: the server itself listens on your port with `-
 ## Web UI
 
 The install starts a built-in localhost web chat and status page at `/ui`: `scripts/ui/index.html`, one self-contained
-document (Chat, Status, Setup and Models tabs; no external resources of any kind; it talks only to this machine).
+document (Chat, Status, Setup, Models and Benchmark tabs; no external resources of any kind; it talks only to this machine).
 
 - With several copies the router serves it on your port: `http://127.0.0.1:8000/ui`.
 - With one copy, `scripts/bline-ui.py` (started and supervised by `bline-ctl.sh`) serves it on its own port: your
@@ -371,6 +425,14 @@ document (Chat, Status, Setup and Models tabs; no external resources of any kind
   requests waiting), the cards' sensors, and the key file's path, never its content.
 - `/ui` and `/ui/api/status` answer with `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and a strict
   content-security policy (`default-src 'none'`, `connect-src 'self'`, `frame-ancestors 'none'`).
+- The **Benchmark** tab runs `xenithium-bench run --suite quick` against this port (about 3 minutes: decode, 1 / 4 / 8
+  users, prompt reads to 32K, decode at 32K; the same command as the launcher's Bench tab) and shows its results table.
+  It can start one run, stop it, and read results, nothing else: `POST /ui/api/bench` takes only `{"action": "start"}`
+  or `{"action": "stop"}`, `GET /ui/api/bench` returns the state, the last log lines and the headline numbers. Both
+  need the key, with the same headers as `/ui/api/status`. The key reaches the benchmark in its environment
+  (`XEN_BENCH_API_KEY`), never on its command line, and is cut out of the log lines the page shows. Runs are written
+  where the launcher's Bench tab and `xenithium-bench compare` find them (`$XEN_BENCH_RUNS`, else
+  `~/.xenithium/bench/runs`, named `<time>-ui-quick`). It needs `build/xenithium-bench` (built with the engine).
 
 ## Start, stop, status
 
@@ -582,7 +644,10 @@ restart of a killed copy, a new layout on a rerun, card numbers matched by PCI a
 and the web UI: `/ui` up in 1-copy and 3-copy runs, `--no-ui` skips `bline-ui.py`, `--uninstall` stops it, the key never in `/ui`,
 `/ui/api/status` or a log) and
 `python3 -I tests/install/test-router.py` (the router against fake backends, its `/ui` routes and their auth) and
-`python3 -I tests/install/test-ui.py` (the UI library, the single-copy server and the page, offline).
+`python3 -I tests/install/test-ui.py` (the UI library, the single-copy server and the page, offline, including the
+Benchmark tab over a stand-in `xenithium-bench`), `python3 -I tests/install/test-recommend.py` (the model table: every
+speed re-found in its document, the defaults, the fit rules) and `python3 -I tests/install/test-wsl.py` (WSL2 mode in
+`start-server.sh`, the 24 GB presets through `serve-1card.sh`, the Docker files; dry runs only).
 The update machinery has its own host-only suites, all against fakes (a local bare git remote, a real `bline-ctl.sh`
 supervisor over fake serve scripts, failure hooks for every rollback trigger): `tests/install/test-update-core.py`
 (the primitives), `tests/install/test-settings.py` (staleness, reset, restore) and
