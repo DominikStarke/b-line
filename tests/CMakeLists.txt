@@ -66,6 +66,7 @@ target_sources(xenithium-test-q38-wins-host PRIVATE ${PROJECT_SOURCE_DIR}/tools/
 target_compile_definitions(xenithium-test-q38-wins-host PRIVATE XEN_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(moe-cpu-host LIBS xenithium_pack)  # the decode MoE's CPU path (ISAs bit-equal, reference, pool)
 xenithium_test(moe-w8-host LIBS xenithium_pack)  # the int8-row expert blobs (w8r1): layout sizes, moe_w8_pack == pack_dense_i8, the TP 1 / 2 / 4 splits == each card's code slice, every byte written
+xenithium_test(route-flip-host LIBS xenithium_util)  # c593: moe_rows vs decode routing: two router summation orders + bf16 route keys flip a logit near a rounding midpoint; route_tol::judge accepts exactly those rows and refuses real differences
 xenithium_test(cards LIBS xenithium_util)  # the Battlemage card table (B70 / B65 / B60 / B50), identification, XEN_EMU_CARD
 xenithium_test(launch-shapes LIBS xenithium_util)  # the launch-shape choices by launch profile; which shipped W4 launches a B70 packs
 xenithium_test(smallcard LIBS xenithium_util)  # 12 / 16 GB cards: the two opt-in presets, the budget script's numbers, SMALLCARD.md (no GPU)
