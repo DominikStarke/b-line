@@ -29,6 +29,12 @@ def check(name, cond):
         print("FAIL  %s" % name)
 
 
+# Fixed commit dates: the fake repositories do not depend on the second the test runs in (the same seed content and
+# message gives the same commit id in every fake repository, whatever the clock says).
+for _k in ("GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"):
+    os.environ[_k] = "2026-01-01T00:00:00+0000"
+
+
 def sh(*args, **kw):
     return subprocess.run(args, capture_output=True, text=True, **kw)
 
@@ -532,6 +538,7 @@ check("cmd_update: rollback errors -> exit 4 with manual-recovery text",
 
 # 5. non-TTY without --yes: refused with exit 2, nothing changed
 cu_repo, cu_home, o = mk_update_env("notty")
+notty_v1 = head_of(cu_repo)  # this repository's own head before the refused update (not the first fake repo's)
 o.pop("yes")
 old_stdin = sys.stdin
 sys.stdin = _io2.StringIO("y\n")
@@ -544,7 +551,7 @@ finally:
     sys.stdin = old_stdin
 check("cmd_update: non-TTY without --yes refused with exit 2, tree unchanged",
       refused is not None and refused.code == LIB.EXIT_PREFLIGHT and "--yes" in str(refused)
-      and head_of(cu_repo) == v1sha)
+      and head_of(cu_repo) == notty_v1)
 
 # the thin CLI: --help works, update without a layout refuses with exit 2
 cli = os.path.join(REPO, "scripts", "bline-update.py")
