@@ -18,6 +18,24 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
+## Unreleased: rows by the drafts' confidence at 9-16 streams, logit(q) bins (both opt-in, environment only)
+
+Off unless set; with both unset the engine behaves as rc10 (same decisions, same tokens). Answers are the same either
+way: the target sampler still decides every token, only how many guesses each stream checks per step changes.
+
+- **`XEN_CONF_ROWS_WIDE=1`** (with `--conf-rows` on, DFlash drafter alone, `--step-rows 32`): at 9-16 streams every
+  stream drafts 3 and the step's 32 rows go to the guesses most likely accepted, as k streams on 3 or 4 rows and the rest
+  on 1 or 2 (today: 1 guess each from 11 streams). The layouts are fixed per stream count (`core/conf_rows.hpp`
+  `wide_layouts`: today's n x 2 and {3, 4} / {1, 2} rows with k near the budget; 7-13 per count (90 in all), step graphs recorded at
+  warm-up after the default ones, only recorded layouts are taken). The pick is the existing one (most expected tokens
+  per ms of the update, `conf::pick`); `XEN_CONF_EXTRA_MS` (default 0.5) is the estimate of the second drafter pass these
+  steps run. Replay: +4 to +10 % tokens per second at 9-16 streams; unmeasured on cards.
+- **`XEN_CONF_LOGIT_BINS=1`**: the per-position acceptance table is binned on logit(q) (16 bins over [-4, 9]) instead
+  of q (10 bins). Also applies to the 7-8 stream layouts.
+- Host tests: new gate `conf-rows-host` (bins vs the simulator's table, layout tables and 80 picks vs the simulator,
+  row-budget invariants, the default path against the old loop on 4,000 random cases) and `test-server` cases at 16 slots
+  (off / wide / wide + logit bins == each request alone, token for token).
+
 ## 1.0 candidate (rc10) (Dec 2026, Eastern, unreleased): no more pauses while the spill index is written, Windows 11 + WSL2 mode, a model table with measured speeds in the installer, a Benchmark tab in the web page, a 24 GB card preset, the optional DBlaze-FT drafter
 
 rc10 gives the same answers as rc9. With KV spill on, the spill index is written on its own thread, so a busy disk no

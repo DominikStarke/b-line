@@ -58,6 +58,7 @@
 #include <vector>
 
 #include "xenithium/core/admission.hpp"
+#include "xenithium/core/conf_rows.hpp"
 #include "xenithium/core/engine.hpp"
 #include "xenithium/core/sampler.hpp"
 #include "xenithium/model/kv_spill.hpp"
@@ -198,6 +199,11 @@ class StepModel {
   virtual bool conf_replays(std::span<const int> slots, std::span<const int> rows) const { (void)slots, (void)rows; return false; }
   virtual double conf_update_ms(int sequences, int rows) const { (void)sequences, (void)rows; return 0; }
   virtual std::vector<float> draft_probs(int slot) const { (void)slot; return {}; }
+  // Drafts per request that the confidence layouts of `sequences` requests need (the drafter drafts them for every
+  // request, the step gives its rows to the likeliest): > 0 where conf_layouts takes layouts past draft_depth's (9-16
+  // streams on a 32-row step, XEN_CONF_ROWS_WIDE); then the engine drafts this many for every going request in place of
+  // pick_depth / pick_deep's choice. 0: the draft_depth rule (the default).
+  virtual int conf_draft_depth(int sequences) const { (void)sequences; return 0; }
   // KV positions one decode step of a sequence at draft depth d writes past its position (the verify rows and the drafter
   // passes after it, up to the next drafts; d 0: the one row). Default: the MTP drafter's.
   virtual int64_t kv_ahead(int depth) const { return depth > 0 ? 2 + 2 * static_cast<int64_t>(depth) : 1; }
@@ -518,6 +524,9 @@ struct BatchConfig {
   // chance is learned per (draft position, the drafter's probability of it). Lossless: the rows only decide how many
   // drafts a verify can keep. false = off.
   bool conf_rows = false;
+  // env XEN_CONF_LOGIT_BINS=1 (with conf_rows): a draft's probability is binned on logit(q) (16 bins over [-4, 9]) instead
+  // of q (10 linear bins). Lossless: only the layout choice moves. false = off (as before).
+  bool conf_logit_bins = false;
   // env XEN_VERIFY_FETCH=1: a speculative step's readbacks - the picks and the sampling candidates - are queued
   // behind its verify (StepModel::fetch_after_verify): one host wait per verify instead of three. Lossless: the same
   // kernels, buffers and values. false = off (as before).
@@ -764,8 +773,8 @@ class BatchEngine final : public Engine {
   // unseen; the position's engine-wide mean glob_p_ then stands in); conf_tokens: a request's expected tokens at d
   // drafts by them; conf_observe: a verify's outcome; conf_layout: the step's rows per request (dec's order) from the
   // model's layout set, false = the mode does not apply to this step (rr stays).
-  static constexpr int kConfBins = 10;
-  float conf_p_[kDepthMax][kConfBins];
+  static constexpr int kConfBins = 10;  // (BatchConfig::conf_logit_bins: conf::kLogitBins, 16; the table holds the larger)
+  float conf_p_[kDepthMax][conf::kBinsMax];
   double conf_tokens(const Req &r, int d) const;
   void conf_observe(const Req &r, int drafted, int accepted);
   bool conf_layout(const std::vector<size_t> &dec, const std::vector<int> &drafts_held, std::vector<int> &rr) const;

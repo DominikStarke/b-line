@@ -1158,7 +1158,13 @@ class FakeModel final : public core::StepModel {
   // so a verify of an odd k counts an error (a recording while serving); draft_probs per slot (drafts_of)
   int conf_d = 0, conf_verifies = 0;
   std::vector<std::vector<float>> probs_;
+  // wide layouts (XEN_CONF_ROWS_WIDE): from conf_wide_from streams on, where draft_depth(n) < conf_d, every request
+  // drafts conf_d (conf_draft_depth) and the set is core::conf::wide_layouts over the step's rows
+  int conf_wide_from = 0, conf_wide_verifies = 0;
+  bool wide_on(int n) const { return conf_d > 0 && conf_wide_from > 0 && n >= conf_wide_from && n <= 16 && draft_depth(n) < conf_d && 2 * n <= step_rows_at(n); }
+  int conf_draft_depth(int n) const override { return wide_on(n) ? conf_d : 0; }
   std::vector<RowClasses> conf_layouts(int n) const override {
+    if (wide_on(n)) return core::conf::wide_layouts<RowClasses>(n, step_rows_at(n));
     if (conf_d <= 0 || n < 3 || draft_depth(n) != conf_d) return {};
     std::vector<RowClasses> set{{.b = conf_d + 1, .k = n, .b2 = conf_d + 1}};
     for (int k = 1; k < n; ++k) set.push_back({.b = conf_d + 1, .k = k, .b2 = 2});
@@ -1235,6 +1241,7 @@ class FakeModel final : public core::StepModel {
       pending_par_.push_back({});
     }
     het2_verifies += b2 > 1;
+    conf_wide_verifies += conf_wide_from > 0 && static_cast<int>(segs.size()) >= conf_wide_from && rows != sr * static_cast<int>(segs.size());
     if (conf_d > 0 && b2 > 1) {  // a two-class verify of the confidence mode: only a "recorded" layout (conf_replays)
       std::vector<int> rr;
       for (const auto &g : segs) rr.push_back(g.rows);
@@ -2677,6 +2684,68 @@ void test_batch_engine() {
     expect(eq && fm.errors == 0 && shape_ok && c.toks[1] == c.toks[2] && c.toks[1].size() == 50,
            "batch engine: rows by the drafts' confidence " + std::string(conf ? "on" : "off") + " over 8 slots (" + std::to_string(fm.conf_verifies) + " / " +
                std::to_string(fm.verifies) + " verifies of two classes, recorded layouts only) == each alone, token for token; sampled on one seed alike");
+  }
+  // Rows by the drafts' confidence at 9-16 streams (XEN_CONF_ROWS_WIDE; model hook conf_draft_depth + the wide set):
+  // 16 slots on 32 rows (today's depth 1 from 11 streams), every request drafts 3 while 9+ stream decode, steps take
+  // wide layouts (two classes at 9+ streams, never over 32 rows, only ones whose graph is "recorded"), every request ==
+  // alone, token for token, sampled on one seed alike; rows by confidence off: the same model hooks change nothing
+  // (no wide verify); the logit(q) bins (BatchConfig::conf_logit_bins) change no token either
+  for (const int mode : {0, 1, 2}) {  // 0 = off, 1 = wide, 2 = wide + logit bins
+    FakeModel fm(16, 4096, 16, V);
+    fm.depth = 3;
+    fm.rows_max = 32;
+    fm.uneq = true;
+    fm.conf_d = 3;
+    fm.conf_wide_from = 9;
+    fm.verify_us = 1500;
+    fm.verify_us_row = 120;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.conf_rows = mode > 0;
+    bc.conf_logit_bins = mode == 2;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    const int reqs = 16;
+    for (int i = 0; i < reqs; ++i) {
+      core::SamplingParams p;
+      p.temperature = 0;
+      p.max_tokens = 80 + 9 * i;
+      e.submit(static_cast<uint64_t>(100 + i), prompt_of(i, 5 + i % 7), p);
+    }
+    core::SamplingParams q;
+    q.temperature = 1.0f;
+    q.has_seed = true;
+    q.seed = 5;
+    q.max_tokens = 50;
+    q.ignore_eos = true;
+    e.submit(1, prompt_of(3, 9), q);
+    e.submit(2, prompt_of(3, 9), q);
+    const bool all = c.wait(reqs + 2);
+    e.stop();
+    bool eq = all;
+    for (int i = 0; i < reqs; ++i) {
+      FakeModel f1(1, 4096, 16, V);
+      core::BatchConfig b1;
+      b1.eos_ids = {0};
+      b1.log_interval_s = 0;
+      core::BatchEngine e1(f1, b1);
+      Collect c1;
+      e1.start(&c1);
+      core::SamplingParams p;
+      p.temperature = 0;
+      p.max_tokens = 80 + 9 * i;
+      e1.submit(1, prompt_of(i, 5 + i % 7), p);
+      c1.wait(1);
+      e1.stop();
+      eq &= c.toks[static_cast<uint64_t>(100 + i)] == c1.toks[1];
+    }
+    const bool shape_ok = mode > 0 ? fm.conf_wide_verifies > 0 : fm.conf_wide_verifies == 0;
+    expect(eq && fm.errors == 0 && shape_ok && fm.max_spec_rows <= 32 && c.toks[1] == c.toks[2] && c.toks[1].size() == 50,
+           std::string("batch engine: rows by the drafts' confidence at 9-16 streams ") + (mode == 0 ? "off" : mode == 1 ? "on" : "on, logit bins") + " over 16 slots x 32 rows (" +
+               std::to_string(fm.conf_wide_verifies) + " / " + std::to_string(fm.verifies) + " verifies of two classes at 9+ streams, at most " + std::to_string(fm.max_spec_rows) +
+               " rows) == each alone, token for token; sampled on one seed alike");
   }
   // StepModel:step_rows_at: 8 slots, 16-row steps from 5 sequences and 8-row steps below, depth 7,
   // one depth for all and unequal segments: no verify over its sequence count's budget, the 16 rows used from 5

@@ -360,6 +360,12 @@ class Backend final : public serve::Backend {
     std::fprintf(stderr, "server: steps of up to %d rows (%s)\n", adapter_->max_rows(),
                  format_step_vram_line(ls.step_vram, ls.step_vram_64, ls.host_staged, ls.pair_direct).c_str());
     if (o_.conf_rows != 0 && m.has_dflash()) model_->dflash()->keep_draft_probs(true);  // --conf-rows: what the steps rank by
+    if (o_.conf_rows != 0 && m.has_dflash() && xenithium::util::env_flag("XEN_CONF_ROWS_WIDE")) {  // opt-in: 9-16 streams on 32-row steps
+      const double extra = core::conf::parse_extra_ms(std::getenv("XEN_CONF_EXTRA_MS"), StepModelAdapter::kConfWideExtraMs);
+      adapter_->set_conf_wide(true, extra);
+      std::fprintf(stderr, "server: rows by the drafts' confidence at %d-%d streams (XEN_CONF_ROWS_WIDE; %s, +%.2f ms per step in the pick)\n", StepModelAdapter::kConfWideFrom,
+                   StepModelAdapter::kConfWideTo, adapter_->max_rows() == kernels::kStepRows32 ? "32-row steps" : "needs --step-rows 32: no effect on this budget", extra);
+    }
     std::fprintf(stderr, "server: KV %s, %lld tokens (%.2f / %.2f GiB on the cards); one request up to %lld tokens (max_model_len)\n",
                  m.kv_shared() ? "pool shared by the slots" : "fixed per slot", static_cast<long long>(m.kv_pool_tokens()), m.kv_bytes(0) / 1073741824.0,
                  m.kv_bytes(m.cards() - 1) / 1073741824.0, static_cast<long long>(m.capacity()));
