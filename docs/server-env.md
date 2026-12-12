@@ -391,6 +391,34 @@ used go first), `--kv-spill-min-tokens` (default 1024) skips short ones.
   rc9). `/metrics` `xenithium:kv_spill_index_moved_total` counts the reloads whose record had moved in the list (one log
   line each, `moved in the index`): each is a reload that rc8 and earlier would have done on the wrong record.
 
+## Test-time MoE top-k with per-token norm calibration (opt-in, qwen38)
+
+Off by default: nothing below is read unless you set it, and unset the server routes exactly as before. This is a research
+setting for Qwen4-35B-A3B (k_train = 8 routed experts per token, 256 experts, one shared expert). It runs the router with
+another expert count `r` than the checkpoint was trained with, and optionally rescales the routed weights so the MoE block
+adds the norm it was trained to add.
+
+| Setting | Flag | Meaning |
+| --- | --- | --- |
+| `XEN_MOE_TOPK` | `--moe-topk N` | routed experts per token, `1`..`16`. Unset or `0`: the checkpoint's (`num_experts_per_tok`). |
+| `XEN_MOE_TOPK_NORM` | `--moe-topk-norm none\|token_alpha` | `none` (default): the picked weights are renormalised to sum to 1, as before. `token_alpha`: they are then multiplied per token by `alpha = sum(p of the top-r) / sum(p of the top-k_train)`, with `p` the softmax of the router logits and `k_train` read from the checkpoint's config. Needs `XEN_MOE_TOPK`; with `r == k_train` it changes nothing. The shared expert is untouched. |
+
+The flags win over the environment (also an explicit `0` / `none`). Anything else exits 2: a count above 16 (a route's
+16-lane sub-group), a count above the checkpoint's expert count, a non-number, an unknown norm name, `token_alpha` without a
+count, and (arch other than qwen38) any use of the two. The route record, the prompt path (`moe_rows`), the drafter verify
+steps (DFlash 2, trees, the MTP layer: they share the target's route) and one or two cards all run the same route code with
+the same `r`; scratch sizes follow `r`. Not supported: `r` above 10 together with the decode MoE CPU path for cold experts
+(`--moe-cpu`; its request pool holds 32 rows x 10; with a larger `r` the CPU path switches itself off and the startup log says so) and flint / llama / qwen35 archs. A larger `r`
+reads more experts per step, so decode gets slower where experts are read from host memory or the step is memory bound; measure
+it on your cards.
+
+The method is Ebing and Glavas, "Watch Your Norms: On Test-Time Expert Reduction in Multilingual MoEs" (arXiv 2612.13386, EMNLP
+2026), Eq. 4 (`token_alpha`). Testing it in the other direction (`r` above `k_train`) on Qwen4-35B-A3B and the numbers behind
+trying it come from namastex888's SGLang issue
+[sgl-project/sglang#57122](https://github.com/sgl-project/sglang/issues/57122) (Apache-2.0 reference hook linked there). The
+implementation here is ours (`include/xenithium/kernels/moe/moe_topk_norm.hpp`, the two routes in `src/kernels/moe/`). Their
+accuracy and speed numbers are on their hardware and engine; none of them is a B-Line result yet.
+
 ## Trained page selection (Qwen3.8-27B)
 
 Trained page selection makes long-context decoding read only part of the past. A small trained scorer per

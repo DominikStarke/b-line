@@ -43,6 +43,7 @@
 #include "xenithium/kernels/comm/wire.hpp"  // WireQuad
 #include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/kernels/moe/moe_cpu.hpp"
+#include "xenithium/kernels/moe/moe_topk_norm.hpp"
 
 namespace xenithium::kernels {
 
@@ -108,6 +109,9 @@ struct MoeShape {
   int rows_cap = kStepRows32;
   // The routed experts' format (MoeWFmt): which blob layout gate_up / down read (w8r1: pack.hpp moe_w8_layout).
   MoeWFmt wfmt = MoeWFmt::w4g128;
+  // Opt-in token_alpha (moe_topk_norm.hpp, Eq. 4 of Ebing and Glavas 2026): 0 = the stock route (weights renormalised over
+  // the top-k); k_train > 0 = also scale them by sum(top-k p) / sum(top-k_train p). topk is then the test-time count.
+  int norm_k = 0;
   int per_card() const { return tp ? experts : experts / cards; }  // blob table entries per layer
   int inter_local() const { return tp ? inter / cards : inter; }  // routed h columns on this card
   int slots() const { return std::min(rows_cap * topk, kMoeMaxSlots); }  // routed slots at the capacity (capped at kMoeMaxSlots)

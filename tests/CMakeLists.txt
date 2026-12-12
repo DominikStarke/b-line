@@ -51,6 +51,8 @@ xenithium_test(repetition-host LIBS xenithium_serve)  # c171: the n-gram repetit
 target_sources(xenithium-test-repetition-host PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/options.cpp)
 xenithium_test(drafter-tap-env-host LIBS xenithium_serve)  # q38-tap: --drafter-feat-tap / --drafter-feat-shift and their XEN_DRAFTER_FEAT_TAP / _SHIFT fallbacks (the flag wins, a bad value exits 2)
 target_sources(xenithium-test-drafter-tap-env-host PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/options.cpp)
+xenithium_test(moe-topk-env-host LIBS xenithium_serve)  # c587: --moe-topk / --moe-topk-norm and XEN_MOE_TOPK / XEN_MOE_TOPK_NORM (defaults off, the flag wins, bad values and token_alpha without a count exit 2)
+target_sources(xenithium-test-moe-topk-env-host PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/options.cpp)
 xenithium_test(cli-env-host LIBS xenithium_serve)  # q38-q4 (B1): XEN_DRAFTER_CUT / XEN_SAMPLE_THREADS / XEN_KV_SPLIT / XEN_PREFIX_LIVE / XEN_PREFILL_GRAPHS env fallbacks (CLI > env > default, bad values exit 2)
 target_sources(xenithium-test-cli-env-host PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/options.cpp)
 xenithium_test(markup-guard-host LIBS xenithium_serve)  # q38-sec: request text such as <|im_end|> / <think> never becomes a control token (encode_guarded, Jinja + built-in spans, production template, 17 c178 cases, --markup-guard / XEN_MARKUP_GUARD)
@@ -77,6 +79,8 @@ xenithium_test(video-host LIBS xenithium_model xenithium_text)  # video sampling
 target_compile_definitions(xenithium-test-video-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(qwen38-mrope-host LIBS xenithium_model xenithium_pack)  # qwen38 M-RoPE: the reference's positions / cos / sin / rotations, the prep kernel's row choice, the chunk state
 target_compile_definitions(xenithium-test-qwen38-mrope-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+xenithium_test(moe-topk-host LIBS xenithium_model xenithium_pack)  # c587: opt-in test-time MoE top-k + token_alpha (Eq. 4): the routing math vs a full-softmax reference, the lane algorithm, default identity, bounds / refusals, Config
+target_compile_definitions(xenithium-test-moe-topk-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(vision-host LIBS xenithium_model)  # the image processor (resize, patches, tables) vs the reference
 target_compile_definitions(xenithium-test-vision-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 # Qwen4-35B-A3B (qwen4_moe under arch qwen38) without weights: its config, the official checkpoint's tensors as sparse

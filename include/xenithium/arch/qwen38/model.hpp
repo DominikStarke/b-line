@@ -253,6 +253,11 @@ struct ModelOptions {
   // input of the capture layer (its hyper-connection mixer's learned mix of the 4 streams, what that layer's attention
   // reads; with shift 0 the mix of layer id + 1: TensorFold's FLASHNEXT tap 6, more drafts accepted on Qwen4)
   int dflash_feat_tap = 0;
+  // Opt-in test-time MoE top-k (--moe-topk / XEN_MOE_TOPK, --moe-topk-norm / XEN_MOE_TOPK_NORM): the routed experts per token
+  // (0 = the checkpoint's num_experts_per_tok) and the weight calibration (0 none, 1 token_alpha: Ebing and Glavas 2026, Eq. 4;
+  // see kernels/moe/moe_topk_norm.hpp). Config::apply_moe_topk validates both against the checkpoint.
+  int moe_topk = 0;
+  int moe_topk_norm = 0;
   // Both drafters: with dflash_dir AND mtp_dir set, the DFlash drafter drafts steps of fewer than mtp_from sequences
   // and the MTP layer steps of mtp_from or more; each step also feeds the other drafter (DFlash drafting: MTP's pass 1
   // writes its KV over the verified rows; MTP drafting: the verified rows go into DFlash's context, deferred), so

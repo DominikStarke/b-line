@@ -958,6 +958,21 @@ const char *brief_of(std::string_view key) {
        "`1`  one layer earlier\n"
        "\n"
        "Read by the server from its environment (--drafter-feat-shift)."},
+      {"XEN_MOE_TOPK",
+       "qwen38 (opt-in test): how many routed experts each token uses, instead of the checkpoint's own count (8 on Qwen4-35B-A3B).\n"
+       "\n"
+       "`empty`  the checkpoint's (the default)\n"
+       "`16`  twice as many: more quality, more expert reads per step\n"
+       "`4`  half as many: less memory traffic, less quality unless XEN_MOE_TOPK_NORM=token_alpha\n"
+       "\n"
+       "Read by the server from its environment (--moe-topk). Method: Ebing and Glavas, arXiv 2612.13386."},
+      {"XEN_MOE_TOPK_NORM",
+       "qwen38 (opt-in test), with XEN_MOE_TOPK: how the routed weights are rescaled when the expert count changed.\n"
+       "\n"
+       "`empty`  renormalised over the picked experts only (the default)\n"
+       "`token_alpha`  also scaled per token by the probability mass of the top-r over the top-k_train (the paper's Eq. 4)\n"
+       "\n"
+       "Read by the server from its environment (--moe-topk-norm)."},
       {"XEN_MARKUP_GUARD",
        "Request text that looks like chat markup (<|im_end|>, <|im_start|>system, <think>, <tool_call>) stays text and never "
        "becomes a control token, so a message, tool result or pasted file cannot open a fake system turn.\n"
@@ -2409,6 +2424,20 @@ std::vector<Spec> schema() {
     s.allow_empty = true;
     s.choices = {"", "1"};
     s.names = {{"", "the target layer"}, {"1", "one layer earlier"}};
+  }
+  {  // c587: opt-in test-time MoE top-k, read by the server from its environment (--moe-topk / --moe-topk-norm)
+    auto &s = add("XEN_MOE_TOPK", "MoE experts per token", spec, Kind::Text);
+    s.diag = true;
+    s.allow_empty = true;
+    s.choices = {"", "4", "16"};
+    s.names = {{"", "the checkpoint's"}, {"4", "4 (half)"}, {"16", "16 (double)"}};
+  }
+  {
+    auto &s = add("XEN_MOE_TOPK_NORM", "MoE top-k weight calibration", spec, Kind::Text);
+    s.diag = true;
+    s.allow_empty = true;
+    s.choices = {"", "token_alpha"};
+    s.names = {{"", "renormalised only"}, {"token_alpha", "token_alpha (per-token norm)"}};
   }
   {  // q38-sec: read by the server from its environment (--markup-guard)
     auto &s = add("XEN_MARKUP_GUARD", "Markup guard", net, Kind::Text);

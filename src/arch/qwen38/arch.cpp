@@ -2,6 +2,7 @@
 #include "xenithium/arch/qwen38/arch.hpp"
 #include "xenithium/arch/qwen38/experts.hpp"  // check_expert_files
 #include "xenithium/kernels/attention/qsa_ref.hpp"  // kQsaV4Scales (host-only constants)
+#include "xenithium/kernels/moe/moe_topk_norm.hpp"  // moe_topk_plan (pure C++)
 
 #include <algorithm>
 #include <cmath>
@@ -48,6 +49,14 @@ int as_int(int64_t v, const char *key) {
 
 }  // namespace
 
+void Config::apply_moe_topk(int r, int norm) {
+  const kernels::MoeTopkPlan p = kernels::moe_topk_plan(r, norm, topk_train > 0 ? topk_train : topk, experts);
+  if (!p.error.empty()) throw std::invalid_argument("qwen38: " + p.error);
+  if (topk_train == 0) topk_train = topk;
+  topk = p.topk;
+  norm_k = p.norm_k;
+}
+
 Config Config::parse(const ModelConfig &mc) {
   const json::Value &t = mc.text();
   Config c;
@@ -88,6 +97,7 @@ Config Config::parse(const ModelConfig &mc) {
 
   c.experts = as_int(ModelConfig::need_int(t, "num_experts"), "num_experts");
   c.topk = as_int(ModelConfig::need_int(t, "num_experts_per_tok"), "num_experts_per_tok");
+  c.topk_train = c.topk;
   c.moe_inter = as_int(ModelConfig::need_int(t, "moe_intermediate_size"), "moe_intermediate_size");
   c.shared_inter = as_int(ModelConfig::need_int(t, "shared_expert_intermediate_size"), "shared_expert_intermediate_size");
 
