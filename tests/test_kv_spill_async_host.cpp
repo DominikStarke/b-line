@@ -28,6 +28,7 @@
 //   index   : the record bound's victims are handed back so the engine drops their files.
 //   index writes: the flusher thread writes index.bin (c564); a write that fails (missing folder, a tmp name it cannot
 //             open, a full disk) is reported by flush(), counted, logged once per run of failures, and leaves the old file.
+//   finish  : the final index at shutdown is written with no time cap, and an older write in flight never lands over it.
 // No GPU: the "device" buffers are host vectors, the queue is a memcpy. A directory under TMPDIR, removed at the end.
 // Copyright 2026 nxtlvltech. Added for an unofficial Qwen4-35B-A3B / Arc Pro B70 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 #include <dirent.h>
@@ -1557,6 +1558,60 @@ void test_index_write_failures(const std::string &dir) {
   remove_tree(dir);
 }
 
+// Follow-up to c564: the final index at shutdown (finish()) is written on the caller's thread with no time cap, and an
+// older write still in flight on the flusher thread never lands over it.
+void test_index_finish(const std::string &dir) {
+  ::mkdir(dir.c_str(), 0700);
+  const uint64_t tag = 248320;
+  const std::string pid = std::to_string(static_cast<long>(::getpid()));
+  {  // an older image in flight (slow disk) when the final one is written: the final one stays
+    const std::string path = dir + "/order.bin";
+    sp::KvSpillIndex::test_pause_before_rename_ms().store(1500);
+    sp::KvSpillIndexFlusher fl;
+    fl.start(path);
+    fl.save(make_index(2, 1).serialize_index(tag));
+    bool in_flight = false;
+    for (int i = 0; i < 200 && !in_flight; ++i) {
+      ::usleep(10000);
+      in_flight = ::access((path + ".tmp." + pid).c_str(), F_OK) == 0;
+    }
+    std::string err;
+    const bool ok = fl.finish(make_index(4, 2).serialize_index(tag), &err);
+    sp::KvSpillIndex got;
+    const bool now4 = got.load_index(path, tag) && got.size() == 4;
+    ::usleep(2500000);  // the older write has ended by now
+    sp::KvSpillIndex::test_pause_before_rename_ms().store(0);
+    sp::KvSpillIndex later;
+    expect(in_flight && ok && now4, "finish: the final index (4 records) is on disk when finish() returns, an older write in flight (" + err + ")");
+    expect(later.load_index(path, tag) && later.size() == 4 && ::access((path + ".tmp." + pid).c_str(), F_OK) != 0 &&
+               ::access((path + ".tmp." + pid + ".final").c_str(), F_OK) != 0,
+           "finish: the older write that was in flight did not land over it, and no tmp file is left");
+  }
+  {  // no time cap: a final write that takes 8.5 s is still written (c564 abandoned it after 8 s)
+    const std::string path = dir + "/slow.bin";
+    expect(make_index(3, 3).save_index(path, tag), "finish: seed index (3 records)");
+    sp::KvSpillIndexFlusher fl;
+    fl.start(path);
+    sp::KvSpillIndex::test_pause_before_rename_ms().store(8500);
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = fl.finish(make_index(5, 4).serialize_index(tag));
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    sp::KvSpillIndex::test_pause_before_rename_ms().store(0);
+    sp::KvSpillIndex got;
+    expect(ok && s >= 8.5 && got.load_index(path, tag) && got.size() == 5,
+           "finish: a final write that takes " + std::to_string(s) + " s is written, not abandoned (5 records)");
+  }
+  {  // a final write that fails says so and is counted; the old index stays
+    const std::string path = dir + "/gone/index.bin";
+    sp::KvSpillIndexFlusher fl;
+    fl.start(path);
+    std::string err;
+    const bool ok = fl.finish(make_index(2, 5).serialize_index(tag), &err);
+    expect(!ok && err.find("open") == 0 && fl.failures() == 1, "finish: a failed final write is reported and counted (" + err + ")");
+  }
+  remove_tree(dir);
+}
+
 }  // namespace
 
 int main() {
@@ -1581,6 +1636,7 @@ int main() {
     test_index_persist(base + "/index.bin");
     test_index_flusher(base + "/fl");
     test_index_write_failures(base + "/wf");
+    test_index_finish(base + "/fin");
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
     ++g_failures;

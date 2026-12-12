@@ -381,9 +381,9 @@ used go first), `--kv-spill-min-tokens` (default 1024) skips short ones.
   leaves the last whole index in place and logs `index write failed` (the first of a run, then at most once a minute;
   `index written again` when it works); `/metrics` `xenithium:kv_spill_index_write_failures_total` counts them. On a
   clean stop (SIGTERM) the conversations parked on the cards are written first, for at most 20 s (`shutdown flush wrote
-  N slot(s)`). `index.bin` carries a tag of the model folder and files, KV format, card count, drafter and the spill
-  layout version: a server started with another one drops it and deletes the old records (`belongs to another model or
-  configuration`).
+  N slot(s)`), then the final index, with no time cap (a slow disk adds a line, `index written at shutdown in N s`).
+  `index.bin` carries a tag of the model folder and files, KV format, card count, drafter and the spill layout version:
+  a server started with another one drops it and deletes the old records (`belongs to another model or configuration`).
 - The folder is user data: `index.bin` holds the token IDs of the saved prompts and replies, the records their KV
   state. It is safe to empty while the server is stopped; do not delete files under a running server.
 - Reload by record id (rc9): a reload restores the record that was chosen for the prompt and checks that it continues

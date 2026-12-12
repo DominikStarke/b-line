@@ -673,17 +673,22 @@ class KvSpillIndex {
   // on disk (rename is atomic), and the new one is fsynced before the rename and the directory after it. On failure
   // the old file is untouched, the tmp file is removed and *err (if given) names the step and the reason.
   static bool write_index_file(const std::string &path, const std::vector<uint8_t> &buf, std::string *err = nullptr) {
-    auto fail = [&](const char *step, const std::string &file, int e) {
-      if (err) *err = std::string(step) + " " + file + ": " + std::strerror(e);
-      return false;
-    };
     if (path.empty()) {
       if (err) *err = "no index path";
       return false;
     }
     const std::string tmp = path + ".tmp." + std::to_string(static_cast<long>(::getpid()));
+    return write_index_tmp(tmp, buf, err) && publish_index_tmp(tmp, path, err);
+  }
+
+  // The two halves of write_index_file(). write_index_tmp: open, write, fsync and close `tmp` (removed on failure).
+  static bool write_index_tmp(const std::string &tmp, const std::vector<uint8_t> &buf, std::string *err = nullptr) {
+    auto fail = [&](const char *step, int e) {
+      if (err) *err = std::string(step) + " " + tmp + ": " + std::strerror(e);
+      return false;
+    };
     const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) return fail("open", tmp, errno);
+    if (fd < 0) return fail("open", errno);
     size_t done = 0;
     const char *bad = nullptr;
     int bad_errno = 0;
@@ -708,15 +713,19 @@ class KvSpillIndex {
     }
     if (const int ms = test_pause_before_rename_ms().load(std::memory_order_relaxed); ms > 0 && !bad)
       std::this_thread::sleep_for(std::chrono::milliseconds(ms));
-    bool renaming = false;
-    if (!bad && ::rename(tmp.c_str(), path.c_str()) != 0) {
-      bad = "rename";
-      bad_errno = errno;
-      renaming = true;
-    }
     if (bad) {
       ::unlink(tmp.c_str());
-      return fail(bad, renaming ? tmp + " -> " + path : tmp, bad_errno);
+      return fail(bad, bad_errno);
+    }
+    return true;
+  }
+
+  // publish_index_tmp: rename `tmp` over `path` (atomic), then fsync the directory.
+  static bool publish_index_tmp(const std::string &tmp, const std::string &path, std::string *err = nullptr) {
+    if (::rename(tmp.c_str(), path.c_str()) != 0) {
+      if (err) *err = "rename " + tmp + " -> " + path + ": " + std::strerror(errno);
+      ::unlink(tmp.c_str());
+      return false;
     }
     const size_t slash = path.find_last_of('/');
     const std::string dir = slash == std::string::npos ? std::string(".") : (slash == 0 ? std::string("/") : path.substr(0, slash));
@@ -844,6 +853,8 @@ class KvSpillIndex {
 // most one write behind). flush(timeout) waits until everything saved so far is on disk, or the time is up. A failed
 // write (a full disk, EIO, a quota) leaves the last whole index in place; it is logged (the first of a run of failures,
 // then at most once a minute, and once when a write works again), counted in failures(), and flush() reports it.
+// At shutdown finish() writes the final index on the caller's thread with no time cap; an image is renamed into place
+// only if it is newer than the one there (a write still in flight on the thread is older, so it never lands over it).
 class KvSpillIndexFlusher {
  public:
   KvSpillIndexFlusher() = default;
@@ -902,6 +913,60 @@ class KvSpillIndexFlusher {
     st_.reset();
   }
 
+  // Shutdown, after the scheduler has stopped: write `image` (unsealed) on the calling thread, with no time cap (no
+  // request waits for it; rc9 wrote the final index the same way), then end the thread. Saves not yet started are
+  // dropped (this image is newer); one in flight on the thread finishes in the background and is not renamed over this
+  // one. Returns whether the final index is on disk; *err says why not.
+  bool finish(std::vector<uint8_t> image, std::string *err = nullptr) {
+    if (!st_) {
+      if (err) *err = "the index writer was not started";
+      return false;
+    }
+    uint64_t seq = 0;
+    {
+      std::lock_guard<std::mutex> lk(st_->mu);
+      st_->pending.clear();
+      st_->has_pending = false;
+      seq = ++st_->requested;
+    }
+    KvSpillIndex::seal_index(image);
+    std::string e;
+    bool ok = false;
+    if (st_->path.empty()) {
+      e = "no index path";
+    } else {
+      const std::string tmp = st_->path + ".tmp." + std::to_string(static_cast<long>(::getpid())) + ".final";
+      ok = KvSpillIndex::write_index_tmp(tmp, image, &e);
+      if (ok) {
+        std::lock_guard<std::mutex> pk(st_->pub_mu);
+        ok = KvSpillIndex::publish_index_tmp(tmp, st_->path, &e);  // seq is the newest: nothing is renamed over it after this
+        if (ok) st_->published = seq;
+      }
+    }
+    if (!ok) st_->fails->fetch_add(1, std::memory_order_relaxed);
+    bool busy = false;
+    {
+      std::lock_guard<std::mutex> lk(st_->mu);
+      if (ok) {
+        ++st_->writes;
+        st_->ok_upto = seq;
+      } else {
+        st_->last_error = e;
+      }
+      st_->completed = std::max(st_->completed, seq);
+      st_->quit = true;
+      busy = st_->busy;
+      st_->cv.notify_all();
+    }
+    if (th_.joinable()) {
+      if (busy) th_.detach();  // its older write ends on its own; the state is shared, nothing dangles
+      else th_.join();
+    }
+    st_.reset();
+    if (!ok && err) *err = e;
+    return ok;
+  }
+
   uint64_t writes() const {
     if (!st_) return 0;
     std::lock_guard<std::mutex> lk(st_->mu);
@@ -920,7 +985,10 @@ class KvSpillIndexFlusher {
     bool has_pending = false, quit = false;
     uint64_t requested = 0, completed = 0, writes = 0;
     uint64_t ok_upto = 0;  // the newest save whose image (or a newer one) is on disk
+    bool busy = false;     // the thread is writing an image
     std::string last_error;
+    std::mutex pub_mu;       // held across a rename into place
+    uint64_t published = 0;  // under pub_mu: the save whose image is at `path` (only a newer one may replace it)
     std::shared_ptr<std::atomic<uint64_t>> fails;
     // the flusher thread's own: failures in a row, when it last logged one
     uint64_t streak = 0;
@@ -937,11 +1005,28 @@ class KvSpillIndexFlusher {
       }
       std::vector<uint8_t> img = std::move(st.pending);
       st.has_pending = false;
+      st.busy = true;
       const uint64_t upto = st.requested;
       lk.unlock();
       KvSpillIndex::seal_index(img);
       std::string err;
-      const bool ok = KvSpillIndex::write_index_file(st.path, img, &err);
+      bool ok = false, superseded = false;
+      if (st.path.empty()) {
+        err = "no index path";
+      } else {
+        const std::string tmp = st.path + ".tmp." + std::to_string(static_cast<long>(::getpid()));
+        ok = KvSpillIndex::write_index_tmp(tmp, img, &err);
+        if (ok) {
+          std::lock_guard<std::mutex> pk(st.pub_mu);
+          if (upto > st.published) {
+            ok = KvSpillIndex::publish_index_tmp(tmp, st.path, &err);
+            if (ok) st.published = upto;
+          } else {  // finish() already put a newer index there
+            ::unlink(tmp.c_str());
+            superseded = true;
+          }
+        }
+      }
       if (!ok) {
         const uint64_t n = st.fails->fetch_add(1, std::memory_order_relaxed) + 1;
         const auto now = std::chrono::steady_clock::now();
@@ -952,19 +1037,20 @@ class KvSpillIndexFlusher {
                        err.c_str(), st.path.c_str(), static_cast<unsigned long long>(n));
           st.last_log = now;
         }
-      } else if (st.streak > 0) {
+      } else if (st.streak > 0 && !superseded) {
         std::fprintf(stderr, "engine: Tier-2 KV spill index written again after %llu failed write(s) in a row\n",
                      static_cast<unsigned long long>(st.streak));
         st.streak = 0;
       }
       lk.lock();
-      if (ok) {
+      st.busy = false;
+      if (ok && !superseded) {
         ++st.writes;
-        st.ok_upto = upto;
-      } else {
+        st.ok_upto = std::max(st.ok_upto, upto);
+      } else if (!ok) {
         st.last_error = err;
       }
-      st.completed = upto;
+      st.completed = std::max(st.completed, upto);
       st.cv.notify_all();
     }
   }

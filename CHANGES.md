@@ -44,6 +44,13 @@ only by name.
     `xenithium:kv_spill_index_write_failures_total`, and a failed write at shutdown says so instead of nothing. Host
     gates: a missing folder, a temporary name that cannot be opened and a write that fails mid-file
     (`kv-spill-async-host`); an engine that cannot write its index keeps answering and counts it (`spill-reload-host`).
+  - At a clean stop (SIGTERM) the final index, with the conversations the stop has just written from the cards, is
+    written on the stopping thread after the scheduler has ended, with no time cap, as rc9 did; a write still in flight
+    on the index thread is older and is never renamed over it (`index written at shutdown in N s` when it took a second
+    or more). A first version of this change gave that write 8 s and then kept the older index, so those conversations
+    would not have been found after the restart under a busy disk. Host gates: a final write that takes 8.5 s is written
+    (`kv-spill-async-host`; `spill-reload-host`: index.bin then holds the conversations the stop wrote), and an older
+    write in flight does not land over the final one.
 - **WSL2 mode** (new [docs/wsl.md](docs/wsl.md); credit: a Reddit r/IntelArc user's WSL2 report, an Arc Pro B60 24 GB
   under Windows 11 + WSL2 + Docker, Level Zero through `/dev/dxg`, no xe driver). Detected when `/dev/dxg` exists and the
   kernel is Microsoft's or no `xe` driver is loaded (`util/wsl.hpp`); `XEN_WSL` / `--wsl auto|on|off` overrides.

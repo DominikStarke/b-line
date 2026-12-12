@@ -199,15 +199,19 @@ BatchEngine::~BatchEngine() {
         if (spill_idx_.size() > n0) ++flushed;
       }
     }
-    // the index goes through the flusher thread like every save; the wait is capped (stop-lumnus gives 30 s in all,
-    // 20 s of it the slot flush above): an index not written in time leaves the last whole one on disk.
-    idx_flush_.save(spill_idx_.serialize_index(m_.spill_model_tag()));
-    const double left = std::max(2.0, 28.0 - dsec(clock::now() - t0).count());
-    std::string idx_why;
-    const bool idx_ok = idx_flush_.flush(std::min(left, 8.0), &idx_why);
+    // the final index (with the slots just flushed): written here, the scheduler has stopped so nobody waits for it,
+    // with no time cap, as rc9 did. Abandoning it after a few seconds of a busy disk left the older index: the slots
+    // flushed above were then not found after a restart. A write the flusher thread still has in flight is older and
+    // is never renamed over this one.
+    const auto ti = clock::now();
+    std::string idx_err;
+    const bool idx_ok = idx_flush_.finish(spill_idx_.serialize_index(m_.spill_model_tag()), &idx_err);
+    const double idx_s = dsec(clock::now() - ti).count();
     if (!idx_ok)
-      std::fprintf(stderr, "engine: Tier-2 KV spill index at shutdown: %s; index.bin keeps the last index written\n", idx_why.c_str());
-    idx_flush_.stop(0.0);
+      std::fprintf(stderr, "engine: Tier-2 KV spill index at shutdown: write failed (%s); index.bin keeps the last index written\n",
+                   idx_err.c_str());
+    else if (idx_s >= 1.0)
+      std::fprintf(stderr, "engine: Tier-2 KV spill index written at shutdown in %.1f s\n", idx_s);
     if (flushed > 0 || timed_out)
       std::fprintf(stderr, "engine: Tier-2 KV spill shutdown flush wrote %d slot(s) in %.1f s%s\n", flushed,
                    dsec(clock::now() - t0).count(), timed_out ? " (20 s cap reached)" : "");
