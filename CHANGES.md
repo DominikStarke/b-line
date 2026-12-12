@@ -148,6 +148,7 @@ only by name.
   the whitelist, a failing and a stopped run, the single-copy UI, `--no-ui`) and the auditor allows the sixth fetch root
   `END_BENCH`; `test-install.sh` checks the table, a pick of another row (8-bit, Qwen3.8), a bad pick, flags deciding,
   and the WSL2 stop.
+- **Tests: `xenithium-test-moe` no longer fails on a rounding tie in the expert choice** (it reported 3 failures on the Qwen4 sizes): the prefill and decode paths add up the router scores in a different order, so a score sitting exactly on a bf16 rounding step can round either way and move one expert's weight by about 1.6 %. The test now compares the router scores of both paths (they must agree to 2^-12) and accepts a differing row only when each path's choice follows from its own scores; every such row is printed. A new CPU-only gate, `route-flip-host`, shows the effect. Test code only; the engine is unchanged. On two cards: 1899 checks pass, 0 fail, 1 accepted flip (score gap 8.1e-07 against a limit of 2.4e-04).
 - **Tests: `test-update-core` is deterministic** (it failed in about 3 of 12 runs): its fake repositories now get fixed commit dates, and the "non-TTY without --yes refused, tree unchanged" check compares the head of its own repository instead of another fake repository's. 20 of 20 runs pass.
 - **Tests: the `bench` host gate no longer fails in a container whose account is not the home folder's owner** (issue
   #6, reported by ufaf0052: 48 of 49 host gates in their Docker build, `HOME=/home/<them>`, the tests most likely run as
