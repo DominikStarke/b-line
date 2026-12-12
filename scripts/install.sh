@@ -98,7 +98,7 @@ Q38_RAM_TP4_GIB=32 Q38_RAM_TP2_GIB=48 Q38_RAM_TP1_GIB=64
 Q38_PLE_RESIDENT_MIN_GIB=96   # auto-enable XEN_PLE_RESIDENT=1 in host-staged mode only when >= 96 GiB free per copy
 
 # ---- flags ----------------------------------------------------------------------------------------------------------
-MODEL_KIND=qwen4
+MODEL_KIND=qwen4 MODEL_SET=0 BITS_SET=0
 SMALL_OK=0 DRY=0 YES=0 SUDO_OK=0 FORCE=0 UNINSTALL=0 PURGE=0 SHARE=0 NOSERVE=0 USE_PREBAKED=0 NO_UI=0
 CARDS_WANT= PCI_SEL= COPIES_OF=2 COPIES_OF_SET=0 MODEL_DIRS=() MODELS_ROOT= PORT=8000 HOST=127.0.0.1 UI_PORT=
 P2P_REQ=auto P2P_EFF=peer UNSAFE_CROSS_RC=0 SLOTS_SET= NO_DRAFTER=0 PLE_RESIDENT_EFF=
@@ -165,12 +165,12 @@ EOF
 
 while [ $# -gt 0 ]; do
   case $1 in
-    --model) MODEL_KIND=${2:?--model qwen4|qwen38}; shift ;;
+    --model) MODEL_KIND=${2:?--model qwen4|qwen38}; MODEL_SET=1; shift ;;
     --dry-run) DRY=1 ;; --yes|-y) YES=1 ;; --sudo) SUDO_OK=1 ;; --force) FORCE=1 ;; --from-source) FROM_SOURCE=1 ;; --build-from-source) BUILD_FROM_SOURCE=1 ;;
     --downloader) DOWNLOADER=${2:?--downloader hf|native}; shift; case $DOWNLOADER in hf|native) ;; *) echo "install.sh: --downloader takes hf or native" >&2; exit 2 ;; esac ;;
     --import-dir) IMPORT_DIRS+=("$(realpath -m "${2:?--import-dir DIR}")"); shift ;;
     --mirror) MIRROR=${2:?--mirror NAME}; shift ;;
-    --bits) BITS=${2:?--bits 4|8}; shift ;;
+    --bits) BITS=${2:?--bits 4|8}; BITS_SET=1; shift ;;
     --cards) CARDS_WANT=${2:?--cards N}; shift ;;
     --pci) PCI_SEL=${2:?--pci LIST}; shift ;;
     --share-host) SHARE=1 ;; --no-serve) NOSERVE=1 ;; --small-cards) SMALL_OK=1 ;;
@@ -196,25 +196,30 @@ case $MODEL_KIND in qwen4|qwen38) ;; *) echo "install.sh: --model must be qwen4 
 [[ $BITS =~ ^[48]$ ]] || { echo "install.sh: --bits must be 4 or 8" >&2; exit 2; }
 case $LOW_RAM_REQ in auto|on|off) ;; *) echo "install.sh: --low-ram must be auto, on or off" >&2; exit 2 ;; esac
 case $P2P_REQ in auto|peer|host|topo) ;; *) echo "install.sh: --p2p must be auto, peer, host or topo" >&2; exit 2 ;; esac
-if [ "$MODEL_KIND" = qwen38 ]; then
-  [ "$BITS" = 4 ] || { echo "install.sh: --model qwen38 uses 4-bit (Intel AutoRound W4A16) only; --bits 8 is for --model qwen4" >&2; exit 2; }
-  [[ $COPIES_OF =~ ^[124]$ ]] || { echo "install.sh: --copies-of for --model qwen38 must be 1, 2 or 4" >&2; exit 2; }
-  if [ -n "$SLOTS_SET" ]; then
-    [[ $SLOTS_SET =~ ^[0-9]+$ ]] && [ "$SLOTS_SET" -ge 1 ] && [ "$SLOTS_SET" -le 64 ] || { echo "install.sh: --slots must be 1..64" >&2; exit 2; }
+# What the model choice decides (paths, served name, the 8-bit download); run again when step 1's model choice changes it.
+derive_model_vars() {
+  if [ "$MODEL_KIND" = qwen38 ]; then
+    [ "$BITS" = 4 ] || { echo "install.sh: --model qwen38 uses 4-bit (Intel AutoRound W4A16) only; --bits 8 is for --model qwen4" >&2; exit 2; }
+    [[ $COPIES_OF =~ ^[124]$ ]] || { echo "install.sh: --copies-of for --model qwen38 must be 1, 2 or 4" >&2; exit 2; }
+    if [ -n "$SLOTS_SET" ]; then
+      [[ $SLOTS_SET =~ ^[0-9]+$ ]] && [ "$SLOTS_SET" -ge 1 ] && [ "$SLOTS_SET" -le 64 ] || { echo "install.sh: --slots must be 1..64" >&2; exit 2; }
+    fi
+    if [ -n "$MODELS_ROOT" ]; then SRC_DIR=$MODELS_ROOT; MODEL_OUT=$MODELS_ROOT/qwen38-w4a16-intel; Q38_DRAFT_OUT=$MODELS_ROOT/qwen38-flash-next-dflash2
+    else SRC_DIR=$HOME/models; MODEL_OUT=$HOME/models/qwen38-w4a16-intel; Q38_DRAFT_OUT=$HOME/models/qwen38-flash-next-dflash2; fi
+    SERVED_NAME=$Q38_SERVED_NAME
+  else
+    [[ $COPIES_OF =~ ^[12]$ ]] || { echo "install.sh: --copies-of must be 1 or 2" >&2; exit 2; }
+    if [ -n "$MODELS_ROOT" ]; then SRC_DIR=$MODELS_ROOT/src; MODEL_OUT=$MODELS_ROOT/qwen4-35b-a3b-w$BITS
+    else SRC_DIR=$HOME/models-src; MODEL_OUT=$HOME/models/qwen4-35b-a3b-w$BITS; fi
+    if [ "$BITS" = 8 ]; then
+      BAKED_REPO=$BAKED8_REPO; BAKED_REV=$BAKED8_REV; BAKED_MANIFEST=$BAKED8_MANIFEST
+      BAKED_MIN_COMMIT=$BAKED8_MIN_COMMIT; BAKED_DL_GIB=$BAKED8_DL_GIB; BAKED_NEED_GIB=$BAKED8_NEED_GIB; BAKE_NEED_GIB=$BAKE8_NEED_GIB
+      SERVED_NAME=qwen4-35b-a3b-w8
+    fi
   fi
-  if [ -n "$MODELS_ROOT" ]; then SRC_DIR=$MODELS_ROOT; MODEL_OUT=$MODELS_ROOT/qwen38-w4a16-intel; Q38_DRAFT_OUT=$MODELS_ROOT/qwen38-flash-next-dflash2
-  else SRC_DIR=$HOME/models; MODEL_OUT=$HOME/models/qwen38-w4a16-intel; Q38_DRAFT_OUT=$HOME/models/qwen38-flash-next-dflash2; fi
-  SERVED_NAME=$Q38_SERVED_NAME
-else
-  [[ $COPIES_OF =~ ^[12]$ ]] || { echo "install.sh: --copies-of must be 1 or 2" >&2; exit 2; }
-  if [ -n "$MODELS_ROOT" ]; then SRC_DIR=$MODELS_ROOT/src; MODEL_OUT=$MODELS_ROOT/qwen4-35b-a3b-w$BITS
-  else SRC_DIR=$HOME/models-src; MODEL_OUT=$HOME/models/qwen4-35b-a3b-w$BITS; fi
-  if [ "$BITS" = 8 ]; then
-    BAKED_REPO=$BAKED8_REPO; BAKED_REV=$BAKED8_REV; BAKED_MANIFEST=$BAKED8_MANIFEST
-    BAKED_MIN_COMMIT=$BAKED8_MIN_COMMIT; BAKED_DL_GIB=$BAKED8_DL_GIB; BAKED_NEED_GIB=$BAKED8_NEED_GIB; BAKE_NEED_GIB=$BAKE8_NEED_GIB
-    SERVED_NAME=qwen4-35b-a3b-w8
-  fi
-fi
+  SRC_DIR=$(realpath -m "$SRC_DIR"); MODEL_OUT=$(realpath -m "$MODEL_OUT"); Q38_DRAFT_OUT=$(realpath -m "$Q38_DRAFT_OUT")
+}
+derive_model_vars
 [[ $PORT =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1024 ] && [ "$PORT" -le 65000 ] || { echo "install.sh: --port must be 1024-65000" >&2; exit 2; }
 [ -z "$UI_PORT" ] || { [[ $UI_PORT =~ ^[0-9]+$ ]] && [ "$UI_PORT" -ge 1024 ] && [ "$UI_PORT" -le 65000 ] || { echo "install.sh: --ui-port must be 1024-65000" >&2; exit 2; }; }
 [ -z "$CARDS_WANT" ] || { [[ $CARDS_WANT =~ ^[0-9]+$ ]] && [ "$CARDS_WANT" -ge 1 ] || { echo "install.sh: --cards must be a number >= 1" >&2; exit 2; }; }
@@ -233,7 +238,6 @@ if [ -n "$PCI_SEL" ]; then
   unset _pl a
 fi
 for i in "${!MODEL_DIRS[@]}"; do MODEL_DIRS[$i]=$(realpath -m "${MODEL_DIRS[$i]}"); done
-SRC_DIR=$(realpath -m "$SRC_DIR"); MODEL_OUT=$(realpath -m "$MODEL_OUT"); Q38_DRAFT_OUT=$(realpath -m "$Q38_DRAFT_OUT")
 # not as root: the downloads, the build and the servers belong to your user; the few root steps ask for sudo themselves
 if [ "$(id -u)" = 0 ] && [ "${BLINE_ALLOW_ROOT:-0}" != 1 ]; then
   echo "install.sh: run it as your own user, not as root or with sudo. It asks for sudo itself for the few steps that need it." >&2; exit 2
@@ -692,6 +696,12 @@ fi
 if [ "${ID:-}" = ubuntu ] && [ "${VERSION_ID:-}" = 26.04 ]; then ok "OS: Ubuntu 26.04"
 else warn "OS: ${PRETTY_NAME:-unknown}. B-Line is built and tested on Ubuntu 26.04; other systems may work but nobody has checked."; fi
 for t in curl sha256sum python3 find awk; do command -v "$t" >/dev/null 2>&1 || die "$t is missing: install it (sudo apt install curl coreutils python3 findutils gawk) and run again."; done
+# WSL2 (docs/wsl.md): Windows' Linux VM reaches the card through /dev/dxg, with no xe driver and no PCI device of the card
+# in sysfs, so nothing below can find or set up the card there. The Docker route works under WSL2 (a Reddit r/IntelArc
+# user's report). BLINE_WSL_ROOT is for the tests only (a fake tree).
+if [ -e "${BLINE_WSL_ROOT:-}/dev/dxg" ] && { grep -qiE 'microsoft|wsl' "${BLINE_WSL_ROOT:-}/proc/version" 2>/dev/null || [ ! -e "${BLINE_WSL_ROOT:-}/sys/module/xe" ]; }; then
+  die "this is Windows' WSL2 (/dev/dxg, no xe driver): install.sh sets up native Linux only. Under WSL2 run B-Line with Docker: docs/wsl.md (scripts/docker.sh adds compose.wsl.yaml by itself)."
+fi
 # kernel
 KERNEL=${BLINE_KERNEL:-$(uname -r)}
 kmaj=${KERNEL%%.*}; krest=${KERNEL#*.}; kmin=${krest%%[^0-9]*}
@@ -760,6 +770,58 @@ for ((i = 0; i < USE_CARDS; i++)); do
     e20b) N_SMALL12=$((N_SMALL12+1)) ;; e20c) N_SMALL12=$((N_SMALL12+1)); N_B570=$((N_B570+1)) ;; e212) N_SMALL16=$((N_SMALL16+1)) ;; esac
 done
 N_SMALL=$((N_SMALL12 + N_SMALL16)) SMALL_CLASS=
+# ---- which model: what fits these cards and this RAM, with the speed measured for it (scripts/bline-recommend.py reads
+# scripts/data/expected-speed.json: a measured figure with its source, or "not measured"; never an estimate). The fastest
+# measured choice that fits is the default; in a real run on a terminal, without --yes and without --model / --bits /
+# --copies-of, you are asked (Enter accepts the default). BLINE_PICK=N answers for the tests.
+recommend_model() {
+  local keys="" i k rec_ram rec_tot low=0 out rec cur pick n_rows ans line flags
+  for ((i = 0; i < USE_CARDS; i++)); do
+    case ${CARD_DEV[$i]} in e223) k=b70 ;; e222) k=b65 ;; e211) k=b60 ;; e20b|e20c) k=small12 ;; e212) k=small16 ;; *) k= ;; esac
+    [ -n "$k" ] && keys="$keys${keys:+,}$k"
+  done
+  [ -n "$keys" ] || return 0
+  rec_tot=$(meminfo_gib MemTotal); rec_ram=$(meminfo_gib MemAvailable)
+  [ -z "${BLINE_FAKE_RAM_GB:-}" ] || { rec_tot=$BLINE_FAKE_RAM_GB; rec_ram=$BLINE_FAKE_RAM_GB; }
+  case $LOW_RAM_REQ in on) low=1 ;; auto) [ "${rec_tot:-0}" -lt "$LOW_RAM_BELOW_GIB" ] 2>/dev/null && low=1 ;; esac
+  # the cards per copy the installer takes by itself (qwen38 without --copies-of: 4, 2 or 1 by the cards; below)
+  cur=$COPIES_OF
+  if [ "$MODEL_KIND" = qwen38 ] && [ "$COPIES_OF_SET" = 0 ]; then
+    if [ "$USE_CARDS" -ge 4 ]; then cur=4; elif [ "$USE_CARDS" -ge 2 ]; then cur=2; else cur=1; fi
+  fi
+  out=$(python3 -I "$REPO/scripts/bline-recommend.py" --cards "$keys" --ram-gib "${rec_ram:-0}" --low-ram "$low" --current "$MODEL_KIND:$BITS:$cur" \
+        --rules "q4=$((ENGRAM_GIB + RAM_MARGIN_GIB)),q4low=$LOW_RAM_COPY_GIB,q4w8one=$((ENGRAM_GIB + RAM_MARGIN_GIB + W8_ONE_CARD_EXPERTS_GIB)),q38t4=$Q38_RAM_TP4_GIB,q38t2=$Q38_RAM_TP2_GIB,q38t1=$Q38_RAM_TP1_GIB" 2>&1) \
+    || { warn "model table not shown: ${out##*$'\n'}"; return 0; }
+  while IFS= read -r line; do case $line in \#*) ;; *) info "$line" ;; esac; done <<<"$out"
+  rec=$(sed -n 's/^#recommended //p' <<<"$out"); cur=$(sed -n 's/^#current //p' <<<"$out")
+  n_rows=$(grep -c '^#row ' <<<"$out")
+  pick= flags=0
+  if [ "$MODEL_SET" = 1 ] || [ "$BITS_SET" = 1 ] || [ "$COPIES_OF_SET" = 1 ]; then flags=1; fi
+  if [ $flags = 1 ]; then   # your flags decide; the table is for information
+    if [ "${cur:-0}" = 0 ]; then info "your flags choose a layout that is not in the table"; return 0; fi
+    pick=$cur
+  elif [ -n "${BLINE_PICK:-}" ]; then pick=$BLINE_PICK
+  elif [ $DRY = 0 ] && [ $YES = 0 ] && [ -t 0 ] && [ -t 1 ]; then
+    read -r -p "  Which model? Enter = #$rec (the fastest measured that fits): " ans || ans=
+    pick=${ans:-$rec}
+  else
+    pick=$rec
+  fi
+  if ! [[ $pick =~ ^[0-9]+$ ]] || [ "$pick" -lt 1 ] || [ "$pick" -gt "$n_rows" ]; then
+    warn "no model #$pick in the table: taking #$rec"; pick=$rec
+  fi
+  line=$(grep "^#row $pick " <<<"$out")
+  read -r _ _ k i n_rows ans <<<"$line"   # kind bits cards-per-copy fits
+  [ "$ans" = 1 ] || warn "#$pick does not fit this machine by the table's rules; the checks below say what is missing"
+  if [ "$pick" != "$cur" ]; then
+    MODEL_KIND=$k BITS=$i COPIES_OF=$n_rows
+    [ "$MODEL_KIND" = qwen38 ] && COPIES_OF_SET=1
+    derive_model_vars
+  fi
+  ok "model: #$pick, $([ "$MODEL_KIND" = qwen38 ] && echo "Qwen3.8-Flash-Next 4-bit" || echo "Qwen4-35B-A3B $BITS-bit"), $n_rows card(s) per copy$(
+    if [ "$pick" = "$rec" ]; then echo " (the default: the fastest measured that fits)"; elif [ $flags = 1 ]; then echo " (your flags)"; else echo " (your choice)"; fi)"
+}
+recommend_model
 if [ "$N_SMALL" -gt 0 ]; then
   [ "$MODEL_KIND" = qwen4 ] || die "--small-cards is for --model qwen4 only (Qwen3.8-Flash-Next needs four 32 GB cards)."
   if [ "$N_SMALL12" -gt 0 ] && [ "$N_SMALL16" -gt 0 ]; then die "12 GB (B580 / B570) and 16 GB (Pro B50) cards are both selected: each class has its own preset. Pick one kind with --pci."; fi

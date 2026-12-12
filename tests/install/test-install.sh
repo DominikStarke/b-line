@@ -830,6 +830,26 @@ CARD_DEV_ID=0xe222 machine b65_2 2
 inst --dry-run --port $BP
 chk "2x B65 dry-run: accepted with B65 note and measured speeds (328 / 931)" bash -c "[ $RC = 0 ] && grep -q 'Arc Pro B65 (32 GB)' <<<\"\$1\" && grep -q '1 user 328 tok/s; 16 users together 931 tok/s' <<<\"\$1\"" _ "$OUT"
 
+echo "== the model table: what fits, the measured speed with its source, the default, a pick (scripts/bline-recommend.py)"
+CARD_DEV_ID=0xe211 machine rec_b60 1
+inst --dry-run --port $BP
+chk "1x B60 dry-run: the table shows the testers' 201-264 tok/s with its source, 8-bit not measured, Qwen3.8 needs 32 GB cards" bash -c "[ $RC = 0 ] && grep -q 'Speeds are measured (the source is named), never estimated' <<<\"\$1\" && grep -q '201-264 tok/s' <<<\"\$1\" && grep -q 'README.md tester table' <<<\"\$1\" && grep -q 'Qwen4-35B-A3B 8-bit .*not measured' <<<\"\$1\" && grep -q 'needs 32 GB cards' <<<\"\$1\"" _ "$OUT"
+chk "1x B60 dry-run: the default is #1, Qwen4 4-bit on one card (what the installer did before)" bash -c "grep -q 'model: #1, Qwen4-35B-A3B 4-bit, 1 card(s) per copy (the default: the fastest measured that fits)' <<<\"\$1\" && grep -q 'serve-1card.sh --api-key-file KEY' <<<\"\$1\"" _ "$OUT"
+machine rec_2b70 2
+inst --dry-run --port $BP
+chk "2x B70 dry-run: 439-443 tok/s on the 2-card row, the default; the other presets listed" bash -c "[ $RC = 0 ] && grep -q '439-443 tok/s' <<<\"\$1\" && grep -q 'model: #1, Qwen4-35B-A3B 4-bit, 2 card(s) per copy (the default' <<<\"\$1\" && grep -q 'Recursive Flint INT4' <<<\"\$1\"" _ "$OUT"
+export BLINE_PICK=3; inst --dry-run --port $BP; unset BLINE_PICK
+chk "2x B70, answer #3: the 8-bit model on 2 cards is installed instead (its repo and folder)" bash -c "[ $RC = 0 ] && grep -q 'model: #3, Qwen4-35B-A3B 8-bit, 2 card(s) per copy (your choice)' <<<\"\$1\" && grep -q 'qwen4-35b-a3b-w8' <<<\"\$1\"" _ "$OUT"
+export BLINE_PICK=5; inst --dry-run --port $BP; unset BLINE_PICK
+chk "2x B70, answer #5: Qwen3.8-Flash-Next on 2 cards (its checkpoint, the 2-card warning)" bash -c "[ $RC = 0 ] && grep -q 'model: #5, Qwen3.8-Flash-Next 4-bit, 2 card(s) per copy (your choice)' <<<\"\$1\" && grep -q 'Qwen3.8-Flash-Next on 2 cards per copy' <<<\"\$1\" && grep -q 'qwen38-w4a16-intel' <<<\"\$1\"" _ "$OUT"
+export BLINE_PICK=42; inst --dry-run --port $BP; unset BLINE_PICK
+chk "2x B70, answer #42: no such row, the default is taken" bash -c "[ $RC = 0 ] && grep -q 'no model #42 in the table: taking #1' <<<\"\$1\" && grep -q 'model: #1, Qwen4-35B-A3B 4-bit' <<<\"\$1\"" _ "$OUT"
+export BLINE_PICK=2; inst --dry-run --port $BP --bits 8; unset BLINE_PICK
+chk "2x B70 --bits 8: your flags decide, no question (#3), the table is shown" bash -c "[ $RC = 0 ] && grep -q 'model: #3, Qwen4-35B-A3B 8-bit, 2 card(s) per copy (your flags)' <<<\"\$1\" && grep -q '364 tok/s' <<<\"\$1\"" _ "$OUT"
+mkdir -p "$W/wslroot/proc" "$W/wslroot/dev"; echo "Linux version 6.6.87.2-microsoft-standard-WSL2" > "$W/wslroot/proc/version"; : > "$W/wslroot/dev/dxg"
+export BLINE_WSL_ROOT=$W/wslroot; inst --dry-run --port $BP; unset BLINE_WSL_ROOT
+chk "WSL2 (/dev/dxg, Microsoft kernel): stops with a plain pointer to the Docker route (docs/wsl.md)" bash -c "[ $RC != 0 ] && grep -q \"this is Windows' WSL2\" <<<\"\$1\" && grep -q 'docs/wsl.md' <<<\"\$1\" && grep -q 'compose.wsl.yaml' <<<\"\$1\"" _ "$OUT"
+
 echo "== Qwen3.8-Flash-Next (--model qwen38, 4-card preset, PCIe root-complex safety checks, 2/1-card RAM modes)"
 chk "--help lists --model qwen38 and --p2p" bash -c "'$RR/scripts/install.sh' --help | grep -q -- '--model qwen4|qwen38' && '$RR/scripts/install.sh' --help | grep -q -- '--p2p MODE'"
 # 1) 4 cards on ONE PCIe root complex (shared switch) -> direct P2P safe, 1 x 4-card copy, 64 slots, no router, measured numbers shown
