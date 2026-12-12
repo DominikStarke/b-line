@@ -100,16 +100,19 @@ only by name.
   262K pool; the WSL2 report: 9,500 worked at 128K, 10,240 = `DEVICE_LOST`, 8,500 safe with vision). Named only
   (`XEN_PRESET_EXPLICIT`): `PRESET=qwen4-35b-a3b-24gb scripts/b70/serve-1card.sh` (new `PRESET` there: the preset's slots,
   pool, vision and reserve become that script's defaults). The B65 is a 32 GB card and keeps the normal settings.
-- **Docs: the optional DBlaze-FT drafter** (no engine, script or preset change). Docs for DBlaze-FT-Qwen4-35B-A3B, our
-  retrain of RadixArk's Qwen4-35B-A3B-Dflash2 on our model's own answers to NVIDIA's public prompts
-  (Nemotron-Agentic-v1, Nemotron-Post-Training-Dataset-v2; CC-BY-4.0). Weights are on Hugging Face
-  (nxtlvltech/DBlaze-FT-Qwen4-35B-A3B), none here. It is a drop-in drafter folder (`DRAFTER=` / `XEN_DRAFTER_MODEL`,
-  with `--drafter-feat-tap 1`, which the serve scripts already pass). RadixArk's drafter stays the default. On 2 x Arc
-  Pro B70 (rc8 plus the spill fix, ThinkingCap int4): agent replays 314 to 361 tok/s (+15 %), tool calls 335 to 392
-  (+17 %), greedy short 577 to 612 (+6 %), greedy thinking-on 426 to 443 (+4 %), thinking-off code and maths 501 to 508
-  (+1 %); chat, code, maths, prose replays and the temperature-1.0 bench unchanged; all replies identical. Other engines
-  untested. Pages: `README.md`, `docs/drafting.md` (new section), `docs/qwen4-35b-a3b.md`, `docs/b70-cookbook.md` (step
-  4, comparison table, credits).
+- **Docs: the optional DBlaze-FT drafter** (no engine, script or preset change). DBlaze-FT-Qwen4-35B-A3B is our retrain
+  of RadixArk's Qwen4-35B-A3B-Dflash2 on Qwen4 models' answers to NVIDIA's public prompts (Nemotron-Agentic-v1,
+  Nemotron-Post-Training-Dataset-v2; CC BY 4.0 on every row). Weights on Hugging Face
+  (nxtlvltech/DBlaze-FT-Qwen4-35B-A3B, revision `e51eddfd`), none here. A drop-in drafter folder (`DRAFTER=` /
+  `XEN_DRAFTER_MODEL`, with `--drafter-feat-tap 1`, which the serve scripts already pass); RadixArk's drafter stays the
+  default. On 2 x Arc Pro B70 with ThinkingCap int4 (rc8 plus the Tier-2 reload fix), one user: agent conversations
+  314.5 to 360.7 tok/s (+14.7 %), tool calls 335 to 392 (+17.0 %), short thinking-off replies +6.1 %, mixed thinking-on
+  +3.9 %, thinking-off code and maths +1.4 %; chat, code, maths and prose with thinking on and the temperature-1.0 bench
+  flat; on stock Qwen4 and Swift agent work +11.3 % and +8.2 %. Re-measured on rc9 with the speed charts' method (1 and
+  2 cards, mostly thinking-off chat, code and maths): -0.9 % to +3.3 %, within noise (a -3.3 % 16-user row was CPU
+  contention: alone, 1,075 vs 1,078 tok/s). All replies identical. Other engines load it as-is but need the same feature
+  tap for this speed-up. Pages: `README.md`, `docs/drafting.md` (new section with the tables), `docs/qwen4-35b-a3b.md`,
+  `docs/b70-cookbook.md` (step 4, comparison table, credits).
 - Tests: new host gate `wsl-host` (detection over fake trees, the estimate and its cap, `--wsl` / `--wsl-keepalive-s` and
   their env, the keep-alive end to end over a scripted engine: off by default, sent only when idle, never while a
   request runs, the mismatch counted; the garbage guard); new host suites `tests/install/test-wsl.py` (start-server's

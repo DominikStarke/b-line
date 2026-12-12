@@ -158,7 +158,9 @@ The drafter's page lists Apache-2.0 (checked 8 Dec 2026; none on 4 Dec); read [d
 **Optional, for agent and tool work:** our retrain of that drafter, `nxtlvltech/DBlaze-FT-Qwen4-35B-A3B` (same size, same `config.json`; faster on agent transcripts and tool calls, neutral on chat, code and maths; results in [drafting.md](drafting.md#dblaze-ft-a-drafter-tuned-for-agent-and-tool-work-optional)):
 
 ```bash
-hf download nxtlvltech/DBlaze-FT-Qwen4-35B-A3B --local-dir ~/models-src/DBlaze-FT-Qwen4-35B-A3B
+hf download nxtlvltech/DBlaze-FT-Qwen4-35B-A3B --revision e51eddfdceab82247fa024e14487ce8f47d159cf \
+  --local-dir ~/models-src/DBlaze-FT-Qwen4-35B-A3B
+(cd ~/models-src/DBlaze-FT-Qwen4-35B-A3B && sha256sum -c SHA256SUMS)
 # then use DRAFTER=~/models-src/DBlaze-FT-Qwen4-35B-A3B in step 6 (--drafter-feat-tap 1 is required; the serve scripts pass it)
 ```
 
@@ -526,21 +528,26 @@ repository. In this image, "16 users at once" counts every row the same way: tot
 ### Drafter comparison: RadixArk vs DBlaze-FT (our own measurement)
 
 Not a community result. 2 x Arc Pro B70, B-Line rc8 plus the spill fix, ThinkingCap int4, same cards, run order RadixArk,
-DBlaze-FT, RadixArk. Method: one server per drafter, same flags (`--drafter-feat-tap 1`), the same recorded requests
-replayed, decode tok/s from the server's own timing, reply text compared with RadixArk's. Every reply was identical.
-RadixArk's figure is the mean of its two runs.
+DBlaze-FT, an earlier version of it, RadixArk again. Method: one server per drafter, same flags (`--drafter-feat-tap 1`),
+the same recorded requests replayed, decode tok/s from the server's own per-request log, reply text compared with
+RadixArk's. All 112 greedy and fixed-seed replies were identical. RadixArk's figure is the mean of its two runs, which
+differed by up to 2 %, so changes under about 2 % are noise.
 
-| Replay | RadixArk | DBlaze-FT | Change |
+| One user, decode tok/s | RadixArk | DBlaze-FT | Change |
 |---|---:|---:|---:|
-| agentic transcripts | 314 | 361 | +15 % |
-| tool calls | 335 | 392 | +17 % |
-| greedy, thinking off, short | 577 | 612 | +6 % |
-| greedy, thinking on | 426 | 443 | +4 % |
-| thinking off, code and maths | 501 | 508 | +1 % |
-| chat / code / maths / prose, thinking on | 431 / 370 / 472 / 267 | 437 / 367 / 474 / 267 | +-0 |
-| `xenithium-bench`, T 1.0, thinking on | 181 / 180 | 180 | +-0 |
+| agent conversations with tools (thinking on) | 314.5 | 360.7 | +14.7 % |
+| - of which tool calling | 335 | 392 | +17.0 % |
+| short replies, thinking off, greedy | 576.6 | 611.9 | +6.1 % |
+| mixed prompts, thinking on, greedy | 426.1 | 442.7 | +3.9 % |
+| code and maths, thinking off, greedy | 501.2 | 508.1 | +1.4 % |
+| chat / code / maths / prose, thinking on | 435 / 370 / 472 / 267 | 437 / 367 / 474 / 267 | flat |
+| `xenithium-bench`, T 1.0, thinking on / thinking off | 180.6 / 426.2 | 180.3 / 429.9 | flat |
 
-Other engines are untested; they need the same feature tap. Details: [drafting.md](drafting.md#dblaze-ft-a-drafter-tuned-for-agent-and-tool-work-optional).
+Re-measured on rc9 with the method of the speed charts above (mostly thinking-off chat, code, maths and stories), on 2
+cards and 1 card: -0.9 % to +3.3 % against RadixArk's, within noise. A 2-card, 16-user row first read -3.3 % while
+another test shared the CPU cores; alone it reads 1,075 tok/s with DBlaze-FT and 1,078 with RadixArk's. On stock Qwen4 and Swift (2
+cards) agent work gains +11.3 % and +8.2 %. Other engines load it as-is but need the same feature tap for this speed-up.
+Full tables: [drafting.md](drafting.md#dblaze-ft-a-drafter-tuned-for-agent-and-tool-work-optional).
 
 ### Community results
 
