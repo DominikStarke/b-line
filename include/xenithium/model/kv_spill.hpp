@@ -1015,19 +1015,17 @@ class KvSpillIndexFlusher {
         err = "no index path";
       } else {
         const std::string tmp = st.path + ".tmp." + std::to_string(static_cast<long>(::getpid()));
-        ok = KvSpillIndex::write_index_tmp(tmp, img, &err);
-        if (ok) {
-          std::lock_guard<std::mutex> pk(st.pub_mu);
-          if (upto > st.published) {
-            ok = KvSpillIndex::publish_index_tmp(tmp, st.path, &err);
-            if (ok) st.published = upto;
-          } else {  // finish() already put a newer index there
-            ::unlink(tmp.c_str());
-            superseded = true;
-          }
+        const bool wrote = KvSpillIndex::write_index_tmp(tmp, img, &err);
+        std::lock_guard<std::mutex> pk(st.pub_mu);
+        if (upto <= st.published) {  // finish() already put a newer index there: this one no longer matters
+          if (wrote) ::unlink(tmp.c_str());
+          superseded = true;
+        } else if (wrote) {
+          ok = KvSpillIndex::publish_index_tmp(tmp, st.path, &err);
+          if (ok) st.published = upto;
         }
       }
-      if (!ok) {
+      if (!ok && !superseded) {
         const uint64_t n = st.fails->fetch_add(1, std::memory_order_relaxed) + 1;
         const auto now = std::chrono::steady_clock::now();
         if (st.streak++ == 0 || now - st.last_log >= std::chrono::seconds(60)) {
@@ -1037,17 +1035,17 @@ class KvSpillIndexFlusher {
                        err.c_str(), st.path.c_str(), static_cast<unsigned long long>(n));
           st.last_log = now;
         }
-      } else if (st.streak > 0 && !superseded) {
+      } else if (ok && st.streak > 0) {
         std::fprintf(stderr, "engine: Tier-2 KV spill index written again after %llu failed write(s) in a row\n",
                      static_cast<unsigned long long>(st.streak));
         st.streak = 0;
       }
       lk.lock();
       st.busy = false;
-      if (ok && !superseded) {
+      if (ok) {
         ++st.writes;
         st.ok_upto = std::max(st.ok_upto, upto);
-      } else if (!ok) {
+      } else if (!superseded) {
         st.last_error = err;
       }
       st.completed = std::max(st.completed, upto);

@@ -1586,6 +1586,7 @@ void test_index_finish(const std::string &dir) {
     expect(later.load_index(path, tag) && later.size() == 4 && ::access((path + ".tmp." + pid).c_str(), F_OK) != 0 &&
                ::access((path + ".tmp." + pid + ".final").c_str(), F_OK) != 0,
            "finish: the older write that was in flight did not land over it, and no tmp file is left");
+    expect(fl.failures() == 0, "finish: the overtaken older write is not counted as a failure");
   }
   {  // no time cap: a final write that takes 8.5 s is still written (c564 abandoned it after 8 s)
     const std::string path = dir + "/slow.bin";
