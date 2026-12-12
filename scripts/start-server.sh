@@ -21,6 +21,11 @@ if [[ -f "$env_file" ]]; then
   set +a
 fi
 [[ "$caller_model_env" != $'\x01' ]] && XEN_MODEL_ENV=$caller_model_env
+# WSL2 mode (docs/wsl.md) caps only a context / KV pool that you did not set yourself (here: the environment or the
+# settings file); a preset's or the default's is capped. Recorded before the per-model files fill in theirs.
+wsl_own_context=${XEN_CONTEXT:+1}
+wsl_own_pool=${XEN_KV_POOL_TOKENS:+1}
+[[ "${XEN_KV_POOL_TOKENS:-}" == auto ]] && wsl_own_pool=""   # auto is no choice of size (serve-1card.sh passes it on)
 # Per-model settings (docs/server-env.md, "Per-model settings files"): one checkpoint's settings, under the settings file
 # and the caller's environment (a key set there wins), over the defaults below. The shipped files are the presets in
 # models/presets/; your own are models/<id>.env (the launcher writes them, git ignores them) and replace the preset of
@@ -307,6 +312,49 @@ XEN_VISION_FFMPEG=${XEN_VISION_FFMPEG-ffmpeg}
 XEN_VIDEO_MAX_PIXELS=${XEN_VIDEO_MAX_PIXELS:-25165824}
 XEN_VIDEO_FPS=${XEN_VIDEO_FPS:-2}
 
+# WSL2 mode (docs/wsl.md; a Reddit r/IntelArc user's WSL2 report): Windows' Linux VM reaches the card through /dev/dxg,
+# with no xe driver. There an allocation past the card's memory does not fail: Windows backs it with shared system memory,
+# and the 1M-token KV pool of the Qwen4 preset ran at 20-44 tok/s instead of 270+. So in WSL2 mode a context or KV pool
+# that you did not set yourself is capped at XEN_WSL_CONTEXT_CAP tokens (131072; off = no cap). The engine does the rest
+# itself (xenithium-server --wsl: the free-VRAM estimate that sizes the hot experts, the idle keep-alive).
+# XEN_WSL = auto (the default, also when empty) | on (1) | off (0). BLINE_WSL_ROOT is for the tests only (a fake tree).
+wsl_detect() {
+  local r=${BLINE_WSL_ROOT:-}
+  [[ -e "$r/dev/dxg" ]] || return 1
+  grep -qiE 'microsoft|wsl' "$r/proc/version" 2>/dev/null && return 0
+  [[ ! -e "$r/sys/module/xe" ]]
+}
+case "${XEN_WSL:-auto}" in
+  1|on) wsl=1 ;;
+  0|off) wsl=0 ;;
+  auto) wsl=0; wsl_detect && wsl=1 ;;
+  *) echo "start-server: XEN_WSL=${XEN_WSL}: use auto (the default, also when empty), on (1) or off (0)" >&2; exit 1 ;;
+esac
+if [[ $wsl == 1 ]]; then
+  export XEN_WSL=1
+  wsl_cap=${XEN_WSL_CONTEXT_CAP:-131072}
+  if [[ "$wsl_cap" != off && "$wsl_cap" != 0 ]]; then
+    if ! [[ "$wsl_cap" =~ ^[0-9]{4,8}$ ]] || (( wsl_cap < 4096 )); then
+      echo "start-server: XEN_WSL_CONTEXT_CAP=${wsl_cap}: a token count of at least 4096, or off" >&2
+      exit 1
+    fi
+    if [[ -z "$wsl_own_context" && "$XEN_CONTEXT" =~ ^[0-9]+$ ]] && (( XEN_CONTEXT > wsl_cap )); then
+      echo "start-server: WSL2 mode: context $XEN_CONTEXT -> $wsl_cap tokens (XEN_WSL_CONTEXT_CAP; set XEN_CONTEXT yourself to go past it, docs/wsl.md)" >&2
+      XEN_CONTEXT=$wsl_cap
+    fi
+    if [[ -z "$wsl_own_pool" ]] && { [[ "$XEN_KV_POOL_TOKENS" == auto ]] || { [[ "$XEN_KV_POOL_TOKENS" =~ ^[0-9]+$ ]] && (( XEN_KV_POOL_TOKENS > wsl_cap )); }; }; then
+      echo "start-server: WSL2 mode: KV pool $XEN_KV_POOL_TOKENS -> $wsl_cap tokens (a pool past the card's memory spills into Windows' shared memory: 20-44 tok/s instead of 270+; docs/wsl.md)" >&2
+      XEN_KV_POOL_TOKENS=$wsl_cap
+    fi
+  fi
+  [[ -n "$wsl_own_context" && "$XEN_CONTEXT" =~ ^[0-9]+$ ]] && (( XEN_CONTEXT > 131072 )) &&
+    echo "start-server: WSL2 mode: your XEN_CONTEXT=$XEN_CONTEXT is kept; past 131072 tokens watch the speed (a KV pool past the card's memory goes to shared memory, docs/wsl.md)" >&2
+  wsl_ka=${XEN_WSL_KEEPALIVE_S:-30}
+  echo "start-server: WSL2 mode on: hot experts sized from the card's total memory, idle keep-alive $([[ "$wsl_ka" == 0 ]] && echo off || echo "every $wsl_ka s") (docs/wsl.md)" >&2
+elif [[ "${XEN_WSL:-auto}" != auto ]]; then
+  export XEN_WSL=0
+fi
+
 cmd=(./build/xenithium-server --model "$XEN_MODEL" --host "$XEN_HOST" --port "$XEN_PORT" --served-model-name "$XEN_SERVED_NAME"
      --slots "$XEN_SLOTS" --context "$XEN_CONTEXT" --kv-pool-tokens "$XEN_KV_POOL_TOKENS" --kv "$XEN_KV" --kv-split "$XEN_KV_SPLIT" --reserve "$XEN_RESERVE" --graphs "$XEN_GRAPHS"
      --prefill-chunk "$XEN_PREFILL_CHUNK" --prefill-stall-ms "$XEN_PREFILL_STALL_MS" --prefill-part-ms "$XEN_PREFILL_PART_MS" --prefill-merge "$XEN_PREFILL_MERGE" --prefill-moe "$XEN_PREFILL_MOE" --prefill-dense "$XEN_PREFILL_DENSE" --decode-moe "$XEN_DECODE_MOE" --gdn-w4 "$XEN_GDN_W4" --prefill-cold-stage "$XEN_PREFILL_COLD_STAGE" --prefill-fetch "$XEN_PREFILL_FETCH" --prefill-graphs "$XEN_PREFILL_GRAPHS" --sample-threads "$XEN_SAMPLE_THREADS" --warmup "$XEN_WARMUP" --max-queue "$XEN_MAX_QUEUE" --max-body-bytes "$XEN_MAX_BODY_BYTES" --queue-policy "$XEN_QUEUE_POLICY"
@@ -319,6 +367,9 @@ cmd=(./build/xenithium-server --model "$XEN_MODEL" --host "$XEN_HOST" --port "$X
      --media-urls "$XEN_MEDIA_URLS" --media-timeout "$XEN_MEDIA_TIMEOUT"
      --vision-ffmpeg "${XEN_VISION_FFMPEG/#\~/$HOME}" --video-max-pixels "$XEN_VIDEO_MAX_PIXELS" --video-fps "$XEN_VIDEO_FPS")
 [[ -n "$XEN_MEDIA_DOMAINS" ]] && cmd+=(--media-domains "$XEN_MEDIA_DOMAINS")
+# WSL2 mode, decided above (the engine reads XEN_WSL too; the flag shows it in a dry run)
+[[ $wsl == 1 ]] && cmd+=(--wsl on)
+[[ $wsl == 0 && "${XEN_WSL:-auto}" == 0 ]] && cmd+=(--wsl off)
 [[ -n "$XEN_TEMPERATURE" ]] && cmd+=(--temperature "$XEN_TEMPERATURE")
 [[ -n "$XEN_TOP_P" ]] && cmd+=(--top-p "$XEN_TOP_P")
 [[ -n "$XEN_TOP_K" ]] && cmd+=(--top-k "$XEN_TOP_K")
