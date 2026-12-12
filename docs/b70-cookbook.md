@@ -155,6 +155,13 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision cb9d9b21871526620506c9a6fb
 
 The drafter's page lists Apache-2.0 (checked 8 Dec 2026; none on 4 Dec); read [drafting.md](drafting.md) before you share it.
 
+**Optional, for agent and tool work:** our retrain of that drafter, `nxtlvltech/DBlaze-FT-Qwen4-35B-A3B` (same size, same `config.json`; faster on agent transcripts and tool calls, neutral on chat, code and maths; results in [drafting.md](drafting.md#dblaze-ft-a-drafter-tuned-for-agent-and-tool-work-optional)):
+
+```bash
+hf download nxtlvltech/DBlaze-FT-Qwen4-35B-A3B --local-dir ~/models-src/DBlaze-FT-Qwen4-35B-A3B
+# then use DRAFTER=~/models-src/DBlaze-FT-Qwen4-35B-A3B in step 6 (--drafter-feat-tap 1 is required; the serve scripts pass it)
+```
+
 For answer quality (reasoning effort `xhigh`, thinking budget), see [qwen4-best-answers.md](qwen4-best-answers.md).
 
 ### 5. Bake the 4-bit model (CPU only)
@@ -516,6 +523,25 @@ repository. In this image, "16 users at once" counts every row the same way: tot
 70 (2 cards) and 48 (1 card) for the B70s. The tables above give the decode speed each stream sees while it streams:
 80 and 56. Both come from the same runs (1,122 / 16 and 773 / 16 for the image).
 
+### Drafter comparison: RadixArk vs DBlaze-FT (our own measurement)
+
+Not a community result. 2 x Arc Pro B70, B-Line rc8 plus the spill fix, ThinkingCap int4, same cards, run order RadixArk,
+DBlaze-FT, RadixArk. Method: one server per drafter, same flags (`--drafter-feat-tap 1`), the same recorded requests
+replayed, decode tok/s from the server's own timing, reply text compared with RadixArk's. Every reply was identical.
+RadixArk's figure is the mean of its two runs.
+
+| Replay | RadixArk | DBlaze-FT | Change |
+|---|---:|---:|---:|
+| agentic transcripts | 314 | 361 | +15 % |
+| tool calls | 335 | 392 | +17 % |
+| greedy, thinking off, short | 577 | 612 | +6 % |
+| greedy, thinking on | 426 | 443 | +4 % |
+| thinking off, code and maths | 501 | 508 | +1 % |
+| chat / code / maths / prose, thinking on | 431 / 370 / 472 / 267 | 437 / 367 / 474 / 267 | +-0 |
+| `xenithium-bench`, T 1.0, thinking on | 181 / 180 | 180 | +-0 |
+
+Other engines are untested; they need the same feature tap. Details: [drafting.md](drafting.md#dblaze-ft-a-drafter-tuned-for-agent-and-tool-work-optional).
+
 ### Community results
 
 A tester's own numbers, from nxtlvlyt/b-line issue #12 (shared with their OK; their setup in their words):
@@ -728,7 +754,7 @@ Quality and stability:
 
 ## Credit and licence
 
-Xenithium is Niluthon's engine (Apache-2.0); this is our Qwen4 port and patches on it. DFlash2 drafter by RadixArk.
+Xenithium is Niluthon's engine (Apache-2.0); this is our Qwen4 port and patches on it. DFlash2 drafter by RadixArk; the optional DBlaze-FT drafter is our retrain of it on NVIDIA's public prompts (CC-BY-4.0).
 Qwen4 by Qwen.
 
 - **Engine:** Apache-2.0, Copyright 2026 Niluthon. The port's `NOTICE` keeps Niluthon's notices and states what we

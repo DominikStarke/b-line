@@ -18,6 +18,18 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
+## Docs only (Dec 2026, Eastern): the optional DBlaze-FT drafter
+
+No engine, script or preset change; no new tag needed. Docs for DBlaze-FT-Qwen4-35B-A3B, our retrain of RadixArk's
+Qwen4-35B-A3B-Dflash2 on our model's own answers to NVIDIA's public prompts (Nemotron-Agentic-v1,
+Nemotron-Post-Training-Dataset-v2; CC-BY-4.0). Weights are on Hugging Face (nxtlvltech/DBlaze-FT-Qwen4-35B-A3B), none here.
+It is a drop-in drafter folder (`DRAFTER=` / `XEN_DRAFTER_MODEL`, with `--drafter-feat-tap 1`, which the serve scripts
+already pass). RadixArk's drafter stays the default. On 2 x Arc Pro B70 (rc8 plus the spill fix, ThinkingCap int4):
+agent replays 314 to 361 tok/s (+15 %), tool calls 335 to 392 (+17 %), greedy short 577 to 612 (+6 %), greedy thinking-on
+426 to 443 (+4 %), thinking-off code and maths 501 to 508 (+1 %); chat, code, maths, prose replays and the temperature-1.0
+bench unchanged; all replies identical. Other engines untested. Pages: `README.md`, `docs/drafting.md` (new section),
+`docs/qwen4-35b-a3b.md`, `docs/b70-cookbook.md` (step 4, comparison table, credits).
+
 ## rc9 (Dec 2026, Eastern, unreleased): Tier-2 reload fix (a session could be restored from another one's saved state), spill index across restarts, media input fixes
 
 With KV spill off and no image or video input, rc9 gives the same answers as rc8. With spill on, a reload from disk now
