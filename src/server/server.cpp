@@ -31,6 +31,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -1385,7 +1386,26 @@ struct Server::Impl final : core::EventSink {
         s += b;
       }
     }
-    auto histogram = [&](const char* name, const char* help, const core::Histogram& h) {
+    {  // vLLM's name for the same counts (a vLLM dashboard reads it): requests that ended, by finish reason
+      const char* name = "vllm:request_success_total";
+      s += "# HELP ";
+      s += name;
+      s += " Requests that ended, by finish reason (the same counts as xenithium:requests_ended_total).\n# TYPE ";
+      s += name;
+      s += " counter\n";
+      for (int i = 1; i < core::Stats::kFinishKinds; ++i) {
+        s += name;
+        s += label.substr(0, label.size() - 1);
+        s += ",finished_reason=\"";
+        s += core::finish_name(static_cast<core::Finish>(i));
+        s += "\"}";
+        char b[48];
+        std::snprintf(b, sizeof(b), " %.17g\n", static_cast<double>(st.finished_by[i]));
+        s += b;
+      }
+    }
+    auto histogram = [&](const char* name, const char* help, const auto& h) {
+      using H = std::decay_t<decltype(h)>;
       s += "# HELP ";
       s += name;
       s += " ";
@@ -1395,12 +1415,12 @@ struct Server::Impl final : core::EventSink {
       s += " histogram\n";
       uint64_t cum = 0;
       char b[96];
-      for (int i = 0; i <= core::Histogram::kBounds; ++i) {
+      for (int i = 0; i <= H::kBounds; ++i) {
         cum += h.bucket[i];
         s += name;
         s += "_bucket";
         s += label.substr(0, label.size() - 1);
-        if (i < core::Histogram::kBounds) std::snprintf(b, sizeof(b), ",le=\"%g\"} %llu\n", core::Histogram::bounds[i],
+        if (i < H::kBounds) std::snprintf(b, sizeof(b), ",le=\"%.10g\"} %llu\n", H::bounds[i],
                                                          static_cast<unsigned long long>(cum));
         else std::snprintf(b, sizeof(b), ",le=\"+Inf\"} %llu\n", static_cast<unsigned long long>(cum));
         s += b;
@@ -1420,6 +1440,10 @@ struct Server::Impl final : core::EventSink {
     histogram("vllm:request_prefill_time_seconds", "Time from admission to the first token.", st.prefill_time);
     histogram("vllm:time_to_first_token_seconds", "Time from submission to the first token.", st.ttft);
     histogram("vllm:e2e_request_latency_seconds", "Time from submission to the last event.", st.e2e);
+    histogram("vllm:inter_token_latency_seconds", "Gap between a request's tokens, one sample per request per step (the first token's wait is the TTFT).", st.itl);
+    histogram("vllm:request_time_per_output_token_seconds", "Per finished request: (last token - first token) / (tokens - 1).", st.tpot);
+    histogram("vllm:request_prompt_tokens", "Prompt tokens per finished request.", st.prompt_len);
+    histogram("vllm:request_generation_tokens", "Generated tokens per finished request.", st.generation_len);
     histogram("xenithium:request_prepare_seconds", "Time per request to prepare it: JSON parse, checks, chat template, tokenizer, grammar (on a prepare thread since round 25).", prepare_hist);
     return s;
   }

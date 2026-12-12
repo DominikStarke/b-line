@@ -31,6 +31,50 @@ mlock = threading.Lock()
 mstate = {"gen": 0.0, "scrapes": 0}   # tokens streamed by finished chats (on top of the wall-time ramp); /metrics reads
 
 
+# c590: the latency histograms, request-length histograms, prefix-cache, drafter and finish-reason series the Metrics tab's
+# new charts read. Every counter grows linearly with elapsed time, so the percentiles of any window are constants the test
+# knows exactly (tests/install/test-ui.py computes them independently from SHARES).
+HIST_FAKE = {   # name: (bounds, share of the observations per bucket incl. +Inf, observations per second, mean value)
+    "vllm:inter_token_latency_seconds": ([0.001, 0.005, 0.008, 0.01, 0.02, 0.1, 1.0], [0.0, 0.1, 0.4, 0.3, 0.15, 0.04, 0.01, 0.0], 800.0, 0.0105),
+    "vllm:time_to_first_token_seconds": ([0.05, 0.1, 0.25, 0.5, 1.0, 2.5], [0.1, 0.3, 0.3, 0.2, 0.06, 0.03, 0.01], 2.0, 0.31),
+    "vllm:e2e_request_latency_seconds": ([0.5, 1.0, 2.5, 5.0, 10.0, 30.0], [0.0, 0.1, 0.3, 0.3, 0.2, 0.09, 0.01], 2.0, 4.0),
+    "vllm:request_queue_time_seconds": ([0.001, 0.01, 0.1, 1.0], [0.7, 0.1, 0.1, 0.09, 0.01], 2.0, 0.05),
+    "vllm:request_prefill_time_seconds": ([0.05, 0.1, 0.25, 0.5, 1.0], [0.1, 0.3, 0.3, 0.2, 0.09, 0.01], 2.0, 0.27),
+    "vllm:request_time_per_output_token_seconds": ([0.005, 0.01, 0.02, 0.05], [0.0, 0.5, 0.4, 0.09, 0.01], 2.0, 0.011),
+    "vllm:request_prompt_tokens": ([100.0, 1000.0, 10000.0, 100000.0], [0.2, 0.5, 0.25, 0.05, 0.0], 2.0, 3000.0),
+    "vllm:request_generation_tokens": ([10.0, 100.0, 1000.0, 10000.0], [0.05, 0.25, 0.5, 0.2, 0.0], 2.0, 900.0),
+}
+
+
+def rich_extra(out, el):
+    for name, (bounds, shares, rate, mean) in HIST_FAKE.items():
+        out.append("# HELP %s fake" % name)
+        out.append("# TYPE %s histogram" % name)
+        total = int(rate * el)
+        cum = 0
+        run = 0.0
+        for i, le in enumerate(bounds + [None]):
+            run += shares[i]
+            cum = int(round(total * min(1.0, run)))
+            out.append('%s_bucket{model_name="%s",le="%s"} %d' % (name, MODEL, "+Inf" if le is None else repr(le), cum if le is not None else total))
+        out.append('%s_sum{model_name="%s"} %.17g' % (name, MODEL, total * mean))
+        out.append('%s_count{model_name="%s"} %d' % (name, MODEL, total))
+
+    def metric(name, mtype, help_, value):
+        out.append("# HELP %s %s" % (name, help_))
+        out.append("# TYPE %s %s" % (name, mtype))
+        out.append('%s{model_name="%s"} %.17g' % (name, MODEL, value))
+
+    metric("vllm:prompt_tokens_total", "counter", "Prefill tokens processed.", 1500.0 * el)
+    metric("vllm:prefix_cache_queries_total", "counter", "Prompt tokens looked up.", 1000.0 * el)
+    metric("vllm:prefix_cache_hits_total", "counter", "Prompt tokens from the prefix cache.", 600.0 * el)
+    metric("vllm:spec_decode_num_draft_tokens_total", "counter", "Proposed draft tokens.", 300.0 * el)
+    out.append("# HELP vllm:request_success_total Requests that ended, by finish reason.")
+    out.append("# TYPE vllm:request_success_total counter")
+    for reason, r in (("stop", 1.2), ("length", 0.6), ("cancelled", 0.0), ("error", 0.0), ("expired", 0.0)):
+        out.append('vllm:request_success_total{model_name="%s",finished_reason="%s"} %.17g' % (MODEL, reason, r * el))
+
+
 def metrics_text():
     # Simulated busy server: every value grows with elapsed monotonic time (the counter and the gauges
     # move between any two scrapes); HELP/TYPE lines and the {model_name="..."} label match the real one.
@@ -64,6 +108,8 @@ def metrics_text():
         metric("xenithium:kv_spill_restores_total", "counter", "Requests continued from an NVMe record.", float(int(el / 3)))
         metric("xenithium:kv_spill_index_moved_total", "counter", "NVMe reloads whose record moved in the index.", float(int(el / 10)))
         metric("vllm:num_preemptions_total", "counter", "Requests preempted to free KV pages.", float(int(el / 5)))
+    if a.rich_metrics:
+        rich_extra(out, el)
     return ("\n".join(out) + "\n").encode()
 
 

@@ -100,6 +100,14 @@ only by name.
   "stop"}` (one run at a time; nothing about the suite, URL or flags comes from the page). The key goes to the benchmark
   as `XEN_BENCH_API_KEY` in its environment, never on its command line, and is cut out of the log lines shown; the
   results are whitelisted to the headline numbers (no notes, no paths). `--bench-bin` / `--bench-runs` on both scripts.
+- **Metrics tab: latency, prefill, cache and drafter charts, a last-hour view, CSV / JSON download.** The server's `/metrics`
+  gains `vllm:inter_token_latency_seconds`, `vllm:request_time_per_output_token_seconds`, `vllm:request_prompt_tokens`,
+  `vllm:request_generation_tokens` and `vllm:request_success_total{finished_reason}` (vLLM's names; the TTFT, end-to-end,
+  queue and prefill histograms keep their names and now use vLLM's bucket layouts plus finer bounds; one clock read and
+  one bucket add per request per step, 10 ns each in a host micro-benchmark). The tab charts p50 / p90 / p99 of the first
+  token, the inter-token gap, end-to-end and queue time, prompt and output lengths (from histogram deltas), prefill next to
+  decode speed, prefix-cache hit rate, drafter acceptance, request rate by finish reason and card temperature; "Last hour"
+  keeps 360 readings of 10 s in bounded memory; the readings on screen download as CSV or JSON.
 - **Web page: a Metrics tab.** Live charts of the last 10 minutes, a reading every 2 s: decode speed (all requests, per
   request), requests running / waiting, KV cache use, engine steps per second, tokens per step with the drafter, each
   card's power and busy share, and the Tier-2 spill saves / restores / index moves and preemptions as counters, with

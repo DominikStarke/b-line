@@ -448,6 +448,16 @@ machine).
   `tile0/gt0/freq0/act_freq`, and the VRAM your own programs hold on it from the kernel's DRM fdinfo (`/proc/<pid>/fdinfo`,
   this user's processes only; `--procfs ''` turns it off). Reading the clock or the idle counter can wake a card the
   driver had put to sleep (runtime power management); a card the server runs on is in use anyway.
+  Latency and traffic charts (new): time to first token, inter-token latency, end-to-end request latency and queue time
+  as p50 / p90 / p99, prefill speed next to decode speed, prefix-cache hit rate, drafter acceptance, requests per second
+  by finish reason, prompt and output length percentiles, and each card's temperature. The percentiles are worked out in
+  the sampler from the changes in the server's histograms (`vllm:time_to_first_token_seconds`,
+  `vllm:inter_token_latency_seconds`, `vllm:e2e_request_latency_seconds`, `vllm:request_queue_time_seconds`,
+  `vllm:request_prompt_tokens`, `vllm:request_generation_tokens`) over the last 30 s of readings (60 s in the hour view),
+  with Prometheus's `histogram_quantile` interpolation inside a bucket; the inter-token gap is one sample per request per
+  step, so a step that keeps 3 tokens is one gap. **Last hour** (`GET /ui/api/metrics?view=hour`) shows one reading
+  every 10 s (360 readings, bounded memory; `--metrics-coarse S` changes the 10 s); since readings are only taken while
+  the page is being watched, it holds only that time. **Download CSV** / **Download JSON** save the readings on screen.
 
 ## Start, stop, status
 

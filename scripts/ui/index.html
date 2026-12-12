@@ -376,6 +376,9 @@ pre.snippet-body {
 .mx-tip .mx-row { display: flex; align-items: center; gap: 7px; white-space: nowrap; }
 .mx-tip .mx-row b { color: var(--text); font-weight: 650; font-variant-numeric: tabular-nums; }
 .mx-tip .mx-row span { color: var(--dim); }
+.mx-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0 0; }
+.mx-bar .mx-gap { flex: 1 1 auto; }
+button.mx-view[aria-pressed="true"] { border-color: var(--accent); color: var(--text); font-weight: 650; }
 details.mx-table > summary { cursor: pointer; font-size: 12px; color: var(--dim); }
 details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
 .mx-scroll { overflow-x: auto; max-width: 100%; }
@@ -509,10 +512,19 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
       <div class="card">
         <h2>Live metrics</h2>
         <p class="muted">
-          The last 10 minutes, one reading every 2 s, from <span class="mono">GET /ui/api/metrics</span> (read-only): the
-          copies' own <span class="mono">/metrics</span> and the cards' sensors. The server takes readings only while this
-          tab is open (it stops 30 s after the last look), and the charts pause while the tab is hidden.
+          Live: the last 10 minutes, one reading every 2 s. Last hour: one reading every 10 s. From
+          <span class="mono">GET /ui/api/metrics</span> (read-only): the copies' own <span class="mono">/metrics</span>
+          (latency percentiles are worked out from the changes in its histograms) and the cards' sensors. The server takes
+          readings only while this tab is open (it stops 30 s after the last look), so the hour view holds only the time
+          this page was being watched; the charts pause while the browser tab is hidden.
         </p>
+        <div class="mx-bar">
+          <button type="button" class="tiny mx-view" id="mx-view-live" aria-pressed="true">Last 10 min</button>
+          <button type="button" class="tiny mx-view" id="mx-view-hour" aria-pressed="false">Last hour</button>
+          <span class="mx-gap"></span>
+          <button type="button" class="tiny" id="mx-dl-csv">Download CSV</button>
+          <button type="button" class="tiny" id="mx-dl-json">Download JSON</button>
+        </div>
         <div class="card-grid" id="mx-tiles"></div>
         <p class="msg-line" id="mx-msg" role="status" aria-live="polite"></p>
       </div>
@@ -1852,14 +1864,15 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
      stops sampling by itself). Charts are plain SVG built with createElementNS; every label, legend, tooltip and table
      cell is set with textContent. One y-axis per chart; series colours by entity in the palette's fixed order. */
   var SVG_NS = "http://www.w3.org/2000/svg";   /* the SVG namespace name, an identifier: nothing is fetched from it */
-  var MX_POLL_MS = 2000;
+  var MX_POLL_MS = 2000;       /* the live view; the hour view asks every MX_POLL_HOUR_MS (its readings come every 10 s) */
+  var MX_POLL_HOUR_MS = 10000;
   var MX_SLOTS = 8;            /* the palette's categorical slots; a 9th series folds into "other" */
   var MX_PLOT_H = 160;         /* plot height, px; the x-axis band is added below it */
   var MX_AXIS_H = 24;
   var MX_PAD_TOP = 10;
   var MX_LEFT = 48;
   var MX_RIGHT = 46;
-  var mx = { samples: [], instance: null, seq: 0, window: 600, interval: 2, capacity: 300, cards: [],
+  var mx = { view: "live", latWindow: 30, samples: [], instance: null, seq: 0, window: 600, interval: 2, capacity: 300, cards: [],
              sampling: false, timer: null, loading: false, stale: false, slots: {}, nextSlot: {}, charts: [],
              hover: null, resizeTimer: null };
 
@@ -2006,6 +2019,52 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     return { id: field, label: label, slot: slot, vals: vals };
   }
 
+  /* ---- c590: latency and length percentiles (the server works them out from histogram deltas), ratios, rates ---- */
+  function mxLat(s, key, q) {
+    var l = (s.lat && typeof s.lat === "object") ? s.lat[key] : null;
+    return (l && isNum(l[q]) && isNum(l.n) && l.n > 0) ? l[q] : null;
+  }
+  function mxPct3(key, scale) {
+    var qs = [["p50", "median (p50)", 1], ["p90", "p90", 2], ["p99", "p99", 3]], out = [], i;
+    for (i = 0; i < qs.length; i += 1) {
+      (function (q) {
+        out.push(mxSeries("lat:" + key + ":" + q[0], q[1], q[2], function (s) {
+          var v = mxLat(s, key, q[0]);
+          return v === null ? null : v * scale;
+        }));
+      }(qs[i]));
+    }
+    return out;
+  }
+  function mxFinishReasons() {
+    var order = ["stop", "length", "cancelled", "error", "expired"], seen = {}, out = [], i, j, k, cs, fp;
+    for (i = 0; i < mx.samples.length; i += 1) {
+      cs = Array.isArray(mx.samples[i].copies) ? mx.samples[i].copies : [];
+      for (j = 0; j < cs.length; j += 1) {
+        fp = (cs[j] && cs[j].finish_ps && typeof cs[j].finish_ps === "object") ? cs[j].finish_ps : null;
+        if (!fp) { continue; }
+        for (k in fp) { if (Object.prototype.hasOwnProperty.call(fp, k) && isNum(fp[k]) && fp[k] > 0) { seen[k] = true; } }
+      }
+    }
+    for (i = 0; i < order.length; i += 1) { if (seen[order[i]]) { out.push(order[i]); delete seen[order[i]]; } }
+    for (k in seen) { if (Object.prototype.hasOwnProperty.call(seen, k)) { out.push(k); } }
+    return out.slice(0, 5);
+  }
+  function mxFinishRate(s, reason) {
+    var cs = Array.isArray(s.copies) ? s.copies : [], tot = 0, any = false, i;
+    for (i = 0; i < cs.length; i += 1) {
+      if (cs[i] && cs[i].finish_ps && isNum(cs[i].finish_ps[reason])) { tot += cs[i].finish_ps[reason]; any = true; }
+    }
+    return any ? tot : null;
+  }
+  var MX_LAT_SUB = "p50, p90 and p99 of the requests in the trailing window (30 s live, 60 s in the hour view), from the " +
+    "server's histogram, interpolated inside its buckets; empty while none finished in the window.";
+  var MX_COPY_FIELDS = ["tps", "per_request_tps", "steps_ps", "spec_steps_ps", "tok_per_step", "running", "waiting", "slots",
+    "kv_used_pct", "kv_used_tokens", "kv_pool_tokens", "prompt_tps", "prefix_hit_pct", "spec_accept_pct", "started_ps",
+    "spill_saves", "spill_restores", "spill_index_moved", "preemptions"];
+  var MX_CARD_FIELDS = ["power_w", "busy_pct", "freq_mhz", "temp_c", "vram_used_gib"];
+  var MX_LAT_KEYS = ["ttft", "itl", "tpot", "e2e", "queue", "prefill", "plen", "glen"];
+
   var MX_CHARTS = [
     { id: "tps", title: "Decode speed, all requests (tok/s)", unit: "tok/s", digits: 1,
       sub: "Tokens generated per second by all requests together.",
@@ -2036,6 +2095,48 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     { id: "tpstep", title: "Tokens per step, with the drafter", unit: "tokens", digits: 2,
       sub: "1 + accepted draft tokens per speculative step (as xenithium-bench reports it); empty without a drafter or when idle.",
       series: function () { return mxCopySeries("tok_per_step", null, "tokens per step"); } },
+    { id: "ttft", title: "Time to first token (ms)", unit: "ms", digits: 0, sub: MX_LAT_SUB,
+      series: function () { return mxPct3("ttft", 1000); } },
+    { id: "itl", title: "Inter-token latency (ms)", unit: "ms", digits: 1,
+      sub: "Gap between one step's tokens for a request and the previous step's. " + MX_LAT_SUB,
+      series: function () { return mxPct3("itl", 1000); } },
+    { id: "e2e", title: "End-to-end request latency (s)", unit: "s", digits: 2, sub: MX_LAT_SUB,
+      series: function () { return mxPct3("e2e", 1); } },
+    { id: "queue", title: "Queue time (ms)", unit: "ms", digits: 1,
+      sub: "Time a request waited for a slot. " + MX_LAT_SUB,
+      series: function () { return mxPct3("queue", 1000); } },
+    { id: "pfdec", title: "Prefill and decode speed (tok/s)", unit: "tok/s", digits: 0,
+      sub: "Prompt tokens the engine prefilled per second, next to the tokens it generated per second.",
+      series: function () {
+        return [mxSeries("prefill", "prefill (prompt tokens)", 1, function (s) { return mxSum(s, "prompt_tps"); }),
+                mxSeries("decode", "decode (generated tokens)", 2, function (s) { return mxSum(s, "tps"); })];
+      } },
+    { id: "prefix", title: "Prefix-cache hit rate (%)", unit: "%", digits: 1, fixed: [0, 100],
+      sub: "Share of prompt tokens continued from the prefix cache instead of prefilled, over the trailing 30 s (the hour view averages the 10 s readings).",
+      series: function () { return mxCopySeries("prefix_hit_pct", null, "prefix-cache hits"); } },
+    { id: "accept", title: "Drafter acceptance (%)", unit: "%", digits: 1, fixed: [0, 100],
+      sub: "Draft tokens the model accepted out of those proposed in each interval; empty without a drafter or when idle.",
+      series: function () { return mxCopySeries("spec_accept_pct", null, "drafter acceptance"); } },
+    { id: "rate", title: "Requests per second", unit: "requests/s", digits: 2,
+      sub: "Requests that started and requests that ended, by the reason they ended.",
+      series: function () {
+        var out = [mxSeries("started", "started", 1, function (s) { return mxSum(s, "started_ps"); })], rs = mxFinishReasons(), i;
+        for (i = 0; i < rs.length; i += 1) {
+          (function (r, slot) {
+            out.push(mxSeries("fin:" + r, "ended: " + r, slot, function (s) { return mxFinishRate(s, r); }));
+          }(rs[i], i + 2));
+        }
+        return out;
+      } },
+    { id: "plen", title: "Prompt length (tokens)", unit: "tokens", digits: 0,
+      sub: "Prompt tokens per request: p50, p90 and p99 of the requests that ended in the trailing window.",
+      series: function () { return mxPct3("plen", 1); } },
+    { id: "glen", title: "Output length (tokens)", unit: "tokens", digits: 0,
+      sub: "Generated tokens per request: p50, p90 and p99 of the requests that ended in the trailing window.",
+      series: function () { return mxPct3("glen", 1); } },
+    { id: "temp", title: "Card temperature (\u00b0C)", unit: "\u00b0C", digits: 0,
+      sub: "Package temperature of each card (hwmon).",
+      series: function () { return mxCardSeries("temp_c", "mean"); } },
     { id: "power", title: "Card power (W)", unit: "W", digits: 0, ref: "cap",
       sub: "Board power of each card, from its energy counter over the last interval.",
       series: function () { return mxCardSeries("power_w", "sum"); } },
@@ -2321,6 +2422,19 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     wrap.appendChild(statCard("Tokens per step", wn ? (wsum / wn).toFixed(2) : "n/a", "with the drafter"));
     wrap.appendChild(statCard("Cards' power", pn ? mxFmt(pw, 0) : "n/a", pn ? "W over " + pn + (pn === 1 ? " card" : " cards") : "W"));
     wrap.appendChild(statCard("Cards busy", bn ? (bs / bn).toFixed(0) + "%" : "n/a", bn ? "mean of " + bn + (bn === 1 ? " card" : " cards") : ""));
+    var tt = mxLat(L, "ttft", "p50"), it = mxLat(L, "itl", "p50");
+    var started = mxSum(L, "started_ps");
+    wrap.appendChild(statCard("First token (median)", tt === null ? "n/a" : mxFmt(tt * 1000, 0), "ms, p99 " + (mxLat(L, "ttft", "p99") === null ? "n/a" : mxFmt(mxLat(L, "ttft", "p99") * 1000, 0))));
+    wrap.appendChild(statCard("Between tokens (median)", it === null ? "n/a" : mxFmt(it * 1000, 1), "ms, p99 " + (mxLat(L, "itl", "p99") === null ? "n/a" : mxFmt(mxLat(L, "itl", "p99") * 1000, 1))));
+    wrap.appendChild(statCard("Prefill", mxFmt(mxSum(L, "prompt_tps"), 0), "prompt tok/s"));
+    wrap.appendChild(statCard("Requests", mxFmt(started, 2), "started per second"));
+    var pfx = [], acc = [];
+    for (i = 0; i < cs.length; i += 1) {
+      if (cs[i] && isNum(cs[i].prefix_hit_pct)) { pfx.push(cs[i].prefix_hit_pct); }
+      if (cs[i] && isNum(cs[i].spec_accept_pct)) { acc.push(cs[i].spec_accept_pct); }
+    }
+    wrap.appendChild(statCard("Prefix-cache hits", pfx.length ? mxFmt(pfx.reduce(function (a, b) { return a + b; }, 0) / pfx.length, 1) + "%" : "n/a", "of prompt tokens"));
+    wrap.appendChild(statCard("Drafter acceptance", acc.length ? mxFmt(acc.reduce(function (a, b) { return a + b; }, 0) / acc.length, 1) + "%" : "n/a", "of proposed tokens"));
     var counters = [["Spill saves", "spill_saves"], ["Spill restores", "spill_restores"],
                     ["Spill index moved", "spill_index_moved"], ["Preemptions", "preemptions"]];
     for (i = 0; i < counters.length; i += 1) {
@@ -2376,6 +2490,7 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     if (!d || typeof d !== "object" || !Array.isArray(d.samples)) { return false; }
     var inst = typeof d.instance === "string" ? d.instance : "";
     if (inst !== mx.instance) { mx.samples = []; mx.seq = 0; mx.instance = inst; }   /* a restarted server: start again */
+    if (isNum(d.lat_window_s) && d.lat_window_s > 0) { mx.latWindow = d.lat_window_s; }
     if (isNum(d.window_s) && d.window_s > 0) { mx.window = Math.min(d.window_s, 86400); }
     if (isNum(d.interval_s) && d.interval_s > 0) { mx.interval = d.interval_s; }
     if (isNum(d.capacity) && d.capacity > 0) { mx.capacity = Math.min(Math.floor(d.capacity), 20000); }
@@ -2402,7 +2517,7 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
   }
   function mxSchedule() {
     mxStop();
-    if (mxVisible()) { mx.timer = setTimeout(function () { mx.timer = null; refreshMetrics(); }, MX_POLL_MS); }
+    if (mxVisible()) { mx.timer = setTimeout(function () { mx.timer = null; refreshMetrics(); }, mx.view === "hour" ? MX_POLL_HOUR_MS : MX_POLL_MS); }
   }
   function mxStart() {
     if (!mxVisible() || mx.timer || mx.loading) { return; }
@@ -2412,14 +2527,17 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     var n = mx.samples.length;
     if (!n) { return "Waiting for the first readings ..."; }
     var span = mx.samples[n - 1].t - mx.samples[0].t;
-    return "Live \u00b7 a reading every " + num(mx.interval, 0) + " s \u00b7 " + (span >= 60 ? Math.floor(span / 60) + " min " : "") +
+    return (mx.view === "hour" ? "Last hour" : "Live") + " \u00b7 a reading every " + num(mx.interval, 0) + " s \u00b7 " + (span >= 60 ? Math.floor(span / 60) + " min " : "") +
       Math.round(span % 60) + " s of the last " + Math.round(mx.window / 60) + " min shown \u00b7 newest " +
-      clockOf(mx.samples[n - 1].wall);
+      clockOf(mx.samples[n - 1].wall) + (mx.view === "hour" ? " \u00b7 only the time this page was open has readings" : "");
   }
   function refreshMetrics() {
     if (!state.authed || mx.loading || !mxVisible()) { return; }    /* paused: hidden tab or another panel */
     mx.loading = true;
-    fetch(END_METRICS + ((mx.instance && mx.seq > 0) ? "?since=" + String(mx.seq) : ""),
+    var asked = mx.view, query = [];
+    if (asked === "hour") { query.push("view=hour"); }
+    if (mx.instance && mx.seq > 0) { query.push("since=" + String(mx.seq)); }
+    fetch(END_METRICS + (query.length ? "?" + query.join("&") : ""),
           { method: "GET", headers: bearer(), cache: "no-store" }).then(function (resp) {
       if (resp.status === 401 || resp.status === 403) {
         mx.stale = true;
@@ -2432,6 +2550,7 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
         return null;
       }
       return resp.json().then(function (data) {
+        if (asked !== mx.view) { return; }       /* the view was switched while this answer was on its way */
         mx.stale = !mxIngest(data);
         renderMetrics();
         setMsg($("mx-msg"), mxMessage(), null);
@@ -2442,12 +2561,14 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     }).then(function () {
       mx.loading = false;
       if (mx.stale) { renderMetrics(); }
+      if (mx.again) { mx.again = false; refreshMetrics(); return; }
       mxSchedule();
     });
   }
   function resetMetrics() {
     mxStop();
-    mx.samples = []; mx.instance = null; mx.seq = 0; mx.cards = []; mx.stale = false; mx.hover = null;
+    mx.samples = []; mx.instance = null; mx.seq = 0; mx.cards = []; mx.stale = false; mx.hover = null; mx.view = "live";
+    mxViewButtons();
     var i;
     for (i = 0; i < mx.charts.length; i += 1) { mxHide(mx.charts[i]); }
     clearNode($("mx-tiles"));
@@ -2457,7 +2578,100 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     var cards = $("mx-cards");
     if (cards) { clearNode(cards); cards.appendChild(el("p", "muted", "Not loaded yet.")); }
   }
+  function mxViewButtons() {
+    var live = $("mx-view-live"), hour = $("mx-view-hour");
+    if (live) { live.setAttribute("aria-pressed", mx.view === "live" ? "true" : "false"); }
+    if (hour) { hour.setAttribute("aria-pressed", mx.view === "hour" ? "true" : "false"); }
+  }
+  function mxSetView(v) {
+    if (v === mx.view) { return; }
+    mxStop();
+    mx.view = v;
+    mx.samples = []; mx.seq = 0; mx.instance = null; mx.stale = false;
+    mx.window = v === "hour" ? 3600 : 600;
+    mx.interval = v === "hour" ? 10 : 2;
+    mxViewButtons();
+    renderMetrics();
+    setMsg($("mx-msg"), "Waiting for the first readings ...", null);
+    if (!mx.loading) { refreshMetrics(); } else { mx.again = true; }
+  }
+
+  /* ---- download: the readings on screen as JSON or CSV (built here from what the page already holds) ---- */
+  function csvCell(v) {
+    if (v === null || v === undefined) { return ""; }
+    if (typeof v === "number") { return isFinite(v) ? String(v) : ""; }
+    var t = String(v);
+    if (/^[=+\-@\t\r]/.test(t)) { t = "'" + t; }      /* a spreadsheet must not read a name as a formula */
+    return /[",\r\n]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t;
+  }
+  function mxCsv() {
+    var names = mxCopyNames(), cards = mxCardIds(), head = ["time_utc", "seq", "gap", "port_waiting"], rows = [], i, j, k, s, e, c, l, f, row, reasons = {}, rs;
+    for (i = 0; i < mx.samples.length; i += 1) {
+      for (j = 0; j < (mx.samples[i].copies || []).length; j += 1) {
+        e = mx.samples[i].copies[j];
+        if (e && e.finish_ps && typeof e.finish_ps === "object") { for (k in e.finish_ps) { if (Object.prototype.hasOwnProperty.call(e.finish_ps, k)) { reasons[k] = true; } } }
+      }
+    }
+    rs = Object.keys(reasons).sort();
+    for (j = 0; j < names.length; j += 1) {
+      for (k = 0; k < MX_COPY_FIELDS.length; k += 1) { head.push("copy " + names[j] + " " + MX_COPY_FIELDS[k]); }
+      for (k = 0; k < rs.length; k += 1) { head.push("copy " + names[j] + " ended_" + rs[k] + "_ps"); }
+    }
+    for (j = 0; j < cards.length; j += 1) {
+      for (k = 0; k < MX_CARD_FIELDS.length; k += 1) { head.push("card " + cards[j] + " " + MX_CARD_FIELDS[k]); }
+    }
+    for (j = 0; j < MX_LAT_KEYS.length; j += 1) {
+      head.push("lat " + MX_LAT_KEYS[j] + " n", "lat " + MX_LAT_KEYS[j] + " p50", "lat " + MX_LAT_KEYS[j] + " p90", "lat " + MX_LAT_KEYS[j] + " p99", "lat " + MX_LAT_KEYS[j] + " mean");
+    }
+    rows.push(head.map(csvCell).join(","));
+    for (i = 0; i < mx.samples.length; i += 1) {
+      s = mx.samples[i];
+      row = [isNum(s.wall) ? new Date(s.wall * 1000).toISOString() : "", s.seq, s.gap === true ? 1 : 0, s.port_waiting];
+      for (j = 0; j < names.length; j += 1) {
+        e = mxFind(s.copies, "name", names[j]);
+        for (k = 0; k < MX_COPY_FIELDS.length; k += 1) { row.push(e && isNum(e[MX_COPY_FIELDS[k]]) ? e[MX_COPY_FIELDS[k]] : null); }
+        for (k = 0; k < rs.length; k += 1) { row.push(e && e.finish_ps && isNum(e.finish_ps[rs[k]]) ? e.finish_ps[rs[k]] : null); }
+      }
+      for (j = 0; j < cards.length; j += 1) {
+        c = mxFind(s.cards, "card", cards[j]);
+        for (k = 0; k < MX_CARD_FIELDS.length; k += 1) { row.push(c && isNum(c[MX_CARD_FIELDS[k]]) ? c[MX_CARD_FIELDS[k]] : null); }
+      }
+      for (j = 0; j < MX_LAT_KEYS.length; j += 1) {
+        l = (s.lat && typeof s.lat === "object") ? s.lat[MX_LAT_KEYS[j]] : null;
+        f = ["n", "p50", "p90", "p99", "mean"];
+        for (k = 0; k < f.length; k += 1) { row.push(l && isNum(l[f[k]]) ? l[f[k]] : null); }
+      }
+      rows.push(row.map(csvCell).join(","));
+    }
+    return rows.join("\r\n") + "\r\n";
+  }
+  function mxJson() {
+    return JSON.stringify({ view: mx.view, instance: mx.instance, interval_s: mx.interval, window_s: mx.window,
+                            lat_window_s: mx.latWindow, units: "latency in seconds, lengths in tokens, rates per second",
+                            cards: mx.cards, samples: mx.samples }, null, 1);
+  }
+  function mxDownload(kind) {
+    if (!mx.samples.length) { setMsg($("mx-msg"), "Nothing to download yet: no readings.", "warn"); return; }
+    var last = mx.samples[mx.samples.length - 1], d = new Date((isNum(last.wall) ? last.wall : 0) * 1000), pad = function (v) { return (v < 10 ? "0" : "") + v; };
+    var stamp = d.getUTCFullYear() + pad(d.getUTCMonth() + 1) + pad(d.getUTCDate()) + "-" + pad(d.getUTCHours()) + pad(d.getUTCMinutes()) + pad(d.getUTCSeconds()) + "Z";
+    var csv = kind === "csv", blob = new Blob([csv ? mxCsv() : mxJson()], { type: csv ? "text/csv" : "application/json" });
+    var url = URL.createObjectURL(blob), a = document.createElement("a");
+    a.href = url;
+    a.download = "bline-metrics-" + mx.view + "-" + stamp + (csv ? ".csv" : ".json");
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
+  }
   function wireMetrics() {
+    var b = $("mx-view-live");
+    if (b) { b.addEventListener("click", function () { mxSetView("live"); }); }
+    b = $("mx-view-hour");
+    if (b) { b.addEventListener("click", function () { mxSetView("hour"); }); }
+    b = $("mx-dl-csv");
+    if (b) { b.addEventListener("click", function () { mxDownload("csv"); }); }
+    b = $("mx-dl-json");
+    if (b) { b.addEventListener("click", function () { mxDownload("json"); }); }
     window.addEventListener("resize", function () {
       if (mx.resizeTimer) { clearTimeout(mx.resizeTimer); }
       mx.resizeTimer = setTimeout(function () { mx.resizeTimer = null; if (mxVisible() && mx.charts.length) { renderMetrics(); } }, 150);
@@ -2581,6 +2795,9 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     stopBench: stopBench,
     benchState: bench,
     renderMetrics: renderMetrics,
+    metricsCsv: mxCsv,
+    metricsJson: mxJson,
+    setMetricsView: mxSetView,
     refreshMetrics: refreshMetrics,
     ingestMetrics: mxIngest,
     metricsState: mx,

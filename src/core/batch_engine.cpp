@@ -29,10 +29,9 @@ int first_path_rows(const std::vector<int> &parents, int rows) {
   return n;
 }
 
-void merge(Histogram &to, const Histogram &from) {
-  for (int i = 0; i <= Histogram::kBounds; ++i) to.bucket[i] += from.bucket[i];
-  to.sum += from.sum;
-  to.count += from.count;
+template <class H>
+void merge(H &to, const H &from) {
+  merge_histogram(to, from);
 }
 
 // Prefill cost per call before the engine has its own samples: a fixed part and a part per row (ms).
@@ -403,6 +402,11 @@ Finish BatchEngine::emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev, bool 
   if (cfg_.lookup > 0) r.lk_hist.push_back(tok);
   if (kv_shared_ || pc_on_ || tiers_ > 1) r.out.push_back(tok);  // a preempted request re-prefills them; the parked history
   if (r.generated == 0) r.t_first = clock::now();
+  if (ev.n == 1) {  // this step's first token for the request (ev.n was bumped above): the gap since its previous step's is one inter-token sample
+    const auto t = clock::now();
+    if (r.generated > 0 && r.t_last != clock::time_point{}) itl_add_.observe(dsec(t - r.t_last).count());
+    r.t_last = t;
+  }
   ++r.generated;
   r.next = tok;
   // The reasoning block's own accounting (BatchConfig::thinking_budget): the model's tokens spend the budget, and the
@@ -1507,6 +1511,12 @@ void BatchEngine::retire(size_t i, Finish f) {
     std::lock_guard<std::mutex> lk(stats_mu_);
     stats_.finished_by[static_cast<int>(f)]++;
     stats_.e2e.observe(dsec(clock::now() - r.t_submit).count());
+    if (f != Finish::cancelled) {
+      stats_.prompt_len.observe(static_cast<double>(r.prompt_len));
+      stats_.generation_len.observe(static_cast<double>(r.generated));
+      if (r.generated > 1 && r.t_first != clock::time_point{} && r.t_last > r.t_first)
+        stats_.tpot.observe(dsec(r.t_last - r.t_first).count() / (r.generated - 1));
+    }
     if (f != Finish::cancelled) stats_.requests_finished++;
     stats_.running = static_cast<uint32_t>(active_.size() - 1);
   }
@@ -2615,7 +2625,7 @@ void BatchEngine::loop() {
       stats_.running = static_cast<uint32_t>(active_.size());
     }
 
-    Histogram ttft_add, prefill_add;
+    TtftHistogram ttft_add, prefill_add;
     uint64_t prompt_add = 0, gen_add = 0;
     bool burst_skip = false;  // a burst prefill call ran in step 3: no decode step this iteration (step 4)
     std::vector<std::pair<size_t, Finish>> done;  // (active index, reason), applied after the step
@@ -3296,6 +3306,8 @@ void BatchEngine::loop() {
       stats_.generation_tokens += gen_add;
       merge(stats_.ttft, ttft_add);
       merge(stats_.prefill_time, prefill_add);
+      merge(stats_.itl, itl_add_);
+      itl_add_ = ItlHistogram{};
     }
     if (!events_.empty() && sink_) sink_->on_events(events_.data(), events_.size());
 
