@@ -2995,7 +2995,9 @@ int main() {
       // c587: the opt-in test-time top-k with token_alpha (moe_topk_norm.hpp): the route's picks and weights against the host
       // reference (moe_route_row_ref, itself checked against Eq. 4 by test-moe-topk-host) in decode, the wide steps, two cards and
       // the prompt path (moe_rows), at 4 / 12 / 16 experts per token (norm_k = k_train 8) and 16 plain.
-      for (const auto &[r, nk] : {std::pair<int, int>{4, 8}, {12, 8}, {16, 8}, {16, 0}}) {
+      const int topk_cases[4][2] = {{4, 8}, {12, 8}, {16, 8}, {16, 0}};  // {experts per token, norm_k (k_train for token_alpha, else 0)}
+      for (const auto &tc : topk_cases) {
+        const int r = tc[0], nk = tc[1];
         Model v = q4;
         v.s.topk = r;
         v.s.norm_k = nk;
