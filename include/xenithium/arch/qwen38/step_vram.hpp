@@ -11,6 +11,8 @@
 #include <cstdio>
 #include <string>
 
+#include "xenithium/kernels/attention/qsa_ref.hpp"
+#include "xenithium/kernels/embed/ple_ref.hpp"
 #include "xenithium/kernels/rows.hpp"
 
 namespace xenithium::arch::qwen38 {
@@ -405,5 +407,55 @@ inline std::string format_step_vram_line(const StepVramBreakdown &cur, const Ste
                 cur.total_host / kMiB, dhost / kMiB, host_staged ? (pair_direct ? "topo(rc)" : "host") : "peer");
   return std::string(buf);
 }
+
+// The VRAM ONE more slot takes on ONE card, counted from the allocations (model.cpp "GDN" / "QSA" / "PLE" blocks, dflash.cpp
+// rings), for the launcher's plan and the load-time check of XEN_SLOTS_WIDE (17..32 slots on one or two cards). Not the
+// fitted 0.0525 GiB of the plan, which is a TP4 figure (c565 review: TP1 is about 0.085 GiB for the GDN state alone).
+struct SlotVramSpec {
+  int cards = 1;  // 1 or 2 (TP4 has its own fit)
+  int linear_layers = 30, qsa_layers = 10;
+  int gdn_nk = 16, gdn_nv = 32, gdn_dk = 128, gdn_dv = 128;  // the model's heads (split by cards)
+  int hidden = 2048, hc_streams = 4;                          // the PLE ring: kPleRing rows of hc x hidden (replicated)
+  int64_t context = 262144;
+  bool has_dflash = false;  // the pending logs hold 8 rows (kGdnMaxRows) instead of 4 (kGdnRows), and the drafter's rings exist
+  int dflash_layers = 5, dflash_kv_heads = 2, dflash_head_dim = 128, dflash_window = 2048;
+  int dflash_hidden = 2048, dflash_target_layers = 5, dflash_ctx_defer = 64;  // the deferred-context backlog: ctx_defer rows of fcols
+};
+
+struct SlotVramBreakdown {
+  size_t gdn_state = 0;     // S + both conv windows per linear layer
+  size_t gdn_pending = 0;   // both pending y logs + both a|b logs per linear layer
+  size_t qsa = 0;           // index-key ring per full layer + the slot's row of the page table
+  size_t ple = 0;           // the PLE conv ring
+  size_t dflash_ring = 0;   // K and V window ring per drafter layer
+  size_t dflash_backlog = 0;  // the deferred context rows
+  size_t total = 0;         // bytes per slot per card
+};
+
+inline SlotVramBreakdown compute_slot_vram(const SlotVramSpec &sp) {
+  constexpr size_t kGdnRows4 = 4, kGdnMaxRows8 = 8;  // kernels::kGdnRows / kGdnMaxRows (gdn.hpp is SYCL: not included here)
+  SlotVramBreakdown b;
+  const size_t C = static_cast<size_t>(std::max(1, sp.cards));
+  const size_t vh = static_cast<size_t>(sp.gdn_nv) / C, kh = static_cast<size_t>(sp.gdn_nk) / C;
+  const size_t val_w = vh * static_cast<size_t>(sp.gdn_dv), key_w = kh * static_cast<size_t>(sp.gdn_dk);
+  const size_t conv_ch = 2 * key_w + val_w, qkvz_n = conv_ch + val_w, ab_n = 2 * vh;
+  const size_t log_rows = sp.has_dflash ? kGdnMaxRows8 : kGdnRows4;
+  const size_t L = static_cast<size_t>(sp.linear_layers);
+  b.gdn_state = L * (vh * static_cast<size_t>(sp.gdn_dv) * static_cast<size_t>(sp.gdn_dk) * 4 + 2 * 3 * conv_ch * 2);
+  b.gdn_pending = L * 2 * (log_rows * qkvz_n * 4 + log_rows * ab_n * 4);
+  const int64_t cap = std::max<int64_t>(64, (sp.context + 63) / 64 * 64);
+  b.qsa = static_cast<size_t>(sp.qsa_layers) * static_cast<size_t>(kernels::kQsaRing) * kernels::kQsaIdxDim * 2 + static_cast<size_t>(cap / kernels::kQsaPage) * 4;
+  b.ple = static_cast<size_t>(kernels::kPleRing) * static_cast<size_t>(sp.hc_streams) * static_cast<size_t>(sp.hidden) * 2;
+  if (sp.has_dflash) {
+    const size_t ring = static_cast<size_t>((sp.dflash_window + 2 * kernels::kStepRows64 + 127) / 128 * 128);  // DFlash::ring_
+    const size_t hkv = static_cast<size_t>(sp.dflash_kv_heads) / C;
+    b.dflash_ring = static_cast<size_t>(sp.dflash_layers) * 2 * ring * hkv * static_cast<size_t>(sp.dflash_head_dim) * 2;
+    const size_t fcols = static_cast<size_t>(sp.dflash_target_layers) * static_cast<size_t>(sp.dflash_hidden) / C;
+    b.dflash_backlog = static_cast<size_t>(std::max(0, sp.dflash_ctx_defer)) * fcols * 2 + static_cast<size_t>(kernels::kSegRec) * 4;
+  }
+  b.total = b.gdn_state + b.gdn_pending + b.qsa + b.ple + b.dflash_ring + b.dflash_backlog;
+  return b;
+}
+
 
 }  // namespace xenithium::arch::qwen38

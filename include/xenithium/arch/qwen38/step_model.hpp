@@ -5,6 +5,8 @@
 #pragma once
 
 #include <algorithm>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "xenithium/arch/qwen38/model.hpp"
@@ -18,7 +20,10 @@ class StepModelAdapter final : public core::StepModel {
   int slots() const override { return m_.slots(); }
   int64_t capacity() const override { return m_.capacity(); }
   int64_t vocab() const override { return m_.config().vocab; }
-  int max_rows() const override { return step_rows_; }
+  int max_rows() const override {
+    check_wide_slots();
+    return step_rows_;
+  }
   // With 32-row steps (XEN_STEP_ROWS 32) a step of fewer than kRows32From sequences keeps the 16-row budget: its drafts
   // per sequence and layouts are the 16-row step's, so it runs the 16-row shape. With 64-row steps (XEN_STEP_ROWS 64,
   // the four-card default) a step of fewer than kRows64From sequences keeps the 32-row budget and its rule. With
@@ -57,6 +62,7 @@ class StepModelAdapter final : public core::StepModel {
                  : rows <= kernels::kStepRows32 ? kernels::kStepRows32
                  : rows <= kernels::kStepRows64 ? std::min(kernels::kStepRows64, cap)
                                                 : cap;
+    check_wide_slots();
   }
   int prefill_chunk() const override { return m_.prefill_chunk(); }
   void begin(int slot) override;
@@ -264,6 +270,13 @@ class StepModelAdapter final : public core::StepModel {
   bool dev_lp_ = true;
   bool rows_lp_ = true;
   bool kv_only_ = true;
+  // More than 16 slots exist only on one or two cards with XEN_SLOTS_WIDE (the Model refuses them otherwise). A 16-row step
+  // would run 16 of them and queue the rest: refused here, for the server's path and any probe that builds the adapter.
+  void check_wide_slots() const {
+    if (m_.cards() != 4 && m_.slots() > kernels::kStepRows16 && step_rows_ <= kernels::kStepRows16)
+      throw std::invalid_argument("qwen38: " + std::to_string(m_.slots()) + " slots need 32-row steps on " + std::to_string(m_.cards()) +
+                                  " card(s): --step-rows 32 (XEN_STEP_ROWS=32); a 16-row step runs 16 streams at most");
+  }
   int step_rows_ = kernels::kStepRows16;  // set_step_rows: XEN_STEP_ROWS, or the setup's default (serve.cpp)
   bool two_deep_ = false;
   // merge the two cards' records of row r (rec = [card][n][kLpRec]) into out

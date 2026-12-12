@@ -25,6 +25,12 @@ longer pauses every user. Everything else is opt-in or only for new setups: WSL2
 `XEN_WSL=1`), the installer installs what it installed before unless you pick another row, and the new presets are used
 only by name.
 
+- **Engine, opt-in: 17 to 32 slots on one or two cards (`XEN_SLOTS_WIDE=1`, off by default).** More total throughput with
+  many users, slower per user above 16 streams because drafting turns off. Needs `XEN_STEP_ROWS=32`; refused with a 16-row step,
+  and above 32. Measured (12 Dec, Arc Pro B70, rc9 against the flag): 2 cards 1,178 to 1,248 tok/s in all at 32 users (+5.9 %), 1
+  card 810 to 850 (+4.9 %), each user about half as fast. Each extra slot takes about 0.10 GiB per card on one card and 0.05 on two,
+  counted from the allocations in the launcher's plan and at load. With the variable unset nothing changes (it is read only
+  when `XEN_SLOTS` is above 16 on one or two cards). It is also a launcher setting ("17 to 32 slots on one or two cards"). Host tests: `q38-wins-host`, `launch`. Docs: `docs/server-env.md`, the cookbook.
 - **Engine: no pause for everyone while the spill index is written** (Tier-2 KV spill on: `--kv-spill-dir`,
   `XEN_KV_SPILL_DIR`, or the installer's copies, which turn it on). rc9 rewrote `<spill dir>/index.bin` after every
   Tier-2 save and waited for its `fsync` on the scheduler thread; with the disk busy that held every user for 1 to 9 s

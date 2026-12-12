@@ -65,13 +65,19 @@ inline constexpr int kSlotsMaxWideTp12 = kernels::kStepRows32;
 inline constexpr int slots_max_for(int cards, bool wide) {
   return cards == 4 ? kernels::kMaxSegs : wide ? kSlotsMaxWideTp12 : kSlotsMaxNarrow;
 }
+// Whether XEN_SLOTS_WIDE is on. The variable is read ONLY where it can matter (more than 16 slots on one or two cards),
+// so every other launch, including any value of the variable, goes the path it always went. `value` = the variable's
+// text (nullptr unset); strict 0 / 1 as parse_dec_flag (anything else throws, here only).
+inline bool slots_wide_on(int slots, int cards, const char *value) {
+  return cards != 4 && slots > kSlotsMaxNarrow && parse_dec_flag("XEN_SLOTS_WIDE", value);
+}
 // Empty string = fine; else why `slots` cannot run with `step_rows` (the resolved --step-rows, 16 when unset) on `cards`.
 inline std::string slots_problem(int slots, int cards, int step_rows, bool wide) {
   const int hi = slots_max_for(cards, wide);
   if (slots < 1 || slots > hi)
     return "slots 1.." + std::to_string(hi) + " on " + std::to_string(cards) + " card(s)" +
            (cards != 4 && !wide ? " (XEN_SLOTS_WIDE=1 allows up to 32 on one or two cards, with --step-rows 32)" : "");
-  if (cards != 4 && slots > kernels::kStepRows16 && step_rows < kernels::kStepRows32)
+  if (cards != 4 && slots > kernels::kStepRows16 && step_rows <= kernels::kStepRows16)
     return "more than 16 slots need 32-row steps on one or two cards: --step-rows 32 (XEN_STEP_ROWS=32); a 16-row step runs 16 streams at most";
   return "";
 }

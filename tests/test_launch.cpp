@@ -791,6 +791,21 @@ void test_validate(const std::string &root) {
     expect(errs_128("qwen38", "4").empty() && errs_128("qwen38", "2") == "XEN_STEP_ROWS;" && errs_128("qwen35", "4") == "XEN_STEP_ROWS;",
            "XEN_STEP_ROWS=128 accepted on qwen38 TP4, refused on qwen38 TP2 and qwen35");
   }
+  {  // XEN_SLOTS above 16 (c585): four cards as before; one or two cards only with XEN_SLOTS_WIDE=1, up to 32, and 32-row steps
+    auto issue = [&](const char *slots, const char *tp, const char *wide, const char *rows) {
+      Values w = defaults_of(cat);
+      w["XEN_SLOTS"] = slots, w["XEN_Q38_TP"] = tp, w["XEN_SLOTS_WIDE"] = wide, w["XEN_STEP_ROWS"] = rows;
+      std::string keys;
+      for (const auto &i : validate(cat, w, "qwen38", root))
+        if (i.error && (i.key == "XEN_SLOTS" || i.key == "XEN_STEP_ROWS" || i.key == "XEN_SLOTS_WIDE")) keys += i.key + ";";
+      return keys;
+    };
+    expect(issue("16", "2", "", "0").empty() && issue("16", "1", "", "0").empty() && issue("64", "4", "", "0").empty(), "slots: 16 on one or two cards and 64 on four cards need nothing, as before");
+    expect(issue("24", "2", "", "32") == "XEN_SLOTS;" && issue("24", "1", "0", "32") == "XEN_SLOTS;", "slots: 17 to 32 on one or two cards without XEN_SLOTS_WIDE=1 are an error, as before");
+    expect(issue("24", "2", "1", "32").empty() && issue("32", "1", "1", "32").empty(), "slots: 24 and 32 with XEN_SLOTS_WIDE=1 and XEN_STEP_ROWS 32 are fine");
+    expect(issue("24", "2", "1", "0") == "XEN_STEP_ROWS;" && issue("24", "2", "1", "16") == "XEN_STEP_ROWS;", "slots: 17 or more with XEN_SLOTS_WIDE=1 need XEN_STEP_ROWS 32");
+    expect(issue("33", "2", "1", "32") == "XEN_SLOTS;", "slots: 33 on one or two cards is an error even with XEN_SLOTS_WIDE=1");
+  }
   {  // XEN_HOT past the model's total: a warning (the load caps it), not an error
     Values v2 = defaults_of(cat);
     v2["XEN_HOT"] = "999999";
