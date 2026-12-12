@@ -30,6 +30,62 @@ sha256sum ~/models-src/Qwen4-35B-A3B-Dflash2/model.safetensors
 Then pass the folder to the server as `XEN_DRAFTER_MODEL` (the serve scripts take it as `DRAFTER=`; see
 [b70-cookbook.md](b70-cookbook.md), step 6). A later revision may work, but we have only measured this one.
 
+## DBlaze-FT: a drafter tuned for agent and tool work (optional)
+
+**Credit:** DBlaze-FT-Qwen4-35B-A3B is a retrain of RadixArk's Qwen4-35B-A3B-Dflash2 (Apache-2.0): the architecture and
+the starting weights are RadixArk's. The training prompts are NVIDIA's public datasets (Nemotron-Agentic-v1 and
+Nemotron-Post-Training-Dataset-v2, CC-BY-4.0 for almost all rows; a few rows carry other licences, listed on the model
+page). The model is Qwen's Qwen4-35B-A3B, served here as BottleCap's ThinkingCap checkpoint (int4). The engine is B-Line,
+our modified fork of Niluthon's Xenithium. The weights are on Hugging Face, **not in this repository**.
+
+| | |
+|---|---|
+| Model | DBlaze-FT-Qwen4-35B-A3B: the same DFlash 2 block drafter (5 layers, about 395M parameters, BF16) |
+| Link | <https://huggingface.co/nxtlvltech/DBlaze-FT-Qwen4-35B-A3B> |
+| Training | RadixArk's drafter retrained on our own model's answers to NVIDIA's public prompts, with `--drafter-feat-tap 1` |
+| Folder | Its `config.json` equals RadixArk's, so it is a drop-in for the drafter folder: nothing else changes |
+| Default | **RadixArk's drafter stays the default** (the catalog, the installer and the serve scripts); DBlaze-FT is opt-in |
+
+**When to use it.** Agent and tool-calling work: it gets more guesses accepted per step on agent transcripts and tool
+calls (+15 % and +17 % below). On chat, code and maths it is neutral: the same speed within the run-to-run spread.
+Replies are identical to RadixArk's drafter's in every comparison we ran (a drafter only proposes; the model decides).
+
+**Get it and use it.**
+
+```bash
+hf download nxtlvltech/DBlaze-FT-Qwen4-35B-A3B --local-dir ~/models-src/DBlaze-FT-Qwen4-35B-A3B   # about 0.8 GB, BF16
+CARDS=0,1 MODEL=~/models/qwen4-35b-a3b-w4 DRAFTER=~/models-src/DBlaze-FT-Qwen4-35B-A3B scripts/b70/serve-2card.sh
+```
+
+`DRAFTER=` is the same variable the serve scripts already take (it becomes `XEN_DRAFTER_MODEL`); on your own launch,
+set `XEN_DRAFTER_MODEL=~/models-src/DBlaze-FT-Qwen4-35B-A3B`. **`--drafter-feat-tap 1` is required**: it was trained on
+that tap, so give it the same features (we did not measure it with tap 0). `serve-1card.sh`, `serve-2card.sh` and `serve-smallcard.sh` pass
+it already. We have not pinned a revision yet; once the model page has one, this page will name it. Go back to RadixArk's
+drafter by pointing `DRAFTER=` at its folder.
+
+**Other engines are untested.** We only ran it in B-Line. Anything else must feed the drafter the same features
+(the input the next layer's attention reads, not the mean of the 4 streams); otherwise expect it to do no better than
+RadixArk's, or worse.
+
+**Measured** on 2 x Arc Pro B70, B-Line rc8 plus the spill fix, ThinkingCap int4, the same cards, run order RadixArk,
+DBlaze-FT, RadixArk again (the two RadixArk runs agree within a few percent; RadixArk's column is their mean). Decode
+speed, tok/s; every reply was the same text as with RadixArk's drafter (checked on 48 / 24 / 8 / 20 / 12 replies in the
+five replay sets):
+
+| Test | RadixArk | DBlaze-FT | Change |
+|---|---:|---:|---:|
+| Agentic transcripts replayed (thinking on, 48 replies) | 314 | 361 | **+15 %** |
+| Tool calls (within that replay) | 335 | 392 | **+17 %** |
+| Greedy, thinking off, short replies | 577 | 612 | +6 % |
+| Greedy, thinking on | 426 | 443 | +4 % |
+| Thinking off, code and maths | 501 | 508 | +1 % (within the spread) |
+| Chat, code, maths, prose replay, thinking on | 431 / 370 / 472 / 267 | 437 / 367 / 474 / 267 | no change |
+| `xenithium-bench`, temperature 1.0, thinking on (1 user, mixed prompts) | 181 / 180 | 180 | no change |
+
+The flat rows are real: where RadixArk's drafter already guesses well (chat, code, maths, prose, sampled text), the
+retrain does not add anything, and the code replay read about 1 % lower in one run. The gain is on agent and tool text.
+One box, one model, one run each way round; treat the sizes as indicative, the direction as measured.
+
 ## What we changed around it
 
 DFlash 2 itself was already in upstream Xenithium, which runs z-lab's DFlash 2 drafters for Qwen3.8. RadixArk's Qwen4

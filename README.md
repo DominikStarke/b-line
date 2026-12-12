@@ -15,6 +15,8 @@
 DFlash2 drafter is RadixArk's ([Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2); not
 included here; its page now lists Apache-2.0, checked 8 Dec 2026). Qwen4-35B-A3B is Qwen's (Apache-2.0). No weights are shipped.
 
+**Optional drafter for agent and tool work: DBlaze-FT** ([nxtlvltech/DBlaze-FT-Qwen4-35B-A3B](https://huggingface.co/nxtlvltech/DBlaze-FT-Qwen4-35B-A3B), weights on Hugging Face, none here). It is RadixArk's drafter retrained on our model's own answers to NVIDIA's public prompts (Nemotron-Agentic-v1 and Nemotron-Post-Training-Dataset-v2, CC-BY-4.0), served as ThinkingCap (BottleCap) int4. Same folder layout, same `config.json`: download it and set `DRAFTER=` (`XEN_DRAFTER_MODEL`); `--drafter-feat-tap 1` is required (the serve scripts pass it). On 2 x B70 it decodes 15 % faster on agent replays (314 to 361 tok/s) and 17 % on tool calls (335 to 392), 4-6 % on greedy short replies and thinking-on answers, and the same speed on chat, code, maths, prose and sampled benchmark text; replies are identical. RadixArk's drafter stays the default. Other engines are untested (they need the same feature tap). Table and steps: [docs/drafting.md](docs/drafting.md#dblaze-ft-a-drafter-tuned-for-agent-and-tool-work-optional).
+
 | | 2 cards | 1 card |
 |---|---:|---:|
 | 1 user, decode | 439-443 tok/s | 334 tok/s |
