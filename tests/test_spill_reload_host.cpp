@@ -20,6 +20,8 @@
 //   2. a soak with a shared pool small enough to preempt: multi-turn conversations over a common system prefix on 4 slots,
 //      3 Tier-2 records; every answer equals the reference, no request is cached past its prompt, the model never
 //      refuses a call (Stats::kv_state_retries 0), and preemptions + Tier-2 reloads both happen.
+//   3. index.bin is written on the flusher thread (c564), and a restarted engine finds it.
+//   4. an index write that fails is counted in the stats while every request is still answered.
 // No GPU, no checkpoint, no network.
 // Copyright 2026 nxtlvltech. Added for an unofficial Qwen4-35B-A3B / Arc Pro B70 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 #include <unistd.h>
@@ -35,6 +37,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "xenithium/core/batch_engine.hpp"
@@ -539,6 +542,34 @@ void test_index_offthread() {
   expect(xenithium::model::KvSpillIndex::foreign_fsyncs().load() == foreign0, "index: restart: still no foreign fsync");
 }
 
+// 4. An index write that fails is counted (Stats::spill_index_write_failures, /metrics
+// kv_spill_index_write_failures_total) while the engine keeps answering; the name of the index's tmp file is taken by a
+// folder, so every write fails (EISDIR, also as root).
+void test_index_write_failure() {
+  TmpDir dir;
+  const std::string blocker = dir.path + "/index.bin.tmp." + std::to_string(static_cast<long>(::getpid()));
+  std::filesystem::create_directory(blocker);
+  uint64_t fails = 0, saves = 0;
+  {
+    SpillModel fm(2, 4096, 0);
+    core::BatchEngine e(fm, cfg(dir.path, 3));
+    Collect sink;
+    e.start(&sink);
+    bool answered = true;
+    for (int i = 0; i < 6; ++i) {
+      const std::vector<int32_t> p = prompt_of(100, static_cast<int32_t>(i + 1), 31 + static_cast<uint32_t>(i));
+      answered = answered && run_one(e, sink, 40 + static_cast<uint64_t>(i), p, 10).toks == reference(p, 10);
+    }
+    expect(answered, "index write failure: every request is answered as the reference while the index cannot be written");
+    for (int i = 0; i < 200 && e.stats().spill_index_write_failures == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    fails = e.stats().spill_index_write_failures;
+    saves = e.stats().spill_saves;
+  }
+  expect(saves >= 3 && fails >= 1, "index write failure: counted in the engine's stats (" + std::to_string(fails) + " failed writes, " +
+                                       std::to_string(saves) + " saves)");
+  expect(!std::filesystem::exists(dir.path + "/index.bin"), "index write failure: no index.bin was written");
+}
+
 }  // namespace
 
 int main() {
@@ -546,6 +577,7 @@ int main() {
     test_shift(false);
     test_shift(true);
     test_index_offthread();
+    test_index_write_failure();
     bool covered = false;
     for (int attempt = 0; attempt < 3 && !covered; ++attempt) covered = test_soak(attempt);
     expect(covered, "soak: preemptions, Tier-2 reloads and the RAM prefix cache all happened in one run (up to 3 runs)");

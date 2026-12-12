@@ -38,6 +38,12 @@ only by name.
   to before it. After a crash (not a clean stop) the index can miss the saves of its last write: those conversations are
   read again from the start (never from another one's state), and their files stay in the folder until the size cap
   removes them.
+  - A write of the index that fails (a full disk, an I/O error, a quota) is no longer taken for a success: the last
+    whole index stays, the failure is logged (`index write failed (<step> <file>: <reason>)`, the first of a run of
+    failures, then at most once a minute, and `index written again` when a write works), counted in `/metrics`
+    `xenithium:kv_spill_index_write_failures_total`, and a failed write at shutdown says so instead of nothing. Host
+    gates: a missing folder, a temporary name that cannot be opened and a write that fails mid-file
+    (`kv-spill-async-host`); an engine that cannot write its index keeps answering and counts it (`spill-reload-host`).
 - **WSL2 mode** (new [docs/wsl.md](docs/wsl.md); credit: a Reddit r/IntelArc user's WSL2 report, an Arc Pro B60 24 GB
   under Windows 11 + WSL2 + Docker, Level Zero through `/dev/dxg`, no xe driver). Detected when `/dev/dxg` exists and the
   kernel is Microsoft's or no `xe` driver is loaded (`util/wsl.hpp`); `XEN_WSL` / `--wsl auto|on|off` overrides.

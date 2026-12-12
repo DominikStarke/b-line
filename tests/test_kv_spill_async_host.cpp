@@ -26,6 +26,8 @@
 //   pairs   : the cap keeps or evicts a KV image with its snapshot, and an image whose snapshot is gone never commits;
 //   reopen  : a store reopened on another directory, a writer started twice, an unfinished Out leaves no .tmp.
 //   index   : the record bound's victims are handed back so the engine drops their files.
+//   index writes: the flusher thread writes index.bin (c564); a write that fails (missing folder, a tmp name it cannot
+//             open, a full disk) is reported by flush(), counted, logged once per run of failures, and leaves the old file.
 // No GPU: the "device" buffers are host vectors, the queue is a memcpy. A directory under TMPDIR, removed at the end.
 // Copyright 2026 nxtlvltech. Added for an unofficial Qwen4-35B-A3B / Arc Pro B70 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 #include <dirent.h>
@@ -1434,6 +1436,127 @@ void test_index_flusher(const std::string &dir) {
   remove_tree(dir);
 }
 
+// Follow-up to c564: a failed index write is not taken for a success. It is logged (the first of a run, then once a
+// minute, and once when writes work again), counted in failures(), and flush() says so; the old index.bin stays whole.
+struct StderrToFile {  // stderr into a file for one scope, so a test can read the log lines
+  int saved = -1;
+  std::string path;
+  explicit StderrToFile(const std::string &p) : path(p) {
+    std::fflush(stderr);
+    const int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return;
+    saved = ::dup(2);
+    ::dup2(fd, 2);
+    ::close(fd);
+  }
+  ~StderrToFile() { restore(); }
+  void restore() {
+    if (saved < 0) return;
+    std::fflush(stderr);
+    ::dup2(saved, 2);
+    ::close(saved);
+    saved = -1;
+  }
+  int count(const std::string &needle) const {
+    std::ifstream in(path);
+    std::string line;
+    int n = 0;
+    while (std::getline(in, line))
+      if (line.find(needle) != std::string::npos) ++n;
+    return n;
+  }
+};
+
+void test_index_write_failures(const std::string &dir) {
+  ::mkdir(dir.c_str(), 0700);
+  const uint64_t tag = 248320;
+  {  // the folder is missing: open fails; once it exists the next save works
+    const std::string sub = dir + "/later", path = sub + "/index.bin";
+    StderrToFile cap(dir + "/stderr-1.txt");
+    sp::KvSpillIndexFlusher fl;
+    fl.start(path);
+    fl.save(make_index(2, 1).serialize_index(tag));
+    std::string why;
+    const bool ok1 = fl.flush(10.0, &why);
+    fl.save(make_index(2, 2).serialize_index(tag));
+    const bool ok2 = fl.flush(10.0);
+    const uint64_t f2 = fl.failures(), w2 = fl.writes();
+    ::mkdir(sub.c_str(), 0700);
+    fl.save(make_index(3, 3).serialize_index(tag));
+    const bool ok3 = fl.flush(10.0);
+    fl.stop(5.0);
+    cap.restore();
+    expect(!ok1 && why.find("open") != std::string::npos && why.find(std::strerror(ENOENT)) != std::string::npos,
+           "write failure: flush() reports a failed write, with the step and the reason (" + why + ")");
+    expect(!ok2 && f2 == 2 && w2 == 0, "write failure: two failed writes counted, none taken for a write (" + std::to_string(f2) + " failures, " +
+                                           std::to_string(w2) + " writes)");
+    sp::KvSpillIndex got;
+    expect(ok3 && got.load_index(path, tag) && got.size() == 3, "write failure: the next save after the folder appeared is written and loads");
+    expect(fl.failures() == 2, "write failure: the count is kept after stop()");
+    expect(cap.count("index write failed") == 1 && cap.count("2 failed write(s) in a row") == 1,
+           "write failure: one log line for the run of 2 failures, one when writes work again (" + std::to_string(cap.count("index write failed")) + ", " +
+               std::to_string(cap.count("in a row")) + ")");
+  }
+  {  // the tmp name is taken by a folder (EISDIR, also as root): the previous index stays whole and loads
+    const std::string path = dir + "/busy.bin";
+    expect(make_index(3, 4).save_index(path, tag), "write failure: seed index (3 records)");
+    const std::string tmp = path + ".tmp." + std::to_string(static_cast<long>(::getpid()));
+    ::mkdir(tmp.c_str(), 0700);
+    StderrToFile cap(dir + "/stderr-2.txt");
+    sp::KvSpillIndexFlusher fl;
+    fl.start(path);
+    fl.save(make_index(5, 5).serialize_index(tag));
+    std::string why;
+    const bool ok = fl.flush(10.0, &why);
+    fl.stop(5.0);
+    cap.restore();
+    sp::KvSpillIndex got;
+    expect(!ok && fl.failures() == 1 && got.load_index(path, tag) && got.size() == 3,
+           "write failure: a tmp file that cannot be opened leaves the previous index (3 records) whole (" + why + ")");
+    ::rmdir(tmp.c_str());
+  }
+  {  // a write that fails mid-file (RLIMIT_FSIZE stands in for a full disk): the old file stays, no tmp left behind
+    const std::string path = dir + "/full.bin";
+    expect(make_index(3, 6).save_index(path, tag), "write failure: seed index for the full-disk case (3 records)");
+    sp::KvSpillIndex big;
+    for (int i = 0; i < 8; ++i) {
+      sp::KvSpillIndex::Entry e;
+      e.hist.assign(4096, i);
+      e.pos = 4095;
+      e.kv_key = static_cast<uint64_t>(2 * i + 2);
+      e.kv_tokens = 4095;
+      e.snap_key = static_cast<uint64_t>(2 * i + 1);
+      e.bytes = 100;
+      big.add(e);
+    }
+    bool limited = false, ok = true;
+    std::string why;
+    uint64_t fails = 0;
+    {
+      FsizeLimit lim(16384);  // the image is about 128 KiB
+      limited = lim.on;
+      if (limited) {
+        StderrToFile cap(dir + "/stderr-3.txt");
+        sp::KvSpillIndexFlusher fl;
+        fl.start(path);
+        fl.save(big.serialize_index(tag));
+        ok = fl.flush(10.0, &why);
+        fails = fl.failures();
+        fl.stop(5.0);
+      }
+    }
+    if (!limited) {
+      std::printf("[SKIP] write failure: RLIMIT_FSIZE could not be set: the mid-file failure is not exercised\n");
+    } else {
+      sp::KvSpillIndex got;
+      const std::string tmp = path + ".tmp." + std::to_string(static_cast<long>(::getpid()));
+      expect(!ok && fails == 1 && why.find(std::strerror(EFBIG)) != std::string::npos && got.load_index(path, tag) && got.size() == 3 && ::access(tmp.c_str(), F_OK) != 0,
+             "write failure: a write that fails mid-file is reported (" + why + "), the previous index loads whole, no tmp is left");
+    }
+  }
+  remove_tree(dir);
+}
+
 }  // namespace
 
 int main() {
@@ -1457,6 +1580,7 @@ int main() {
     test_index_trim();
     test_index_persist(base + "/index.bin");
     test_index_flusher(base + "/fl");
+    test_index_write_failures(base + "/wf");
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
     ++g_failures;

@@ -1289,6 +1289,9 @@ struct Server::Impl final : core::EventSink {
     metric("xenithium:kv_spill_evictions_total", "counter", "Tier-2 spill records evicted by the byte cap.", static_cast<double>(st.spill_evictions));
     metric("xenithium:kv_spill_index_moved_total", "counter", "NVMe reloads whose record moved in the index between its choice and its reload (reloaded by its id).",
            static_cast<double>(st.spill_index_moved));
+    metric("xenithium:kv_spill_index_write_failures_total", "counter",
+           "Writes of the Tier-2 spill index (index.bin) that failed; the file keeps the last index written.",
+           static_cast<double>(st.spill_index_write_failures));
     metric("xenithium:thinking_cuts_total", "counter", "Reasoning blocks closed early by the thinking budget.", static_cast<double>(st.thinking_cuts));
     metric("xenithium:prefix_cache_snapshots", "gauge", "Sequence-state snapshots the prefix cache holds.", static_cast<double>(st.prefix_snapshots));
     metric("xenithium:prefix_cache_live_total", "counter", "Requests continued from a parked slot's live state.", static_cast<double>(st.prefix_live));

@@ -203,8 +203,10 @@ BatchEngine::~BatchEngine() {
     // 20 s of it the slot flush above): an index not written in time leaves the last whole one on disk.
     idx_flush_.save(spill_idx_.serialize_index(m_.spill_model_tag()));
     const double left = std::max(2.0, 28.0 - dsec(clock::now() - t0).count());
-    const bool idx_ok = idx_flush_.flush(std::min(left, 8.0));
-    if (!idx_ok) std::fprintf(stderr, "engine: Tier-2 KV spill index write did not finish in time; the previous index stays\n");
+    std::string idx_why;
+    const bool idx_ok = idx_flush_.flush(std::min(left, 8.0), &idx_why);
+    if (!idx_ok)
+      std::fprintf(stderr, "engine: Tier-2 KV spill index at shutdown: %s; index.bin keeps the last index written\n", idx_why.c_str());
     idx_flush_.stop(0.0);
     if (flushed > 0 || timed_out)
       std::fprintf(stderr, "engine: Tier-2 KV spill shutdown flush wrote %d slot(s) in %.1f s%s\n", flushed,
@@ -257,8 +259,13 @@ void BatchEngine::cancel(uint64_t id) {
 }
 
 Stats BatchEngine::stats() const {
-  std::lock_guard<std::mutex> lk(stats_mu_);
-  return stats_;
+  Stats s;
+  {
+    std::lock_guard<std::mutex> lk(stats_mu_);
+    s = stats_;
+  }
+  s.spill_index_write_failures = idx_flush_.failures();  // counted on the flusher thread
+  return s;
 }
 
 double BatchEngine::warm_up(const std::vector<std::vector<WarmRequest>> &waves) {

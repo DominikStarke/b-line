@@ -190,6 +190,8 @@ struct Stats {
   // Tier-2 reloads whose record had moved in the index between its choice and its reload (place's own evictions wrote
   // records first); before c558 the reload took whatever record then stood at the old place.
   uint64_t spill_index_moved = 0;
+  // Writes of the Tier-2 index (index.bin, on its own thread) that failed: the file kept the last index written.
+  uint64_t spill_index_write_failures = 0;
   // Request timing, from submit(): time in the queue, admission to the first token
   // (prefill), submit to the first token (TTFT), submit to the last event.
   Histogram queue_time, prefill_time, ttft, e2e;
