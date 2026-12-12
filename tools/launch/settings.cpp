@@ -570,6 +570,8 @@ const char *brief_of(std::string_view key) {
        "Takes (1): - decode and prompt reading speed (far fewer experts fit in VRAM), - KV pool.\n"
        "Note: each card count keeps its own settings in `models/<id>.tp<N>.env`. Changing this loads that file; `s` saves into it."},
       {"XEN_SLOTS_WIDE",
+       "More total throughput above 16 users; each user is slower.\n"
+       "\n"
        "Lets qwen38 on one or two cards run 17 to 32 slots (XEN_SLOTS); without it they stop at 16. Four cards take 64 either way.\n"
        "\n"
        "`empty`  off (the default): more than 16 slots on one or two cards are refused at start\n"
@@ -1721,9 +1723,8 @@ std::vector<Spec> schema() {
     s.scope = Scope::Qwen38;
     s.allow_empty = true;
   }
-  {  // the opt-in for 17..32 slots on one or two cards (the server reads it itself; not a start-server.sh setting: .diag)
+  {  // the opt-in for 17..32 slots on one or two cards: a normal setting (start-server.sh names it and passes it on), off by default
     auto &s = add("XEN_SLOTS_WIDE", "17 to 32 slots on one or two cards", cap, Kind::Bool);
-    s.diag = true;
     s.scope = Scope::Qwen38;
     s.allow_empty = true;
   }

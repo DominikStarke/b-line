@@ -791,6 +791,11 @@ void test_validate(const std::string &root) {
     expect(errs_128("qwen38", "4").empty() && errs_128("qwen38", "2") == "XEN_STEP_ROWS;" && errs_128("qwen35", "4") == "XEN_STEP_ROWS;",
            "XEN_STEP_ROWS=128 accepted on qwen38 TP4, refused on qwen38 TP2 and qwen35");
   }
+  {  // XEN_SLOTS_WIDE (c589): a normal setting of "Capacity & memory", not an environment switch; named by start-server.sh, off by default, one-line help first
+    const Spec *sw = cat.find("XEN_SLOTS_WIDE");
+    expect(sw && sw->known && !sw->diag && sw->in_script && sw->in_docs && sw->def.empty() && sw->group == "Capacity & memory", "XEN_SLOTS_WIDE: a normal setting (not diag), read by start-server.sh, documented, off by default");
+    expect(sw && sw->brief.rfind("More total throughput above 16 users; each user is slower.", 0) == 0, "XEN_SLOTS_WIDE: the help opens with the one line");
+  }
   {  // XEN_SLOTS above 16 (c585): four cards as before; one or two cards only with XEN_SLOTS_WIDE=1, up to 32, and 32-row steps
     auto issue = [&](const char *slots, const char *tp, const char *wide, const char *rows) {
       Values w = defaults_of(cat);

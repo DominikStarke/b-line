@@ -180,6 +180,9 @@ XEN_HOST=${XEN_HOST:-127.0.0.1}
 XEN_PORT=${XEN_PORT:-8000}
 XEN_SERVED_NAME=${XEN_SERVED_NAME:-xenithium}
 XEN_SLOTS=${XEN_SLOTS:-4}
+# opt-in, qwen38 on one or two cards: 17 to 32 slots (the server reads it from its environment; empty = off)
+XEN_SLOTS_WIDE=${XEN_SLOTS_WIDE:-}
+export XEN_SLOTS_WIDE
 XEN_CONTEXT=${XEN_CONTEXT:-262144}
 XEN_KV_POOL_TOKENS=${XEN_KV_POOL_TOKENS:-auto}
 XEN_KV=${XEN_KV:-int8}
