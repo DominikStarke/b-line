@@ -109,6 +109,13 @@ struct Config {
   // A streaming response silent this long (a long prefill, a queue wait) gets an SSE comment line
   // (": keep-alive") so a client with a read timeout keeps waiting; 0 = never.
   int sse_keepalive_ms = 5000;
+  // WSL2 idle keep-alive (util/wsl.hpp, docs/wsl.md): after this many ms with no request running, waiting or being
+  // prepared, the server submits a request of its own to the engine (a fixed short prompt, greedy, 1 token, never seen
+  // by a client) and compares its answer with the first one; a different answer is logged as a loud warning (the card's
+  // memory came back wrong after Windows paged it out) and counted in /metrics. 0 = off (the default; the server's
+  // main sets --wsl-keepalive-s x 1000, 30 s in WSL2 mode).
+  int idle_touch_ms = 0;
+  bool wsl = false;  // WSL2 mode is on (the warnings name it and docs/wsl.md)
   std::string cors_origin = "*";  // Access-Control-Allow-Origin; empty = no CORS headers
   // non-empty = every /v1/* route needs "Authorization: Bearer <api_key>" (401 otherwise); /health, /ping, /version and
   // /metrics stay open, as in vLLM. Empty = no auth (the old behaviour).

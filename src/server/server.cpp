@@ -41,6 +41,7 @@
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/host_mem.hpp"
 #include "xenithium/util/json.hpp"
+#include "xenithium/util/wsl.hpp"
 
 namespace xenithium::server {
 
@@ -330,6 +331,10 @@ struct Server::Impl final : core::EventSink {
     text::Detokenizer detok;
     text::StopMatcher stop;
     RepetitionDetector rep;  // c171: the n-gram repetition stop (off unless the request or --repetition-detection asks)
+    // the garbage-reply guard (util/wsl.hpp): the current run of one token id, and whether this choice was reported
+    int32_t run_tok = -1, run_checked = -1;
+    int run_len = 0;
+    bool garbage_said = false;
     std::unique_ptr<text::OutputParser> parser;
     // Accumulators.
     std::string text, reasoning, content;
@@ -438,6 +443,15 @@ struct Server::Impl final : core::EventSink {
   uint64_t next_id = 0;
   std::atomic<uint64_t> rejected{0};  // 429s: the queue was full
 
+  // WSL2 idle keep-alive (Config::idle_touch_ms) and the garbage-reply guard (util/wsl.hpp). Loop thread only, but for
+  // the counters /metrics reads.
+  std::chrono::steady_clock::time_point last_busy = std::chrono::steady_clock::now();  // the last loop pass with work
+  uint64_t touch_id = 0;  // the keep-alive request in flight (0 = none)
+  int32_t touch_tok = -1;  // its answer so far
+  int32_t touch_ref = -1;  // the first keep-alive's answer: every later one must match it
+  std::vector<int32_t> touch_prompt;  // a fixed prompt: a healthy card answers it the same way every time (greedy)
+  std::atomic<uint64_t> touches{0}, touch_mismatches{0}, touch_failures{0}, garbage_replies{0};
+
   std::string fingerprint;
 
   // Prepare threads: jobs in under prep_mu, results back under ev_mu with the engine's wake-up.
@@ -457,6 +471,7 @@ struct Server::Impl final : core::EventSink {
     think_end = tok.token_id("</think>");
     im_start = tok.token_id("<|im_start|>");
     if (im_start < 0) im_start = tok.token_id("<|assistant|>");  // role-marker templates (flint): the generation prompt's header
+    if (cfg.idle_touch_ms > 0) touch_prompt = tok.encode("The capital of France is");
   }
 
   // Structured output: the vocabulary trie is built on first use; compiled grammars are
@@ -657,6 +672,7 @@ struct Server::Impl final : core::EventSink {
       dirty.clear();
       if (cfg.idle_timeout_s > 0) sweep_idle();
       if (cfg.sse_keepalive_ms > 0) sweep_keepalive();
+      if (cfg.idle_touch_ms > 0) sweep_idle_touch();
       for (Conn* c : graveyard) delete c;
       graveyard.clear();
       live.store(gens.size(), std::memory_order_relaxed);
@@ -769,9 +785,75 @@ struct Server::Impl final : core::EventSink {
     }
   }
 
-  // The loop wakes at least once a second (sooner only when the keep-alive interval is under a second).
+  // The loop wakes at least once a second (sooner only when the keep-alive or idle-touch interval is under a second).
   int loop_timeout_ms() const {
-    return cfg.sse_keepalive_ms > 0 && cfg.sse_keepalive_ms < 1000 ? cfg.sse_keepalive_ms : 1000;
+    int ms = cfg.sse_keepalive_ms > 0 && cfg.sse_keepalive_ms < 1000 ? cfg.sse_keepalive_ms : 1000;
+    if (cfg.idle_touch_ms > 0 && cfg.idle_touch_ms < ms) ms = cfg.idle_touch_ms;
+    return ms;
+  }
+
+  // WSL2 idle keep-alive (Config::idle_touch_ms): Windows pages an idle card's memory out after a few minutes and the
+  // replies after it are garbage until a restart (a Reddit r/IntelArc user's WSL2 report; a 1-token request every 45 s
+  // kept it from happening). With nothing running, waiting or being prepared for idle_touch_ms, the server submits one
+  // greedy 1-token request of its own (a fixed prompt; no client sees it). Its answer is compared with the first one:
+  // a healthy card gives the same token every time, so a different one means the memory came back wrong.
+  void sweep_idle_touch() {
+    const auto now = std::chrono::steady_clock::now();
+    if (!gens.empty()) {
+      last_busy = now;
+      return;
+    }
+    for (Conn* c : conns)
+      if (c->preparing) {
+        last_busy = now;
+        return;
+      }
+    if (touch_id != 0 || touch_prompt.empty() || now - last_busy < std::chrono::milliseconds(cfg.idle_touch_ms)) return;
+    if (!engine.ready()) return;
+    core::SamplingParams sp;
+    sp.temperature = 0.0f;
+    sp.max_tokens = 1;
+    sp.ignore_eos = true;  // always one token to compare
+    sp.thinking_budget = -1;
+    touch_id = ++next_id;
+    touch_tok = -1;
+    engine.submit(touch_id, touch_prompt, sp);
+  }
+
+  void on_touch_event(const core::Event& ev) {
+    if (touch_tok < 0 && ev.n > 0) touch_tok = ev.tokens[0];
+    if (ev.finish == core::Finish::none) return;
+    touch_id = 0;
+    last_busy = std::chrono::steady_clock::now();
+    touches.fetch_add(1, std::memory_order_relaxed);
+    if (ev.finish != core::Finish::stop && ev.finish != core::Finish::length) {
+      touch_failures.fetch_add(1, std::memory_order_relaxed);
+      std::fprintf(stderr, "server: idle keep-alive request ended %s%s%s\n", core::finish_name(ev.finish), ev.error.empty() ? "" : ": ", ev.error.c_str());
+      return;
+    }
+    if (touch_tok < 0) return;
+    auto piece = [this](int32_t t) {
+      std::string p;
+      tok.decode_piece(t, p, false);
+      std::string q;
+      json::write_string(p, q);
+      return q;
+    };
+    if (touch_ref < 0) {
+      touch_ref = touch_tok;
+      std::fprintf(stderr, "server: idle keep-alive: first check answered token %d %s; every later check must give the same\n", touch_ref,
+                   piece(touch_ref).c_str());
+    } else if (touch_tok != touch_ref) {
+      touch_mismatches.fetch_add(1, std::memory_order_relaxed);
+      std::fprintf(stderr,
+                   "server: WARNING ========================================================================\n"
+                   "server: WARNING the idle keep-alive's check answered token %d %s, not %d %s as before.\n"
+                   "server: WARNING The card's memory looks wrong%s. Replies may be garbage (\"!!!!!\") until the\n"
+                   "server: WARNING server restarts: restart it (docs/wsl.md).\n"
+                   "server: WARNING ========================================================================\n",
+                   touch_tok, piece(touch_tok).c_str(), touch_ref, piece(touch_ref).c_str(),
+                   cfg.wsl ? " (WSL2: Windows paged it out while idle and it came back wrong)" : "");
+    }
   }
 
   // A streaming response that has sent nothing for `sse_keepalive_ms` (the prompt is still being
@@ -1272,6 +1354,16 @@ struct Server::Impl final : core::EventSink {
     metric("xenithium:request_slots", "gauge", "Requests the engine runs at once (0 = unlimited).", st.slots);
     metric("xenithium:requests_rejected_total", "counter", "Requests refused with 429 because the queue was full.",
            static_cast<double>(rejected.load(std::memory_order_relaxed)));
+    metric("xenithium:garbage_replies_total", "counter", "Replies with one punctuation token 32 times in a row (memory that came back wrong; docs/wsl.md).",
+           static_cast<double>(garbage_replies.load(std::memory_order_relaxed)));
+    if (cfg.idle_touch_ms > 0) {  // the WSL2 idle keep-alive
+      metric("xenithium:idle_keepalive_total", "counter", "Idle keep-alive requests the server sent itself (WSL2 mode).",
+             static_cast<double>(touches.load(std::memory_order_relaxed)));
+      metric("xenithium:idle_keepalive_mismatches_total", "counter", "Idle keep-alive checks whose answer differed from the first one (docs/wsl.md).",
+             static_cast<double>(touch_mismatches.load(std::memory_order_relaxed)));
+      metric("xenithium:idle_keepalive_failures_total", "counter", "Idle keep-alive requests that ended in an error.",
+             static_cast<double>(touch_failures.load(std::memory_order_relaxed)));
+    }
     {  // every request's last event by reason (queue cancels and queue-deadline expiries included)
       const char* name = "xenithium:requests_ended_total";
       s += "# HELP ";
@@ -2381,6 +2473,10 @@ struct Server::Impl final : core::EventSink {
 
   // The engine's event for one choice: build its chunks / accumulate its text.
   void on_engine_event(const core::Event& ev) {
+    if (touch_id != 0 && ev.id == touch_id) {
+      on_touch_event(ev);
+      return;
+    }
     auto sit = slots.find(ev.id);
     if (sit == slots.end()) return;
     Gen* gp = sit->second.first;
@@ -2411,6 +2507,26 @@ struct Server::Impl final : core::EventSink {
     }
     int n_emit = ev.n;
     int n_text = ev.n - (ev.stop_token ? 1 : 0);
+    // the garbage-reply guard (util/wsl.hpp): one punctuation token kGarbageRunTokens times in a row is what memory that
+    // came back wrong produces (WSL2 after an idle page-out: "!!!!!"); logged loudly once per choice, counted in /metrics
+    for (int i = 0; i < n_text; ++i) {
+      if (ev.tokens[i] == ch.run_tok) ++ch.run_len;
+      else ch.run_tok = ev.tokens[i], ch.run_len = 1;
+    }
+    if (!ch.garbage_said && ch.run_len >= util::kGarbageRunTokens && ch.run_checked != ch.run_tok) {
+      ch.run_checked = ch.run_tok;  // a run of a word token is decoded once, not every step
+      std::string p;
+      tok.decode_piece(ch.run_tok, p, false);
+      if (util::punctuation_only(p)) {
+        ch.garbage_said = true;
+        garbage_replies.fetch_add(1, std::memory_order_relaxed);
+        std::string q;
+        json::write_string(p, q);
+        std::fprintf(stderr, "server: WARNING: a reply is %d x token %d %s in a row: garbage output%s; if replies keep looking like this, restart "
+                             "the server (docs/wsl.md, docs/troubleshooting.md)\n",
+                     ch.run_len, ch.run_tok, q.c_str(), cfg.wsl ? " (WSL2: the card's memory may have been paged out while idle)" : "");
+      }
+    }
     // c171: the n-gram repetition stop (vLLM B70-0010) sees every generated token, reasoning included; the step that
     // completes the pattern ends the choice at the triggering token (post-trigger tokens in a multi-token speculative
     // event — including a final stop/length event when repetition fired earlier in the batch — are dropped from text,

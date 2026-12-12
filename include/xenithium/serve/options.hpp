@@ -244,6 +244,14 @@ struct Options {
   int sse_keepalive_ms = 5000;
   std::string cors_origin = "*";
   double log_interval_s = 10;
+  // ---- WSL2 mode (util/wsl.hpp, docs/wsl.md) ----
+  // auto (detect: /dev/dxg with no xe driver or a Microsoft kernel) | on | off (--wsl / XEN_WSL). The server passes the
+  // answer on to the rest of the process as XEN_WSL, so the memory estimate (l0::vram_state) follows it.
+  std::string wsl = "auto";
+  // Seconds without a request after which the server sends itself a 1-token request (a WSL2 keep-alive: Windows pages an
+  // idle card's memory out and replies come back as garbage); -1 = the default (30 in WSL2 mode, off elsewhere),
+  // 0 = off (--wsl-keepalive-s / XEN_WSL_KEEPALIVE_S).
+  int wsl_keepalive_s = -1;
 };
 
 // ServeOptions:draft_depths parsed ("" = none; false on a bad list: not 0..15 integers, more than 16)

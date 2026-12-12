@@ -126,6 +126,12 @@
 //   upload accumulates): -1 = no limit, for a reverse proxy that caps instead; 0 is refused
 // --queue-timeout S [0] --idle-timeout S [300] --sse-keepalive-ms MS [5000]
 // --cors-origin O [*] --log-interval S [10]
+// --wsl auto|on|off [auto] WSL2 mode (docs/wsl.md; XEN_WSL): auto = on when /dev/dxg is there and the kernel is
+//   Microsoft's or no xe driver is loaded. In the mode the free-VRAM budget is an estimate from Level Zero's total
+//   (sysman reads none there; XEN_WSL_VRAM_MARGIN_GIB [1.0]) and the idle keep-alive below is on.
+// --wsl-keepalive-s S [-1] after S seconds without a request the server sends itself a 1-token greedy request and
+//   compares its answer with the first one (a loud warning when it changes: the card's memory came back wrong after a
+//   Windows page-out); -1 = 30 in WSL2 mode, off elsewhere; 0 = off (XEN_WSL_KEEPALIVE_S)
 // --stub-step-ms MS [2] --stub-tokens-per-step N [1] (stub only)
 //
 // The dense Qwen3.8-27B (arch qwen35) serves --slots sequences with its checkpoint's own MTP layer:
@@ -274,6 +280,7 @@
 #include "xenithium/rt/launch_profile.hpp"
 #include "xenithium/util/cards.hpp"
 #include "xenithium/util/env.hpp"
+#include "xenithium/util/wsl.hpp"
 
 namespace xenithium::server_cli {
 
@@ -445,6 +452,8 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       {"--sample-threads", "N", i32(o.sample_threads)},
       {"--max-queue", "N", i32(o.max_queue)},
       {"--max-body-bytes", "N", i64(o.max_body_bytes)},
+      {"--wsl", "auto|on|off", str(o.wsl)},
+      {"--wsl-keepalive-s", "S", i32(o.wsl_keepalive_s)},
       {"--queue-policy", "fifo|sjf", str(o.queue_policy)},
       {"--queue-aging", "S", f64(o.queue_aging_s)},
       {"--queue-timeout", "S", f64(o.queue_timeout_s)},
@@ -628,6 +637,9 @@ int validate(const serve::Options &o) {
     return bad("--video-max-pixels takes 65,536..268,435,456 pixels, --video-fps 0 < F <= 30");
   if (o.sample_threads < 1 || o.sample_threads > 256)
     return bad("--sample-threads takes 1..256 threads");
+  if (!util::wsl_setting_valid(o.wsl)) return bad("--wsl takes auto, on (1) or off (0) (XEN_WSL the same)");
+  if (o.wsl_keepalive_s < -1 || o.wsl_keepalive_s > 3600)
+    return bad("--wsl-keepalive-s takes 0 (off) or 1..3600 seconds (XEN_WSL_KEEPALIVE_S the same)");
   return -1;
 }
 
@@ -794,6 +806,15 @@ int parse(int argc, char **argv, serve::Options &o) {
   // accepts a network bind for every launch); the flag on the command line sets it too. As every XEN_ switch, "0"
   // and the empty value leave it off (util::env_value).
   if (util::env_value("XEN_ALLOW_INSECURE_BIND")) allow_insecure = true;
+  // WSL2 mode (docs/wsl.md): XEN_WSL / XEN_WSL_KEEPALIVE_S name the same settings when the flags were not given. Raw
+  // getenv: "0" is a value here (off), not unset. A bad keep-alive value is refused by validate() (-2 is out of range).
+  if (!given("--wsl"))
+    if (const char *v = std::getenv("XEN_WSL"); v && v[0] != '\0') o.wsl = v;
+  if (!given("--wsl-keepalive-s"))
+    if (const char *v = std::getenv("XEN_WSL_KEEPALIVE_S"); v && v[0] != '\0') {
+      const int x = parse_env_int(v);
+      o.wsl_keepalive_s = x < 0 ? -2 : x;
+    }
   if (const int rc = validate(o); rc != -1) return rc;
   // The bind guard (issue #9): a listen socket other machines can reach serves the API to them, and with no key that
   // is an open inference endpoint on the network. --plan prints the load's plan and exits without opening one, so a

@@ -5,8 +5,12 @@
 
 #include "xenithium/rt/card.hpp"
 #include "xenithium/rt/kernel_guard.hpp"
+#include "xenithium/util/wsl.hpp"
 
 #include <mutex>
+#include <set>
+#include <unordered_map>
+#include <utility>
 
 #include <algorithm>
 #include <chrono>
@@ -101,6 +105,7 @@ DeviceInfo Loader::info(size_t i) const {
   check(zeDeviceGetProperties(device(i), &props), "zeDeviceGetProperties");
 
   DeviceInfo out;
+  out.handle = device(i);
   out.name = trim(props.name);
   out.vendor_id = props.vendorId;
   out.device_id = props.deviceId;
@@ -235,6 +240,27 @@ Uncompressed uncompressed_policy() {
   return policy;
 }
 
+namespace {
+// The device memory each device holds through Context::alloc (device_bytes_in_use): the WSL2 estimate's "used".
+// Allocations are made at load and rarely after, so a mutex and a map cost nothing that matters.
+struct DeviceUse {
+  std::mutex mu;
+  std::unordered_map<const void *, std::pair<ze_device_handle_t, uint64_t>> live;  // pointer -> (device, bytes)
+  std::unordered_map<ze_device_handle_t, uint64_t> bytes;  // device -> bytes held
+};
+DeviceUse &device_use() {
+  static DeviceUse u;
+  return u;
+}
+}  // namespace
+
+uint64_t device_bytes_in_use(ze_device_handle_t device) {
+  DeviceUse &u = device_use();
+  std::lock_guard<std::mutex> lk(u.mu);
+  const auto it = u.bytes.find(device);
+  return it == u.bytes.end() ? 0 : it->second;
+}
+
 void *Context::alloc(size_t bytes, MemKind kind, ze_device_handle_t device) const {
   ze_device_mem_alloc_desc_t device_desc{};
   device_desc.stype = ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC;
@@ -271,11 +297,27 @@ void *Context::alloc(size_t bytes, MemKind kind, ze_device_handle_t device) cons
   }
   check(rc, "zeMemAlloc");
   if (!ptr) throw std::runtime_error("level zero: zeMemAlloc returned null");
+  if (device && (kind == MemKind::Device || kind == MemKind::DevicePeer || kind == MemKind::Shared)) {
+    DeviceUse &u = device_use();
+    std::lock_guard<std::mutex> lk(u.mu);
+    u.live[ptr] = {device, static_cast<uint64_t>(bytes)};
+    u.bytes[device] += bytes;
+  }
   return ptr;
 }
 
 void Context::free(void *ptr) const {
-  if (ptr) check(zeMemFree(ctx_, ptr), "zeMemFree");
+  if (!ptr) return;
+  {
+    DeviceUse &u = device_use();
+    std::lock_guard<std::mutex> lk(u.mu);
+    if (const auto it = u.live.find(ptr); it != u.live.end()) {
+      uint64_t &held = u.bytes[it->second.first];
+      held -= std::min(held, it->second.second);
+      u.live.erase(it);
+    }
+  }
+  check(zeMemFree(ctx_, ptr), "zeMemFree");
 }
 
 uint64_t Context::alloc_size(void *ptr, ze_memory_type_t *type) const {
@@ -450,14 +492,48 @@ QueueFamily query_queue_families(ze_device_handle_t dev) {
   return fam;
 }
 
+namespace {
+// WSL2 mode (util/wsl.hpp): the estimate sysman cannot give there. Logged once per device (its first reading), so the
+// load shows what it budgeted from.
+VramState wsl_vram_state(const DeviceInfo &card) {
+  VramState out;
+  if (!util::wsl_mode() || card.vram_bytes == 0) return out;
+  const util::CardMatch m = util::identify_card(card.device_id, card.name, 0, card.vram_bytes);
+  const uint64_t used = device_bytes_in_use(card.handle);
+  const double margin = util::wsl_margin_gib();
+  const util::WslVram e = util::wsl_vram_estimate(card.vram_bytes, m.spec, used, margin);
+  out.ok = out.estimated = true;
+  out.size = e.size;
+  out.free = e.free;
+  if (const uint64_t cut = rt::vram_cut(card, out.size); cut) {  // XEN_EMU_CARD / XEN_VRAM_CAP_GIB, as for sysman's figures
+    out.size = out.size > cut ? out.size - cut : 0;
+    out.free = out.free > cut ? out.free - cut : 0;
+  }
+  static std::mutex mu;
+  static std::set<const void *> said;
+  std::lock_guard<std::mutex> lk(mu);
+  if (said.insert(card.handle).second) {
+    constexpr double G = 1073741824.0;
+    char cut_note[96] = "";
+    if (e.capped) std::snprintf(cut_note, sizeof cut_note, " (it reported %.2f GiB: cut to the card table's figure)", static_cast<double>(card.vram_bytes) / G);
+    std::fprintf(stderr,
+                 "l0: WSL2 mode: sysman reads no free memory here; %s budgets from Level Zero's total %.2f GiB%s, less %.2f GiB this process "
+                 "holds and a %.2f GiB margin (XEN_WSL_VRAM_MARGIN_GIB): %.2f GiB free now (an estimate; docs/wsl.md)\n",
+                 card.name.c_str(), static_cast<double>(e.size) / G, cut_note, static_cast<double>(used) / G, margin,
+                 static_cast<double>(out.free) / G);
+  }
+  return out;
+}
+}  // namespace
+
 VramState vram_state(const DeviceInfo &card) {
   VramState out;
   static std::once_flag once;
   static bool sysman = false;
   std::call_once(once, [] { sysman = zesInit(0) == ZE_RESULT_SUCCESS; });
-  if (!sysman || !card.has_pci) return out;
+  if (!sysman || !card.has_pci) return wsl_vram_state(card);
   uint32_t nd = 0;
-  if (zesDriverGet(&nd, nullptr) != ZE_RESULT_SUCCESS) return out;
+  if (zesDriverGet(&nd, nullptr) != ZE_RESULT_SUCCESS) return wsl_vram_state(card);
   std::vector<zes_driver_handle_t> drivers(nd);
   zesDriverGet(&nd, drivers.data());
   for (auto drv : drivers) {
@@ -493,10 +569,10 @@ VramState vram_state(const DeviceInfo &card) {
         out.size = out.size > cut ? out.size - cut : 0;
         out.free = out.free > cut ? out.free - cut : 0;
       }
-      return out;
+      return out.ok ? out : wsl_vram_state(card);  // sysman knows the device but reads no state (WSL2)
     }
   }
-  return out;
+  return wsl_vram_state(card);  // sysman does not list the device
 }
 
 }  // namespace xenithium:l0
