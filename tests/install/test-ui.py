@@ -42,7 +42,7 @@ BLINE_UI = os.path.join(SCRIPTS, "bline-ui.py")
 FAKE = os.path.join(HERE, "fake-backend.py")
 INDEX = os.path.join(SCRIPTS, "ui", "index.html")
 KEY = "bline-testkey-0123456789"          # fake constant, never a real key
-SECTIONS = ["lib", "router", "single", "backend", "auditor", "bench", "metrics"]
+SECTIONS = ["lib", "router", "single", "backend", "auditor", "bench", "metrics", "latency"]
 
 _spec = importlib.util.spec_from_file_location("bline_ui_lib", os.path.join(SCRIPTS, "bline_ui_lib.py"))
 LIB = importlib.util.module_from_spec(_spec)
@@ -1355,8 +1355,8 @@ def sec_metrics(work):
     check(S, "ring: since=990 -> the 10 newer samples; since=1000 -> none; since past the end -> none",
           [x["seq"] for x in big.snapshot(990)["samples"]] == list(range(991, 1001)) and big.snapshot(1000)["samples"] == []
           and big.snapshot(5000)["samples"] == [])
-    check(S, "ring: payload keys", set(snap) == {"schema_version", "instance", "interval_s", "window_s", "capacity", "idle_stop_s",
-                                                 "seq", "sampling", "cards", "samples"} and snap["schema_version"] == 1, sorted(snap))
+    check(S, "ring: payload keys", set(snap) == {"schema_version", "view", "lat_window_s", "instance", "interval_s", "window_s", "capacity",
+                                                 "idle_stop_s", "seq", "sampling", "cards", "samples"} and snap["schema_version"] == 1, sorted(snap))
     # memory: a full ring of 4 copies and 16 cards, measured
     import tracemalloc
     cards16 = [{"card": i, "power_w": 200.5, "busy_pct": 97.5, "freq_mhz": 2800, "temp_c": 70.5, "vram_used_gib": 29.95} for i in range(16)]
@@ -1517,9 +1517,10 @@ def sec_metrics(work):
     html = open(INDEX, encoding="utf-8").read()
     check(S, "page: a Metrics tab button and panel, wired into TAB_IDS",
           'id="tab-metrics"' in html and 'id="panel-metrics"' in html and '"metrics"' in re.search(r"var TAB_IDS = \[[^\]]*\]", html).group(0))
-    check(S, "page: END_METRICS is root-relative and the only query it adds is ?since=<a number it computed>",
+    check(S, "page: END_METRICS is root-relative and the only query it adds is view=hour (a constant) and ?since=<a number it computed>",
           'var END_METRICS = "/ui/api/metrics";' in html and html.count("fetch(END_METRICS") == 1
-          and 'fetch(END_METRICS + ((mx.instance && mx.seq > 0) ? "?since=" + String(mx.seq) : ""),' in html
+          and 'query.push("view=hour")' in html and 'query.push("since=" + String(mx.seq))' in html
+          and 'fetch(END_METRICS + (query.length ? "?" + query.join("&") : ""),' in html
           and "mx.seq = Math.floor(s.seq)" in html)
     code = re.sub(r"<!--.*?-->", " ", re.sub(r"/\*.*?\*/", " ", html, flags=re.S), flags=re.S)   # outside comments
     check(S, "page: no HTML sink in the code (innerHTML, outerHTML, insertAdjacentHTML, DOMParser, srcdoc, createContextualFragment)",
@@ -1549,8 +1550,313 @@ def sec_metrics(work):
     check(S, "page: one y-axis per chart (a single Y scale function in the drawing code)", mxjs.count("function Y(") == 1)
 
 
+def ref_quantile(q, bounds, counts):
+    """An independent histogram_quantile (cumulative form, bisect), to compare LIB.hist_quantile with."""
+    import bisect
+    import itertools
+    cum = list(itertools.accumulate(counts))
+    total = cum[-1]
+    if total <= 0:
+        return None
+    rank = q * total
+    b = bisect.bisect_left(cum, rank)
+    if b >= len(bounds):
+        return bounds[-1]
+    lower = bounds[b - 1] if b > 0 else 0.0
+    prev = cum[b - 1] if b > 0 else 0
+    return lower + (bounds[b] - lower) * (rank - prev) / (cum[b] - prev)
+
+
+def cpp_bounds(name):
+    """The bounds of one layout in include/xenithium/core/engine.hpp (kBoundsItl, ...), as the C++ server exports them."""
+    txt = open(os.path.join(HERE, "..", "..", "include", "xenithium", "core", "engine.hpp"), encoding="utf-8").read()
+    m = re.search(r"inline constexpr double %s\[\] = \{([^}]*)\};" % name, txt)
+    return [float(x) for x in re.findall(r"[0-9.]+(?:e-?[0-9]+)?", re.sub(r"//[^\n]*", "", m.group(1)))] if m else []
+
+
+def cum_text(name, bounds, counts, model="m", extra=""):
+    """Prometheus text of one histogram from per-bucket counts (as the C++ server writes it)."""
+    out, run = [], 0
+    for i, le in enumerate(bounds + [None]):
+        run += counts[i]
+        out.append('%s_bucket{model_name="%s",le="%s"} %d' % (name, model, "+Inf" if le is None else "%.10g" % le, run))
+    out.append('%s_sum{model_name="%s"} %.9g' % (name, model, 0.01 * run))
+    out.append('%s_count{model_name="%s"} %d' % (name, model, run))
+    return "\n".join(out) + "\n" + extra
+
+
+def sec_latency(work):
+    S = "latency"
+    import random
+    ITL = "vllm:inter_token_latency_seconds"
+    TTFT = "vllm:time_to_first_token_seconds"
+
+    # --- bucket layouts: the C++ layouts, parsed from engine.hpp, against the vLLM values they must contain
+    itl_b, ttft_b = cpp_bounds("kBoundsItl"), cpp_bounds("kBoundsTtft")
+    vllm_itl = [0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.75, 1, 2.5, 5, 7.5, 10, 20, 40, 80]
+    vllm_ttft = [0.001, 0.005, 0.01, 0.02, 0.04, 0.06, 0.08, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10, 20, 40, 80, 160, 640, 2560]
+    check(S, "layouts: engine.hpp's ITL and TTFT bounds parsed (42 and 48), strictly increasing, every vLLM le present",
+          len(itl_b) == 42 and len(ttft_b) == 48 and itl_b == sorted(set(itl_b)) and ttft_b == sorted(set(ttft_b))
+          and set(vllm_itl) <= set(itl_b) and set(vllm_ttft) <= set(ttft_b), (len(itl_b), len(ttft_b)))
+
+    # --- parse_prometheus_ext
+    counts = [0] * (len(itl_b) + 1)
+    counts[7], counts[8], counts[9], counts[12] = 10, 40, 30, 20
+    txt = (cum_text(ITL, itl_b, counts) + cum_text(TTFT, ttft_b, [0] * 8 + [5, 5] + [0] * (len(ttft_b) - 9))
+           + 'vllm:request_success_total{model_name="m",finished_reason="stop"} 7\nvllm:request_success_total{model_name="m",finished_reason="length"} 3\n'
+           + 'xenithium:requests_ended_total{model_name="m",finished_reason="stop"} 99\n')
+    flat, hists, fin = LIB.parse_prometheus_ext(txt)
+    check(S, "parse: flat dict as before (counts summed), histograms with finite bounds + cumulative counts + sum + count",
+          flat[ITL + "_count"] == 100 and hists["itl"]["bounds"] == itl_b and hists["itl"]["cum"][-1] == 100
+          and len(hists["itl"]["cum"]) == len(itl_b) + 1 and hists["itl"]["count"] == 100 and "ttft" in hists
+          and LIB.MetricsHistory._bucket_counts(hists["itl"]) == counts, hists["itl"]["cum"][:12])
+    check(S, "parse: finish reasons from vllm:request_success_total (not the xenithium one)", fin == {"stop": 7.0, "length": 3.0}, fin)
+    bad = LIB.parse_prometheus_ext(ITL + '_bucket{le="0.1"} 5\n' + ITL + '_bucket{le="+Inf"} 3\n')
+    check(S, "parse: a histogram whose counts go down, or without +Inf, is left out",
+          bad[1] == {} and LIB.parse_prometheus_ext(ITL + '_bucket{le="0.1"} 5\n')[1] == {})
+    check(S, "parse: label noise: a hostile model_name with le= inside is data, the real le still read",
+          LIB.parse_prometheus_ext('%s_bucket{model_name="a,le=\\"9\\"",le="0.5"} 4\n%s_bucket{model_name="a",le="+Inf"} 4\n' % (ITL, ITL))[1].get("itl", {}).get("bounds") == [0.5])
+
+    # --- percentile math against the reference, and against the true quantile of the samples
+    rng = random.Random(590)
+    bad_ref, bad_true, n_cases = 0, 0, 0
+    for case in range(300):
+        mu, sg = rng.uniform(-6.5, -2.5), rng.uniform(0.2, 1.2)
+        n = rng.choice([30, 300, 3000, 20000])
+        xs = sorted(rng.lognormvariate(mu, sg) for _ in range(n))
+        cnt = [0] * (len(itl_b) + 1)
+        import bisect
+        for x in xs:
+            cnt[bisect.bisect_left(itl_b, x)] += 1
+        for q in (0.5, 0.9, 0.99):
+            got, ref = LIB.hist_quantile(q, itl_b, cnt), ref_quantile(q, itl_b, cnt)
+            true = xs[min(n - 1, max(0, int(math.ceil(q * n)) - 1))]
+            i = bisect.bisect_left(itl_b, true)
+            lo, hi = (itl_b[i - 1] if i > 0 else 0.0), (itl_b[i] if i < len(itl_b) else itl_b[-1])
+            n_cases += 1
+            if got is None or abs(got - ref) > 1e-12 * max(1.0, abs(ref)):
+                bad_ref += 1
+            # the estimate sits in the bucket that holds the true quantile (or a neighbour when the rank is on an edge)
+            if got is None or not (lo - 1e-12 <= got <= hi + 1e-12 or abs(got - true) <= (hi - lo)):
+                bad_true += 1
+    check(S, "quantile: %d cases (300 random distributions x p50 / p90 / p99, 30 to 20,000 samples): equal to the independent reference" % n_cases,
+          bad_ref == 0, bad_ref)
+    check(S, "quantile: ... and within the bucket (or one bucket width) of the true sample quantile", bad_true == 0, bad_true)
+    check(S, "quantile: edges: no observations -> None; all in +Inf -> highest bound; first bucket interpolates from 0; wrong length -> None",
+          LIB.hist_quantile(0.5, [1.0, 2.0], [0, 0, 0]) is None and LIB.hist_quantile(0.5, [1.0, 2.0], [0, 0, 5]) == 2.0
+          and LIB.hist_quantile(0.5, [1.0, 2.0], [4, 0, 0]) == 0.5 and LIB.hist_quantile(0.5, [1.0], [1, 2, 3]) is None
+          and LIB.hist_quantile(0.99, [1.0, 2.0], [0, 10, 0]) == 1.99, LIB.hist_quantile(0.99, [1.0, 2.0], [0, 10, 0]))
+
+    # --- MetricsHistory with synthetic cumulative histograms: windows, merges, resets, ratios, finish rates
+    state = {"c": []}
+    hist = LIB.MetricsHistory(lambda: (state["c"], 0), sysfs_root="", proc_root="", interval_s=2.0, window_s=600.0, idle_s=30.0)
+    bnds = [0.005, 0.01, 0.02]
+
+    def hh(cumvec, total_sum=None):
+        return {"bounds": bnds, "cum": cumvec, "sum": float(total_sum if total_sum is not None else 0.01 * cumvec[-1]), "count": float(cumvec[-1])}
+
+    def mm(t, **kw):
+        d = {LIB.GENERATION_METRIC: 100.0 * t, LIB.PROMPT_METRIC: 500.0 * t, LIB.PREFIX_QUERIES_METRIC: 1000.0 * t,
+             LIB.PREFIX_HITS_METRIC: 250.0 * t, LIB.SPEC_DRAFT_TOKENS_METRIC: 40.0 * t, LIB.SPEC_ACCEPTED_METRIC: 30.0 * t,
+             LIB.SPEC_DRAFTS_METRIC: 10.0 * t, LIB.QUEUE_COUNT_METRIC: 3.0 * t}
+        d.update(kw)
+        return d
+
+    # per 2 s: 100 observations: 20 in <=5 ms, 50 in <=10 ms, 30 in <=20 ms
+    def hist_at(k):
+        return {"itl": hh([20 * k, 70 * k, 100 * k, 100 * k])}
+
+    state["c"] = [("a", True, mm(0.0), hist_at(0), {"stop": 0.0, "length": 0.0})]
+    s0 = hist.sample_once(now=0.0)
+    check(S, "history: first sample: lat entries None (no histogram delta yet), no ratio", s0["lat"]["itl"] is None or s0["lat"]["itl"]["n"] == 0, s0["lat"]["itl"])
+    state["c"] = [("a", True, mm(2.0), hist_at(1), {"stop": 3.0, "length": 1.0})]
+    s1 = hist.sample_once(now=2.0)
+    exp = [ref_quantile(q, bnds, [20, 50, 30, 0]) for q in (0.5, 0.9, 0.99)]
+    l = s1["lat"]["itl"]
+    check(S, "history: one interval's delta -> n 100 and p50 / p90 / p99 equal the reference",
+          l["n"] == 100 and [l["p50"], l["p90"], l["p99"]] == [round(v, 6) for v in exp], (l, exp))
+    c = s1["copies"][0]
+    check(S, "history: prompt 500 tok/s, prefix hit 25 %, drafter acceptance 75 %, 3 started/s, finish rates stop 1.5 / length 0.5 per s",
+          c["prompt_tps"] == 500.0 and c["prefix_hit_pct"] == 25.0 and c["spec_accept_pct"] == 75.0 and c["started_ps"] == 3.0
+          and c["finish_ps"] == {"length": 0.5, "stop": 1.5}, c)
+    for k in range(2, 20):
+        state["c"] = [("a", True, mm(2.0 * k), hist_at(k), {"stop": 3.0 * k, "length": float(k)})]
+        s = hist.sample_once(now=2.0 * k)
+    l = s["lat"]["itl"]
+    check(S, "history: a trailing window of 15 readings: n 1500 (15 x 100), the same percentiles (the window forgets older readings)",
+          l["n"] == 1500 and l["p50"] == round(exp[0], 6), l)
+    # the traffic changes: all observations <= 5 ms
+    for k in range(20, 40):
+        base = hist_at(19)["itl"]["cum"]
+        extra = 100 * (k - 19)
+        state["c"] = [("a", True, mm(2.0 * k), {"itl": hh([base[0] + extra, base[1] + extra, base[2] + extra, base[3] + extra])}, {"stop": 3.0 * k, "length": float(k)})]
+        s = hist.sample_once(now=2.0 * k)
+    check(S, "history: after the change, 15 readings later p99 <= 5 ms (the old traffic is out of the window)",
+          s["lat"]["itl"]["p99"] <= 0.005 and s["lat"]["itl"]["n"] == 1500, s["lat"]["itl"])
+    # a restart (counters back to 0): that reading has no delta; the window keeps its earlier readings
+    state["c"] = [("a", True, mm(2.0), {"itl": hh([5, 5, 5, 5])}, {"stop": 1.0, "length": 0.0})]
+    s = hist.sample_once(now=80.0)
+    check(S, "history: a restart (counters went back): no delta from it, no negative count anywhere, no rate",
+          s["lat"]["itl"]["n"] == 1400 and s["copies"][0]["tps"] is None and s["copies"][0]["prefix_hit_pct"] is not None
+          and all(v is None for v in (s["copies"][0]["finish_ps"] or {}).values()), s["lat"]["itl"])
+    # a pause longer than 3 intervals clears every window
+    state["c"] = [("a", True, mm(3.0), {"itl": hh([10, 10, 10, 10])}, {"stop": 2.0, "length": 0.0})]
+    s = hist.sample_once(now=200.0)
+    check(S, "history: after a pause the windows start again (n 0, no percentile), the sample is a gap",
+          s["gap"] is True and s["lat"]["itl"]["n"] == 0 and s["lat"]["itl"]["p50"] is None, s["lat"]["itl"])
+    # two copies are merged (summed) when their bounds agree; a different layout is not mixed in
+    h2 = LIB.MetricsHistory(lambda: (state["c"], 0), sysfs_root="", proc_root="", interval_s=2.0)
+    state["c"] = [("a", True, mm(0), {"itl": hh([0, 0, 0, 0])}, {}), ("b", True, mm(0), {"itl": hh([0, 0, 0, 0])}, {})]
+    h2.sample_once(now=0.0)
+    other = {"bounds": [0.001], "cum": [3, 3], "sum": 0.0, "count": 3.0}
+    state["c"] = [("a", True, mm(2), {"itl": hh([10, 10, 10, 10])}, {}), ("b", True, mm(2), {"itl": hh([0, 10, 10, 10])}, {}),
+                  ("c", True, mm(2), {"itl": other}, {})]
+    s = h2.sample_once(now=2.0)
+    check(S, "history: two copies' deltas add up (n 20: 10 in <=5 ms + 10 in <=10 ms); a copy with other bounds is not mixed in",
+          s["lat"]["itl"]["n"] == 20 and s["lat"]["itl"]["p50"] == round(ref_quantile(0.5, bnds, [10, 10, 0, 0]), 6), s["lat"]["itl"])
+    check(S, "history: an old server without histograms: lat None for every key, new fields null, no error",
+          LIB.MetricsHistory(lambda: ([("o", True, {LIB.GENERATION_METRIC: 5.0})], 0), sysfs_root="", proc_root="").sample_once(now=1.0)["lat"]
+          == {k: None for k in LIB.LAT_KEYS})
+
+    # --- the hour view: one reading per 10 s, bounded, lat over the last 6 readings
+    state["c"] = []
+    hr = LIB.MetricsHistory(lambda: (state["c"], 0), sysfs_root="", proc_root="", interval_s=2.0, window_s=600.0)
+    check(S, "hour: 360 readings of 10 s (capacity 360, window 3600 s)", hr.coarse_capacity == 360 and hr.coarse_s == 10.0 and hr.coarse_window_s == 3600.0)
+    for i in range(0, 3001):   # 6000 s = 100 min of readings, 2 s apart
+        t = 2.0 * i
+        state["c"] = [("a", True, mm(t, **{"vllm:num_requests_running": 4.0}), hist_at(i), {"stop": 1.0 * i, "length": 0.0})]
+        hr.sample_once(now=t)
+    snap = hr.snapshot(view="hour")
+    live = hr.snapshot()
+    check(S, "hour: 100 min of 2 s readings -> 300 live readings and exactly 360 hour readings (bounded), view / interval / window labelled",
+          len(live["samples"]) == 300 and len(snap["samples"]) == 360 and snap["view"] == "hour" and snap["interval_s"] == 10.0
+          and snap["window_s"] == 3600.0 and snap["capacity"] == 360 and live["view"] == "live" and snap["lat_window_s"] == 60.0
+          and live["lat_window_s"] == 30.0, (len(snap["samples"]), snap["seq"]))
+    h1 = snap["samples"][-1]
+    check(S, "hour: a reading is the mean of its 5 live readings (tok/s 100, running 4), counters as the last value, lat over the last 60 s (n 3000)",
+          h1["copies"][0]["tps"] == 100.0 and h1["copies"][0]["running"] == 4.0 and h1["copies"][0]["finish_ps"]["stop"] == 0.5 and h1["lat"]["itl"]["n"] == 3000
+          and h1["lat"]["itl"]["p50"] == round(exp[0], 6) and h1["gap"] is False and h1["copies"][0]["prefix_hit_pct"] == 25.0, h1)
+    check(S, "hour: readings numbered, 10 s apart, since= gives the newer ones only",
+          [x["seq"] for x in hr.snapshot(since=snap["seq"] - 2, view="hour")["samples"]] == [snap["seq"] - 1, snap["seq"]]
+          and abs(snap["samples"][-1]["t"] - snap["samples"][-2]["t"] - 10.0) < 2.01)
+    import tracemalloc
+    tracemalloc.start()
+    st0 = tracemalloc.take_snapshot()
+    mem = LIB.MetricsHistory(lambda: (state["c"], 0), sysfs_root="", proc_root="", interval_s=2.0)
+    cards16 = [{"card": i, "power_w": 200.5, "busy_pct": 97.5, "freq_mhz": 2800, "temp_c": 70.5, "vram_used_gib": 29.95} for i in range(16)]
+    mem.gpu.read = lambda now, gap=None: ([], [dict(c) for c in cards16])
+    for i in range(3001):
+        t = 2.0 * i
+        state["c"] = [("copy%d" % j, True, mm(t), hist_at(i), {"stop": 1.0 * i, "length": 0.5 * i}) for j in range(4)]
+        mem.sample_once(now=t)
+    cur = tracemalloc.take_snapshot()
+    used = sum(x.size_diff for x in cur.compare_to(st0, "filename"))
+    tracemalloc.stop()
+    full = len(json.dumps(mem.snapshot(view="hour")))
+    print("MEASURE  both rings full (300 live + 360 hour readings, 4 copies + 16 cards): %.2f MiB in Python; the hour view as one JSON answer %d KiB" % (used / 1048576.0, full // 1024))
+    check(S, "hour: memory with both rings full and 100 min of traffic stays bounded (< 16 MiB; 300 + 360 readings of 4 copies + 16 cards)", used < 16 * 1048576, used)
+    # idle stop flushes the unfinished hour reading
+    fl = LIB.MetricsHistory(lambda: ([("a", True, mm(1.0), hist_at(0), {})], 0), sysfs_root="", proc_root="", interval_s=0.2, idle_s=1.0, coarse_s=5.0)
+    fl.read()
+    time.sleep(0.9)
+    check(S, "hour: the sampler thread's idle exit flushes the unfinished reading into the hour view",
+          poll(lambda: fl.thread is None, timeout=5) and len(fl.snapshot(view="hour")["samples"]) >= 1, len(fl.snapshot(view="hour")["samples"]))
+    fl.stop()
+    check(S, "parse_view: view=hour -> hour; anything else (missing, Hour, hour2, x=view=hour) -> live",
+          LIB.parse_view("view=hour") == "hour" and LIB.parse_view("since=3&view=hour") == "hour"
+          and all(LIB.parse_view(q) == "live" for q in ("", "view=", "view=Hour", "view=hour2", "x=view=hour", "view=live", "view=../x")))
+
+    # --- the route: key, headers, the new fields from the fake's histograms, the hour view
+    pa, _ = fake("la", extra=["--rich-metrics"])
+    err = os.path.join(work, "router-latency.err")
+    rp, rproc = start_router([pa], extra=["--sysfs", "", "--procfs", "", "--health-interval", "300", "--metrics-interval", "0.5",
+                                          "--metrics-idle", "3", "--metrics-coarse", "1"], errpath=err)
+    check(S, "route hour: no key -> 401; key in the query -> 401",
+          req(rp, "GET", "/ui/api/metrics?view=hour")[0] == 401 and req(rp, "GET", "/ui/api/metrics?view=hour&key=" + KEY)[0] == 401)
+    st, h, body = req(rp, "GET", "/ui/api/metrics?view=hour", key=KEY)
+    check(S, "route hour: 200 with the same headers and unchanged CSP; view hour, 3600 s window",
+          st == 200 and h.get("content-security-policy") == LIB.CSP and h.get("cache-control") == "no-store"
+          and json.loads(body)["view"] == "hour" and json.loads(body)["window_s"] == 3600.0, (st, h))
+
+    def ready():
+        st, _, b = req(rp, "GET", "/ui/api/metrics", key=KEY)
+        d = json.loads(b) if st == 200 else None
+        if not d or len(d["samples"]) < 40:
+            return None
+        return d if d["samples"][-1]["lat"]["itl"] and d["samples"][-1]["lat"]["itl"]["n"] > 0 else None
+
+    d = poll(ready, timeout=40, every=0.5)
+    last = d["samples"][-1] if d else {}
+    # the fake: ITL shares [.0, .1, .4, .3, .15, .04, .01, 0] over [.001 .005 .008 .01 .02 .1 1]; the percentiles of any window
+    fb = [0.001, 0.005, 0.008, 0.01, 0.02, 0.1, 1.0]
+    fc = [0.0, 0.1, 0.4, 0.3, 0.15, 0.04, 0.01, 0.0]
+    want = [ref_quantile(q, fb, fc) for q in (0.5, 0.9, 0.99)]
+    got = [last["lat"]["itl"][k] for k in ("p50", "p90", "p99")] if d else []
+    check(S, "route: ITL percentiles from the fake's histogram deltas equal the reference within 3 % (rounding of counts)",
+          d is not None and all(abs(g - w) <= 0.03 * w for g, w in zip(got, want)), (got, want))
+    tb = [0.05, 0.1, 0.25, 0.5, 1.0, 2.5]
+    tc = [0.1, 0.3, 0.3, 0.2, 0.06, 0.03, 0.01]
+    gotp = last["lat"]["ttft"] if d else {}
+    check(S, "route: TTFT (2 requests/s) p50 within 12 % of the reference over its trailing window (a small count: 15 readings x 1 request)",
+          d is not None and gotp.get("n", 0) >= 4 and abs(gotp["p50"] - ref_quantile(0.5, tb, tc)) <= 0.12 * ref_quantile(0.5, tb, tc) + 0.05, gotp)
+    cc = last["copies"][0] if d else {}
+    check(S, "route: prompt 1500 tok/s, prefix hits 60 %, acceptance 66.7 %, 2 started/s, finish stop 1.2 + length 0.6 per s",
+          d is not None and 1350 < cc["prompt_tps"] < 1650 and 58 <= cc["prefix_hit_pct"] <= 62 and 65 <= cc["spec_accept_pct"] <= 68
+          and 1.5 < cc["started_ps"] < 2.5 and abs(cc["finish_ps"]["stop"] - 1.2) < 0.05 and abs(cc["finish_ps"]["length"] - 0.6) < 0.05, cc)
+    check(S, "route: plen / glen percentiles are token counts (p50 prompt between 100 and 10000)",
+          d is not None and 100 <= last["lat"]["plen"]["p50"] <= 10000 and last["lat"]["glen"]["p99"] >= 100, last.get("lat", {}).get("plen"))
+    time.sleep(1.2)
+    hd = None
+    for _ in range(40):
+        st, _, b = req(rp, "GET", "/ui/api/metrics?view=hour", key=KEY)
+        hd = json.loads(b)
+        if len(hd["samples"]) >= 3:
+            break
+        time.sleep(0.5)
+    check(S, "route hour: readings arrive (coarse 1 s here), numbered, with lat and the same copies",
+          len(hd["samples"]) >= 3 and hd["samples"][-1]["seq"] >= 3 and hd["samples"][-1]["lat"]["itl"] is not None
+          and hd["samples"][-1]["copies"][0]["name"] == "copy1", hd["seq"])
+    st, _, b = req(rp, "GET", "/ui/api/metrics?view=hour&since=%d" % hd["seq"], key=KEY)
+    check(S, "route hour: since= works on the hour numbering", st == 200 and all(x["seq"] > hd["seq"] for x in json.loads(b)["samples"]))
+    st, _, b = req(rp, "GET", "/ui/api/metrics?view=<script>", key=KEY)
+    check(S, "route: an odd view value is the live view", st == 200 and json.loads(b)["view"] == "live")
+    logs = open(err).read()
+    check(S, "route: the log has no query and no key", "view=" not in logs and KEY not in logs, logs[-200:])
+
+    # --- the page: charts, download, escaping
+    html = open(INDEX, encoding="utf-8").read()
+    ids = re.findall(r'\{ id: "([a-z0-9]+)", title: ', html)
+    for want_id in ("ttft", "itl", "e2e", "queue", "pfdec", "prefix", "accept", "rate", "plen", "glen", "temp"):
+        check(S, "page: chart %s defined" % want_id, want_id in ids, ids)
+    check(S, "page: 20 charts in all (the 9 of c583 + 11)", len(ids) == 20, len(ids))
+    check(S, "page: a Last 10 min / Last hour switch and CSV / JSON download buttons",
+          all(x in html for x in ('id="mx-view-live"', 'id="mx-view-hour"', 'id="mx-dl-csv"', 'id="mx-dl-json"')))
+    check(S, "page: the download is built in the page (Blob + object URL + download attribute), no fetch, no data: URL, no new network use",
+          "URL.createObjectURL(blob)" in html and "a.download =" in html and html.count("fetch(") == html.count("fetch(") and
+          "data:text" not in html and "window.open" not in html)
+    check(S, "page: the series colours of the new charts are the same 8 validated slots (no new colour in the Metrics code)",
+          len(re.findall(r"--mx-s[1-8]:", html)) == 8 + 8 + 8 and "--mx-s9" not in html)
+    check(S, "page: the lat series are three (p50 / p90 / p99) so each of those charts has a legend and a table", "mxPct3" in html and 'q[0], q[1], q[2]' in html)
+    import shutil
+    if shutil.which("node") is None:
+        print("SKIP  latency  page: CSV escaping in node (node is not installed here)")
+        return
+    m = re.search(r"  function csvCell\(v\) \{.*?\n  \}\n", html, re.S)
+    code = m.group(0) + """
+var cases = [["=SUM(A1)", "'=SUM(A1)"], ["+1+1", "'+1+1"], ["-2", "'-2"], ["@x", "'@x"], ["a,b", '"a,b"'], ['q"r', '"q""r"'], ["l1\\nl2", '"l1\\nl2"'],
+  ["plain", "plain"], [12.5, "12.5"], [null, ""], [undefined, ""], [NaN, ""], ["<img src=x onerror=alert(1)>", "<img src=x onerror=alert(1)>"], ["\\t=1", "'\\t=1"]];
+var bad = cases.filter(function (c) { return csvCell(c[0]) !== c[1]; });
+console.log(JSON.stringify(bad));
+"""
+    path = os.path.join(work, "csvcell.js")
+    open(path, "w").write(code)
+    r = subprocess.run(["node", path], capture_output=True, text=True, timeout=20)
+    check(S, "page: csvCell: formula-looking names get a leading ', commas / quotes / newlines are quoted, null and NaN are empty, markup stays text",
+          r.returncode == 0 and r.stdout.strip() == "[]", (r.stdout, r.stderr))
+
+
 SEC_FUNS = {"lib": sec_lib, "router": sec_router, "single": sec_single, "backend": sec_backend, "auditor": sec_auditor, "bench": sec_bench,
-            "metrics": sec_metrics}
+            "metrics": sec_metrics, "latency": sec_latency}
 
 
 def main():

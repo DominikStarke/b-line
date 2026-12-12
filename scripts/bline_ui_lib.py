@@ -64,6 +64,10 @@ __all__ = [
     "GpuLive",
     "MetricsHistory",
     "parse_since",
+    "parse_view",
+    "parse_prometheus_ext",
+    "scrape_copy_full",
+    "hist_quantile",
 ]
 
 # --- section 2.4: GET /ui static shell headers (exact strings from the spec) ---
@@ -377,6 +381,121 @@ def scrape_copy_metrics(host, port, timeout=1.5):
                 conn.close()
             except Exception:
                 pass
+
+
+# Histograms and the finish-reason counter the Metrics tab reads from a copy's /metrics. parse_prometheus() sums label
+# variants into one number, which turns a histogram's buckets into one meaningless total, so these are read separately.
+# name in the payload -> /metrics name (vLLM's names; B-Line's server exports all of them)
+HIST_METRICS = (("ttft", "vllm:time_to_first_token_seconds"), ("itl", "vllm:inter_token_latency_seconds"),
+                ("tpot", "vllm:request_time_per_output_token_seconds"), ("e2e", "vllm:e2e_request_latency_seconds"),
+                ("queue", "vllm:request_queue_time_seconds"), ("prefill", "vllm:request_prefill_time_seconds"),
+                ("plen", "vllm:request_prompt_tokens"), ("glen", "vllm:request_generation_tokens"))
+FINISH_METRICS = ("vllm:request_success_total", "xenithium:requests_ended_total")
+_HIST_BY_BUCKET = {m + "_bucket": k for k, m in HIST_METRICS}
+_LE_RE = re.compile(r'(?:^|,|\{)le="([^"]*)"')
+_REASON_RE = re.compile(r'finished_reason="([^"]*)"')
+MAX_BUCKETS = 128
+
+
+def parse_prometheus_ext(text):
+    """(flat, hists, finish) from a /metrics body. flat = parse_prometheus(text). hists = {key: {"bounds": [finite le,
+    ascending], "cum": [cumulative counts, one per bound plus +Inf], "sum", "count"}} for the histograms in HIST_METRICS
+    (label variants other than le are summed). finish = {reason: total} from vllm:request_success_total, else
+    xenithium:requests_ended_total. A histogram that is not well formed (no +Inf, a count that goes down, more than
+    MAX_BUCKETS bounds) is left out."""
+    flat = parse_prometheus(text)
+    raw, fin = {}, {}
+    if text:
+        for line in text.split("\n"):
+            if not line or line[0] == "#":
+                continue
+            b = line.find("{")
+            if b < 0:
+                continue
+            name = line[:b]
+            key = _HIST_BY_BUCKET.get(name)
+            if key is None and name not in FINISH_METRICS:
+                continue
+            v = line.rfind(" ")
+            x = _strtod_prefix(line[v + 1:]) if v > b else None
+            if x is None:
+                continue
+            e = line.find("}", b)
+            labels = line[b:e + 1 if e > 0 else len(line)]
+            if key is not None:
+                m = _LE_RE.search(labels)
+                if m is None:
+                    continue
+                le = float("inf") if m.group(1) in ("+Inf", "Inf") else _finite(m.group(1))
+                if le is None:
+                    continue
+                d = raw.setdefault(key, {})
+                d[le] = d.get(le, 0.0) + x
+            else:
+                m = _REASON_RE.search(labels)
+                if m is not None:
+                    fin.setdefault(name, {})
+                    fin[name][m.group(1)] = fin[name].get(m.group(1), 0.0) + x
+    hists = {}
+    for key, metric in HIST_METRICS:
+        d = raw.get(key)
+        if not d or float("inf") not in d or len(d) > MAX_BUCKETS:
+            continue
+        les = sorted(d)
+        cum = [d[le] for le in les]
+        if any(cum[i] < cum[i - 1] for i in range(1, len(cum))):
+            continue
+        hists[key] = {"bounds": les[:-1], "cum": cum, "sum": flat.get(metric + "_sum", 0.0),
+                      "count": flat.get(metric + "_count", cum[-1])}
+    finish = {}
+    for n in FINISH_METRICS:
+        if n in fin:
+            finish = fin[n]
+            break
+    return flat, hists, finish
+
+
+def scrape_copy_full(host, port, timeout=1.5):
+    """Like scrape_copy_metrics, plus the histograms and finish reasons: (ok, flat, hists, finish)."""
+    conn = None
+    try:
+        conn = http.client.HTTPConnection(host, int(port), timeout=timeout)
+        conn.request("GET", "/metrics")
+        resp = conn.getresponse()
+        body = resp.read()
+        if resp.status != 200:
+            return (False, {}, {}, {})
+        flat, hists, finish = parse_prometheus_ext(body.decode("utf-8", "replace"))
+        return (True, flat, hists, finish)
+    except (OSError, http.client.HTTPException, ValueError):
+        return (False, {}, {}, {})
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def hist_quantile(q, bounds, counts):
+    """Prometheus histogram_quantile over per-bucket counts (not cumulative; one per bound plus the +Inf bucket): linear
+    interpolation inside the bucket that holds the rank, 0 as the first bucket's lower edge, and the highest finite bound
+    when the rank falls in +Inf. None without observations."""
+    total = float(sum(counts))
+    if total <= 0 or len(counts) != len(bounds) + 1:
+        return None
+    rank = q * total
+    below = 0.0
+    for i, c in enumerate(counts):
+        if c > 0 and below + c >= rank:
+            if i >= len(bounds):
+                return bounds[-1] if bounds else None
+            lo = bounds[i - 1] if i > 0 else 0.0
+            if i == 0 and bounds[0] <= 0:
+                return bounds[0]
+            return lo + (bounds[i] - lo) * ((rank - below) / c)
+        below += c
+    return bounds[-1] if bounds else None
 
 
 def _finite(v):
@@ -752,6 +871,16 @@ def parse_since(query):
     return None
 
 
+def parse_view(query):
+    """The `view` of a /ui/api/metrics query string: "hour" (10 s readings of the last hour) or else "live" (the default:
+    2 s readings of the last 10 minutes). Nothing else in the query is read."""
+    for part in (query or "").split("&"):
+        k, _, v = part.partition("=")
+        if k == "view" and v == "hour":
+            return "hour"
+    return "live"
+
+
 def _r(v, digits):
     """v rounded, as a finite float, or None (keeps NaN / Infinity and non-numbers out of the JSON)."""
     f = _finite(v)
@@ -895,6 +1024,21 @@ class GpuLive:
         return info, live
 
 
+# c590: latency percentiles are read over a trailing window of histogram deltas (a request ends every few seconds, a
+# 2 s window holds too few to give a percentile): LAT_WINDOW_SAMPLES readings on the live view (30 s at 2 s), and the
+# last LAT_WINDOW_COARSE readings on the hour view (60 s at 10 s). The hour view keeps one reading per COARSE_INTERVAL_S.
+LAT_WINDOW_SAMPLES = 15
+LAT_WINDOW_COARSE = 6
+COARSE_INTERVAL_S = 10.0
+COARSE_WINDOW_S = 3600.0
+LAT_KEYS = tuple(k for k, _ in HIST_METRICS)
+EMPTY_DELTA = (None, None, 0.0, 0.0)   # a window entry for a histogram the copy exposes but that has no delta yet
+LAT_QUANTILES = (("p50", 0.5), ("p90", 0.9), ("p99", 0.99))
+SPEC_DRAFT_TOKENS_METRIC = "vllm:spec_decode_num_draft_tokens_total"
+PROMPT_METRIC = "vllm:prompt_tokens_total"
+PREFIX_HITS_METRIC = "vllm:prefix_cache_hits_total"
+PREFIX_QUERIES_METRIC = "vllm:prefix_cache_queries_total"
+QUEUE_COUNT_METRIC = "vllm:request_queue_time_seconds_count"
 SPEC_DRAFTS_METRIC = "vllm:spec_decode_num_drafts_total"
 SPEC_ACCEPTED_METRIC = "vllm:spec_decode_num_accepted_tokens_total"
 STEPS_METRIC = "xenithium:engine_steps_total"
@@ -904,7 +1048,9 @@ COUNTER_FIELDS = (("spill_saves", "xenithium:kv_spill_saves_total"),
                   ("spill_index_moved", "xenithium:kv_spill_index_moved_total"),
                   ("preemptions", "vllm:num_preemptions_total"))
 COPY_FIELDS = ("tps", "per_request_tps", "steps_ps", "spec_steps_ps", "tok_per_step", "running", "waiting", "slots",
-               "kv_used_pct", "kv_used_tokens", "kv_pool_tokens") + tuple(k for k, _ in COUNTER_FIELDS)
+               "kv_used_pct", "kv_used_tokens", "kv_pool_tokens", "prompt_tps", "prefix_hit_pct", "spec_accept_pct",
+               "started_ps") + tuple(k for k, _ in COUNTER_FIELDS)
+CARD_MEAN_FIELDS = (("power_w", 1), ("busy_pct", 1), ("freq_mhz", 0), ("temp_c", 1), ("vram_used_gib", 2))
 
 
 class MetricsHistory:
@@ -915,56 +1061,168 @@ class MetricsHistory:
     rate for that sample. Thread-safe; clock / wall are injectable for tests."""
 
     def __init__(self, source, sysfs_root="/sys", proc_root="/proc", interval_s=METRICS_INTERVAL_S,
-                 window_s=METRICS_WINDOW_S, idle_s=METRICS_IDLE_S, clock=time.monotonic, wall=time.time):
+                 window_s=METRICS_WINDOW_S, idle_s=METRICS_IDLE_S, clock=time.monotonic, wall=time.time,
+                 coarse_s=COARSE_INTERVAL_S, coarse_window_s=COARSE_WINDOW_S):
         self.source = source
         self.interval_s = min(60.0, max(0.2, float(interval_s)))
         self.window_s = float(window_s)
         self.idle_s = min(3600.0, max(1.0, float(idle_s)))
         self.capacity = max(1, int(math.ceil(self.window_s / self.interval_s - 1e-9)))
+        self.coarse_s = max(self.interval_s, float(coarse_s))
+        self.coarse_window_s = float(coarse_window_s)
+        self.coarse_capacity = max(1, int(math.ceil(self.coarse_window_s / self.coarse_s - 1e-9)))
         self.clock, self.wall = clock, wall
         self.gpu = GpuLive(sysfs_root, proc_root)
         self.ring = collections.deque(maxlen=self.capacity)
+        self.coarse = collections.deque(maxlen=self.coarse_capacity)   # the hour view: one reading per coarse_s
         self.seq = 0
+        self.cseq = 0
         self.instance = os.urandom(4).hex()   # a new server process = a new instance: the page starts its charts again
         self.cards = []
         self.cv = threading.Condition()
         self.thread = None
         self.last_read = None
         self.last_t = None
-        self.prev = {}                          # copy name -> (t, generation, drafts, accepted, steps)
+        self.prev = {}                          # copy name -> (t, {counter: value})
+        self.hprev = {}                         # copy name -> {histogram key: (bounds, per-bucket cumulative counts, sum, count)}
+        self.hwin = {k: collections.deque(maxlen=LAT_WINDOW_SAMPLES) for k in LAT_KEYS}      # trailing histogram deltas, live
+        self.cwin = {k: collections.deque(maxlen=LAT_WINDOW_COARSE) for k in LAT_KEYS}       # and per coarse reading
+        self.pwin = {}                          # copy name -> trailing (prefix hits, queries) deltas
+        self.acc = None                         # the coarse reading being collected: {"b", "samples", "hist"}
+        self.last_coarse_t = None
         self.stop_event = threading.Event()
         self.threads_started = 0
         self._err_at = None
 
     # ---- sampling ----
-    def _copy_entry(self, name, up, m, now, gap):
+    @staticmethod
+    def _bucket_counts(h):
+        """Per-bucket (not cumulative) counts of a parsed histogram."""
+        cum = h["cum"]
+        return [cum[0]] + [cum[i] - cum[i - 1] for i in range(1, len(cum))]
+
+    def _hist_deltas(self, name, hists, gap):
+        """{key: (bounds, per-bucket counts added since this copy's previous reading, sum added, count added)}: only for
+        histograms with a previous reading of the same bounds and no counter that went down (a restart)."""
+        prev = {} if gap else self.hprev.get(name, {})
+        cur, out = {}, {}
+        for key in LAT_KEYS:
+            h = hists.get(key) if isinstance(hists, dict) else None
+            if not h:
+                continue
+            counts = self._bucket_counts(h)
+            cur[key] = (tuple(h["bounds"]), counts, h["sum"], h["count"])
+            p = prev.get(key)
+            if p is None or p[0] != cur[key][0]:
+                continue
+            vec = [c - q for c, q in zip(counts, p[1])]
+            if min(vec) < 0 or h["count"] < p[3] or h["sum"] < p[2]:
+                continue
+            out[key] = (cur[key][0], vec, h["sum"] - p[2], h["count"] - p[3])
+        self.hprev[name] = cur
+        return out
+
+    @staticmethod
+    def _merge_deltas(per_copy):
+        """The deltas of every copy as one: summed over the copies that share the first one's bounds."""
+        agg = {}
+        for deltas in per_copy:
+            for key, (bounds, vec, dsum, dcount) in deltas.items():
+                a = agg.get(key)
+                if a is None:
+                    agg[key] = (bounds, list(vec), dsum, dcount)
+                elif a[0] == bounds:
+                    agg[key] = (bounds, [x + y for x, y in zip(a[1], vec)], a[2] + dsum, a[3] + dcount)
+        return agg
+
+    @staticmethod
+    def _lat_of(win):
+        """{n, p50, p90, p99, mean} over a trailing window of delta entries (None entries = no data that reading); None
+        when the histogram was never exposed in the window."""
+        entries = [e for e in win if e is not None]
+        if not entries:
+            return None
+        entries = [e for e in entries if e[0] is not None]
+        if not entries:      # exposed, but no reading with a delta yet (a start, a restart, a pause)
+            return {"n": 0, "p50": None, "p90": None, "p99": None, "mean": None}
+        bounds = entries[-1][0]
+        vec = [0.0] * (len(bounds) + 1)
+        dsum = dcount = 0.0
+        for b, v, ds, dc in entries:
+            if b != bounds:
+                continue
+            vec = [x + y for x, y in zip(vec, v)]
+            dsum += ds
+            dcount += dc
+        n = sum(vec)
+        out = {"n": _as_int(n)}
+        for label, q in LAT_QUANTILES:
+            out[label] = _r(hist_quantile(q, list(bounds), vec), 6) if n > 0 else None
+        out["mean"] = _r(dsum / dcount, 6) if dcount > 0 else None
+        return out
+
+    def _copy_entry(self, name, up, m, now, gap, hists=None, finish=None):
         e = {"name": str(name), "up": bool(up), "metrics_ok": isinstance(m, dict)}
         if not isinstance(m, dict):
             self.prev.pop(name, None)
+            self.hprev.pop(name, None)
+            self.pwin.pop(name, None)
             e.update(dict.fromkeys(COPY_FIELDS))
-            return e
-        cur = (now, _finite(m.get(GENERATION_METRIC)), _finite(m.get(SPEC_DRAFTS_METRIC)),
-               _finite(m.get(SPEC_ACCEPTED_METRIC)), _finite(m.get(STEPS_METRIC)))
+            e["finish_ps"] = None
+            return e, {}
+        cur = {"gen": _finite(m.get(GENERATION_METRIC)), "drafts": _finite(m.get(SPEC_DRAFTS_METRIC)),
+               "accepted": _finite(m.get(SPEC_ACCEPTED_METRIC)), "steps": _finite(m.get(STEPS_METRIC)),
+               "prompt": _finite(m.get(PROMPT_METRIC)), "draft_tokens": _finite(m.get(SPEC_DRAFT_TOKENS_METRIC)),
+               "pq": _finite(m.get(PREFIX_QUERIES_METRIC)), "ph": _finite(m.get(PREFIX_HITS_METRIC)),
+               "started": _finite(m.get(QUEUE_COUNT_METRIC))}
+        for reason, v in (finish or {}).items():
+            cur["fin:" + reason] = _finite(v)
         prev = None if gap else self.prev.get(name)
-        self.prev[name] = cur
+        self.prev[name] = (now, cur)
         dt = (now - prev[0]) if prev is not None else 0.0
+        pv = prev[1] if prev is not None else {}
 
-        def rate(i):
-            if prev is None or dt <= 0 or cur[i] is None or prev[i] is None or cur[i] < prev[i]:
+        def delta(k):
+            a, b = cur.get(k), pv.get(k)
+            if prev is None or a is None or b is None or a < b:
                 return None
-            return (cur[i] - prev[i]) / dt
+            return a - b
 
-        tps = rate(1)
+        def rate(k):
+            d = delta(k)
+            return None if d is None or dt <= 0 else d / dt
+
+        tps = rate("gen")
         per_step = None
-        if prev is not None and None not in (cur[2], cur[3], prev[2], prev[3]) and cur[2] > prev[2] and cur[3] >= prev[3]:
-            per_step = 1.0 + (cur[3] - prev[3]) / (cur[2] - prev[2])   # xenithium-bench's "tokens per speculative step"
+        dd, da = delta("drafts"), delta("accepted")
+        if dd is not None and da is not None and dd > 0:
+            per_step = 1.0 + da / dd   # xenithium-bench's "tokens per speculative step"
+        spec_accept = None
+        dtok = delta("draft_tokens")
+        if da is not None and dtok is not None and dtok > 0:
+            spec_accept = min(100.0, 100.0 * da / dtok)
+        win = self.pwin.setdefault(name, collections.deque(maxlen=LAT_WINDOW_SAMPLES))
+        if prev is None:
+            win.clear()
+        dh, dq = delta("ph"), delta("pq")
+        if dh is not None and dq is not None:
+            win.append((dh, dq))
+        elif prev is not None:
+            win.append((0.0, 0.0))
+        wq = sum(q for _, q in win)
+        prefix_hit = min(100.0, 100.0 * sum(h for h, _ in win) / wq) if wq > 0 else None
+        fin_ps = None
+        if finish:
+            fin_ps = {}
+            for reason in sorted(finish):
+                fin_ps[str(reason)] = _r(rate("fin:" + reason), 3)
         running = _finite(m.get("vllm:num_requests_running"))
         perc = _finite(m.get("vllm:kv_cache_usage_perc"))
         e.update({
             "tps": _r(tps, 1),
             "per_request_tps": _r(tps / running, 1) if tps is not None and running else None,
-            "steps_ps": _r(rate(4), 1),
-            "spec_steps_ps": _r(rate(2), 2),
+            "steps_ps": _r(rate("steps"), 1),
+            "spec_steps_ps": _r(rate("drafts"), 2),
             "tok_per_step": _r(per_step, 2),
             "running": _as_int(m.get("vllm:num_requests_running")),
             "waiting": _as_int(m.get("vllm:num_requests_waiting")),
@@ -972,13 +1230,19 @@ class MetricsHistory:
             "kv_used_pct": _r(perc * 100.0, 1) if perc is not None else None,
             "kv_used_tokens": _as_int(m.get("xenithium:kv_used_tokens")),
             "kv_pool_tokens": _as_int(m.get("xenithium:kv_pool_tokens")),
+            "prompt_tps": _r(rate("prompt"), 1),
+            "prefix_hit_pct": _r(prefix_hit, 1),
+            "spec_accept_pct": _r(spec_accept, 1),
+            "started_ps": _r(rate("started"), 3),
         })
         for key, metric in COUNTER_FIELDS:
             e[key] = _as_int(m.get(metric))
-        return e
+        e["finish_ps"] = fin_ps
+        return e, self._hist_deltas(name, hists, gap)
 
     def sample_once(self, now=None):
-        """Take one sample now (the sampler thread calls this every interval; tests call it with an injected now)."""
+        """Take one sample now (the sampler thread calls this every interval; tests call it with an injected now).
+        source() gives [(name, up, /metrics dict or None[, histograms, finish reasons])]."""
         copies, port_waiting = self.source()
         now = self.clock() if now is None else float(now)
         wall = self.wall()
@@ -986,23 +1250,127 @@ class MetricsHistory:
         gap = self.last_t is None or now <= self.last_t or now - self.last_t > max_gap
         info, cards = self.gpu.read(now, max_gap)
         names = set()
-        out = []
-        for name, up, m in copies or []:
+        out, deltas = [], []
+        for item in copies or []:
+            name, up, m = item[0], item[1], item[2]
+            hists = item[3] if len(item) > 3 else None
+            finish = item[4] if len(item) > 4 else None
             names.add(name)
-            out.append(self._copy_entry(name, up, m, now, gap))
+            entry, d = self._copy_entry(name, up, m, now, gap, hists, finish)
+            out.append(entry)
+            deltas.append(d)
         for name in list(self.prev):
             if name not in names:
                 del self.prev[name]
+                self.hprev.pop(name, None)
+                self.pwin.pop(name, None)
+        if gap:
+            for w in self.hwin.values():
+                w.clear()
+        agg = self._merge_deltas(deltas)
+        exposed = {k for n in names for k in self.hprev.get(n, {})}
+        for key in LAT_KEYS:
+            self.hwin[key].append(agg.get(key, EMPTY_DELTA if key in exposed else None))
+        lat = {key: self._lat_of(self.hwin[key]) for key in LAT_KEYS}
         sample = {"seq": 0, "t": round(now, 3), "wall": round(float(wall), 3), "gap": gap,
-                  "port_waiting": _as_int(port_waiting), "copies": out, "cards": cards}
+                  "port_waiting": _as_int(port_waiting), "copies": out, "cards": cards, "lat": lat}
+        coarse = self._coarse_step(sample, agg, now, exposed)
         with self.cv:
             self.seq += 1
             sample["seq"] = self.seq
             self.ring.append(sample)
+            for c in coarse:
+                self.cseq += 1
+                c["seq"] = self.cseq
+                self.coarse.append(c)
             self.cards = info
             self.last_t = now
             self.cv.notify_all()
         return sample
+
+    # ---- the hour view: one reading per coarse_s, built from the live ones (bounded: coarse_capacity readings) ----
+    def _coarse_step(self, sample, agg, now, exposed=()):
+        """Add a live sample to the reading being collected; when it belongs to a later coarse slot, finish that one and
+        return it (a list of 0 or 1 readings)."""
+        b = int(now // self.coarse_s)
+        done = []
+        if self.acc is not None and b != self.acc["b"]:
+            done.append(self._coarse_close())
+        if self.acc is None:
+            self.acc = {"b": b, "samples": [], "hist": {}, "exposed": set()}
+        self.acc["samples"].append(sample)
+        self.acc["exposed"] |= set(exposed)
+        hist = self.acc["hist"]
+        for key, (bounds, vec, dsum, dcount) in agg.items():
+            h = hist.get(key)
+            if h is None:
+                hist[key] = (bounds, list(vec), dsum, dcount)
+            elif h[0] == bounds:
+                hist[key] = (bounds, [x + y for x, y in zip(h[1], vec)], h[2] + dsum, h[3] + dcount)
+        return done
+
+    def _coarse_close(self):
+        acc, self.acc = self.acc, None
+        samples = acc["samples"]
+        last = samples[-1]
+        gap = self.last_coarse_t is None or last["t"] - self.last_coarse_t > self.coarse_s * METRICS_GAP_FACTOR
+        self.last_coarse_t = last["t"]
+        if gap:
+            for w in self.cwin.values():
+                w.clear()
+
+        def mean(vals, digits):
+            vals = [v for v in vals if isinstance(v, (int, float))]
+            return _r(sum(vals) / len(vals), digits) if vals else None
+
+        order, per = [], {}
+        for smp in samples:
+            for c in smp["copies"]:
+                if c["name"] not in per:
+                    order.append(c["name"])
+                    per[c["name"]] = []
+                per[c["name"]].append(c)
+        copies = []
+        counters = {k for k, _ in COUNTER_FIELDS}
+        for name in order:
+            es = per[name]
+            e = {"name": name, "up": es[-1]["up"], "metrics_ok": es[-1]["metrics_ok"]}
+            for f in COPY_FIELDS:
+                vals = [x[f] for x in es]
+                if f in counters:
+                    nn = [v for v in vals if v is not None]
+                    e[f] = nn[-1] if nn else None
+                else:
+                    e[f] = mean(vals, 2 if f in ("tok_per_step", "spec_steps_ps", "started_ps") else 1)
+            reasons = []
+            for x in es:
+                for r in (x.get("finish_ps") or {}):
+                    if r not in reasons:
+                        reasons.append(r)
+            e["finish_ps"] = ({r: mean([(x.get("finish_ps") or {}).get(r) for x in es], 3) for r in reasons}
+                              if reasons else None)
+            copies.append(e)
+        cards = []
+        ids = sorted({c["card"] for smp in samples for c in smp["cards"]})
+        for cid in ids:
+            es = [c for smp in samples for c in smp["cards"] if c["card"] == cid]
+            e = {"card": cid}
+            for f, digits in CARD_MEAN_FIELDS:
+                e[f] = mean([x.get(f) for x in es], digits)
+            cards.append(e)
+        for key in LAT_KEYS:
+            self.cwin[key].append(acc["hist"].get(key, EMPTY_DELTA if key in acc["exposed"] else None))
+        return {"seq": 0, "t": last["t"], "wall": last["wall"], "gap": gap, "port_waiting": mean([x["port_waiting"] for x in samples], 1),
+                "copies": copies, "cards": cards, "lat": {key: self._lat_of(self.cwin[key]) for key in LAT_KEYS}}
+
+    def flush_coarse(self):
+        """Finish the hour-view reading being collected (the sampler calls it when it stops)."""
+        if self.acc is not None and self.acc["samples"]:
+            c = self._coarse_close()
+            with self.cv:
+                self.cseq += 1
+                c["seq"] = self.cseq
+                self.coarse.append(c)
 
     # ---- the lazy sampler thread ----
     def touch(self):
@@ -1019,6 +1387,10 @@ class MetricsHistory:
         while True:
             with self.cv:
                 if self.stop_event.is_set() or self.last_read is None or self.clock() - self.last_read > self.idle_s:
+                    try:
+                        self.flush_coarse()     # the hour view's unfinished reading goes in before the thread ends
+                    except Exception:
+                        pass
                     self.thread = None          # nobody read for idle_s: end; the next read starts a new thread
                     return
             try:
@@ -1043,19 +1415,25 @@ class MetricsHistory:
             t.join(timeout=5)
 
     # ---- reading ----
-    def _snapshot_locked(self, since):
-        return {"schema_version": 1, "instance": self.instance, "interval_s": self.interval_s,
-                "window_s": self.window_s, "capacity": self.capacity, "idle_stop_s": self.idle_s, "seq": self.seq,
+    def _snapshot_locked(self, since, view="live"):
+        hour = view == "hour"
+        ring, seq = (self.coarse, self.cseq) if hour else (self.ring, self.seq)
+        return {"schema_version": 1, "view": "hour" if hour else "live", "instance": self.instance,
+                "interval_s": self.coarse_s if hour else self.interval_s,
+                "window_s": self.coarse_window_s if hour else self.window_s,
+                "capacity": self.coarse_capacity if hour else self.capacity, "idle_stop_s": self.idle_s, "seq": seq,
+                "lat_window_s": (LAT_WINDOW_COARSE * self.coarse_s) if hour else (LAT_WINDOW_SAMPLES * self.interval_s),
                 "sampling": self.thread is not None, "cards": [dict(c) for c in self.cards],
-                "samples": [s for s in self.ring if since is None or s["seq"] > since]}
+                "samples": [x for x in ring if since is None or x["seq"] > since]}
 
-    def snapshot(self, since=None):
+    def snapshot(self, since=None, view="live"):
         with self.cv:
-            return self._snapshot_locked(since)
+            return self._snapshot_locked(since, view)
 
-    def read(self, since=None, wait_s=1.5):
-        """What GET /ui/api/metrics answers: the samples after `since` (all without it). Keeps the sampler running; when
-        it had stopped (or never ran) this waits up to wait_s for its first new sample."""
+    def read(self, since=None, wait_s=1.5, view="live"):
+        """What GET /ui/api/metrics answers: the samples after `since` (all without it); view "hour" = the readings of the
+        last hour at coarse_s each. Keeps the sampler running; when it had stopped (or never ran) this waits up to wait_s
+        for its first new sample."""
         self.touch()
         with self.cv:
             fresh = bool(self.ring) and self.clock() - self.ring[-1]["t"] <= self.interval_s * METRICS_GAP_FACTOR
@@ -1066,4 +1444,4 @@ class MetricsHistory:
                     if left <= 0:
                         break
                     self.cv.wait(left)
-            return self._snapshot_locked(since)
+            return self._snapshot_locked(since, view)

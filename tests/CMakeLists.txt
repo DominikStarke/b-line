@@ -36,6 +36,7 @@ target_sources(xenithium-test-thinking-effort-host PRIVATE ${PROJECT_SOURCE_DIR}
 xenithium_test(fast-preset-host TIMEOUT 120 LIBS xenithium_serve)  # the opt-in "fast" preset: request field + XEN_PRESET_DEFAULT, never on tool turns / own system prompts, the voice prefix (byte-equal to tests/data/fast_preset_voice.txt, credit in NOTICE), the halved thinking budget
 target_sources(xenithium-test-fast-preset-host PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/options.cpp)
 target_compile_definitions(xenithium-test-fast-preset-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+xenithium_test(metrics-hist-host TIMEOUT 120 LIBS xenithium_serve Threads::Threads)  # c590: the /metrics latency and length histograms: bucket layouts (every vLLM le present), observe edges, merge, the stub engine's inter-token and per-request samples, observe() cost on the step thread
 xenithium_test(kernel-guard-host LIBS xenithium_util)  # bodogfoo's kernel < 7.2 guard for XEN_UNCOMPRESSED=all (issue #15): the release parse, the threshold, the override
 xenithium_test(bind-host TIMEOUT 120 LIBS xenithium_serve)  # issue #9's bind guard: the loopback default, the refusal of a non-loopback bind without an API key, --allow-insecure-bind / XEN_ALLOW_INSECURE_BIND acceptance, one loopback socket on the spare test port
 target_sources(xenithium-test-bind-host PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/options.cpp)  # the gate drives the server's own command line (server_cli::parse)

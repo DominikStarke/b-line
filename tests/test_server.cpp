@@ -5354,6 +5354,12 @@ void test_server(const std::string &tokdir) {
     expect(res.status == 200 && res.body.find("vllm:generation_tokens_total") != std::string::npos &&
                res.body.find("vllm:time_to_first_token_seconds_bucket") != std::string::npos,
            "server: /metrics carries the vllm:* counters and histograms");
+    expect(res.body.find("vllm:inter_token_latency_seconds_bucket{model_name=\"test-model\",le=\"0.008\"}") != std::string::npos &&
+               res.body.find("vllm:request_prompt_tokens_count") != std::string::npos &&
+               res.body.find("vllm:request_generation_tokens_sum") != std::string::npos &&
+               res.body.find("vllm:request_time_per_output_token_seconds_count") != std::string::npos &&
+               res.body.find("vllm:request_success_total{model_name=\"test-model\",finished_reason=\"length\"}") != std::string::npos,
+           "server: /metrics carries inter-token latency, per-request tokens and request_success_total (c590)");
   }
   r.srv->stop();
   r.th.join();

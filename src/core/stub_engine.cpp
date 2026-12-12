@@ -185,7 +185,10 @@ void StubEngine::loop() {
     }
 
     uint64_t drafts = 0, accepted = 0, generated = 0, finished = 0;
-    Histogram ttft_add, prefill_add, e2e_add;
+    TtftHistogram ttft_add, prefill_add;
+    RequestHistogram e2e_add;
+    ItlHistogram itl_add, tpot_add;
+    TokensHistogram plen_add, glen_add;
     uint64_t fin_by[Stats::kFinishKinds] = {};
     for (auto it = active_.begin(); it != active_.end();) {
       Req& r = it->second;
@@ -224,10 +227,16 @@ void StubEngine::loop() {
         ++drafts;
         accepted += e.n > 0 ? static_cast<uint64_t>(e.n - 1) : 0;
       }
-      if (!r.prefilled && e.n > 0) {
+      if (e.n > 0) {
         const auto t = clock::now();
-        ttft_add.observe(dsec(t - r.t_submit).count());
-        prefill_add.observe(dsec(t - r.t_admit).count());
+        if (!r.prefilled) {
+          ttft_add.observe(dsec(t - r.t_submit).count());
+          prefill_add.observe(dsec(t - r.t_admit).count());
+        } else {
+          itl_add.observe(dsec(t - r.t_last).count());
+        }
+        if (r.t_first_tok == clock::time_point{}) r.t_first_tok = t;
+        r.t_last = t;
       }
       r.prefilled = true;
       generated += e.n;
@@ -237,7 +246,11 @@ void StubEngine::loop() {
       events.push_back(std::move(e));
       if (done) {
         ++fin_by[static_cast<int>(fin)];
-        e2e_add.observe(dsec(clock::now() - r.t_submit).count());
+        const auto t_end = clock::now();
+        e2e_add.observe(dsec(t_end - r.t_submit).count());
+        if (r.generated > 1 && r.t_first_tok != clock::time_point{}) tpot_add.observe(dsec(t_end - r.t_first_tok).count() / (r.generated - 1));
+        plen_add.observe(static_cast<double>(r.prompt_len));
+        glen_add.observe(static_cast<double>(r.generated));
         ++finished;
         it = active_.erase(it);
       } else {
@@ -254,14 +267,13 @@ void StubEngine::loop() {
       stats_.generation_tokens += generated;
       stats_.requests_finished += finished;
       stats_.running = static_cast<uint32_t>(active_.size());
-      auto merge = [](Histogram& to, const Histogram& from) {
-        for (int i = 0; i <= Histogram::kBounds; ++i) to.bucket[i] += from.bucket[i];
-        to.sum += from.sum;
-        to.count += from.count;
-      };
-      merge(stats_.ttft, ttft_add);
-      merge(stats_.prefill_time, prefill_add);
-      merge(stats_.e2e, e2e_add);
+      merge_histogram(stats_.ttft, ttft_add);
+      merge_histogram(stats_.prefill_time, prefill_add);
+      merge_histogram(stats_.e2e, e2e_add);
+      merge_histogram(stats_.itl, itl_add);
+      merge_histogram(stats_.tpot, tpot_add);
+      merge_histogram(stats_.prompt_len, plen_add);
+      merge_histogram(stats_.generation_len, glen_add);
       for (int i = 0; i < Stats::kFinishKinds; ++i) stats_.finished_by[i] += fin_by[i];
     }
     if (!events.empty() && sink_) sink_->on_events(events.data(), events.size());

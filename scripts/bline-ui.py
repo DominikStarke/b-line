@@ -75,6 +75,8 @@ def main():
                     help="seconds between the Metrics tab's samples (default 2; 0.2-60)")
     ap.add_argument("--metrics-idle", type=float, default=None,
                     help="seconds after the last read of /ui/api/metrics before its sampling stops (default 30; 1-3600)")
+    ap.add_argument("--metrics-coarse", type=float, default=None,
+                    help="seconds per reading of the Metrics tab's last-hour view (default 10; never below --metrics-interval)")
     ap.add_argument("--ui-path", default=os.path.join(HERE, "ui", "index.html"),
                     help="the dashboard shell served on /ui (default: the repo's scripts/ui/index.html)")
     ap.add_argument("--key-file-display", default=None,

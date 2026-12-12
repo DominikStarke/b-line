@@ -30,8 +30,9 @@
 # GET /ui/api/models (key needed): the model picker's hardware + fit JSON (bline_ui_lib.build_models_payload).
 # GET / POST /ui/api/bench (key needed): the Benchmark tab - start or stop xenithium-bench's quick suite against this
 # port, and its state, log tail and results (bline_ui_lib.BenchRunner; nothing but the quick suite can be started).
-# GET /ui/api/metrics (key needed): the Metrics tab - the last 10 minutes of the copies' /metrics and the cards' power,
-# busy %, clock and VRAM, one sample every 2 s (bline_ui_lib.MetricsHistory). Read-only; sampled only while it is read.
+# GET /ui/api/metrics (key needed): the Metrics tab - the last 10 minutes of the copies' /metrics (rates, latency percentiles
+# from histogram deltas) and the cards' power, busy %, clock, temperature and VRAM, one sample every 2 s; ?view=hour = the
+# last hour at 10 s (bline_ui_lib.MetricsHistory). Read-only; sampled only while it is read.
 # --no-ui turns the /ui routes off; without scripts/bline_ui_lib.py next to this script they do not exist.
 import argparse
 import hashlib
@@ -235,6 +236,10 @@ def make_handler(pool, key, args, tracker=None):
                 if not b.up:
                     copies.append((b.name, False, None))
                     continue
+                if hasattr(UI, "scrape_copy_full"):   # + the latency histograms and finish reasons
+                    ok, m, hists, fin = UI.scrape_copy_full(b.host, b.port, timeout=1.0)
+                    copies.append((b.name, True, m if ok else None, hists, fin))
+                    continue
                 ok, m = UI.scrape_copy_metrics(b.host, b.port, timeout=1.0)
                 copies.append((b.name, True, m if ok else None))
             return copies, pool.waiting
@@ -242,7 +247,8 @@ def make_handler(pool, key, args, tracker=None):
         metrics = UI.MetricsHistory(metrics_source, sysfs_root=getattr(args, "sysfs", "/sys"),
                                     proc_root=getattr(args, "procfs", "/proc"),
                                     interval_s=getattr(args, "metrics_interval", None) or UI.METRICS_INTERVAL_S,
-                                    idle_s=getattr(args, "metrics_idle", None) or UI.METRICS_IDLE_S)
+                                    idle_s=getattr(args, "metrics_idle", None) or UI.METRICS_IDLE_S,
+                                    coarse_s=getattr(args, "metrics_coarse", None) or UI.COARSE_INTERVAL_S)
 
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -341,7 +347,8 @@ def make_handler(pool, key, args, tracker=None):
         def _serve_metrics(self, t0):
             # Read-only. ?since=<n> (the page's newest sample) gives only the newer samples; nothing else of the query is
             # read. Reading is what keeps the sampler running: it stops by itself when nobody has read for a while.
-            payload = metrics.read(UI.parse_since(self.path.partition("?")[2]))
+            q = self.path.partition("?")[2]
+            payload = metrics.read(UI.parse_since(q), view=UI.parse_view(q))
             self._send(200, payload, extra=dict(UI.UI_SECURITY_HEADERS))
             return self._log(200, None, t0)
 
@@ -569,6 +576,8 @@ def main():
                     help="seconds between the Metrics tab's samples (default 2; 0.2-60)")
     ap.add_argument("--metrics-idle", type=float, default=None,
                     help="seconds after the last read of /ui/api/metrics before its sampling stops (default 30; 1-3600)")
+    ap.add_argument("--metrics-coarse", type=float, default=None,
+                    help="seconds per reading of the Metrics tab's last-hour view (default 10; never below --metrics-interval)")
     ap.add_argument("--no-ui", action="store_true", help="do not serve /ui and its /ui/api routes (status, models, bench, metrics)")
     ap.add_argument("--bench-bin", default=None, help="the xenithium-bench binary the Benchmark tab runs (default <repo>/build/xenithium-bench)")
     ap.add_argument("--bench-runs", default=None, help="where its runs go (default $XEN_BENCH_RUNS, else ~/.xenithium/bench/runs)")

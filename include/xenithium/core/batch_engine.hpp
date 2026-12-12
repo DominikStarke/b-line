@@ -621,7 +621,8 @@ class BatchEngine final : public Engine {
     std::vector<int32_t> drafts;           // speculative: the drafts for the next step
     std::vector<int> tree;  // their parent rows when they are a tree (StepModel::draft_parents)
     clock::time_point t_submit, t_admit;
-    clock::time_point t_first{};       // XEN_REQ_LOG: its first emitted token
+    clock::time_point t_first{};       // its first emitted token (XEN_REQ_LOG, the time per output token)
+    clock::time_point t_last{};        // its latest step's first token (the inter-token latency)
     size_t cached = 0;                 // prompt tokens continued from the prefix cache (first event, XEN_REQ_LOG)
     uint32_t dec_steps = 0;            // XEN_REQ_LOG: decode steps it took part in
     uint64_t dec_peers = 0;            // XEN_REQ_LOG: the other requests in those steps, summed
@@ -844,6 +845,7 @@ class BatchEngine final : public Engine {
 
   mutable std::mutex stats_mu_;
   Stats stats_;
+  ItlHistogram itl_add_;  // the step thread's inter-token samples, added to stats_.itl under stats_mu_ at the step's end (no lock per token)
 
   // engine thread only
   std::deque<Submit> waiting_;
