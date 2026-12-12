@@ -31,7 +31,9 @@ what it installed before unless you pick another row, and the new presets are us
     table's figure if the driver counts shared memory), less the device memory this process allocated (counted in
     `l0::Context::alloc` / `free`, new `l0::device_bytes_in_use`), less `XEN_WSL_VRAM_MARGIN_GIB` (default 1.0). Every
     budget that read sysman (the auto hot-expert count, an auto KV pool, the qwen35 pool) works from it unchanged, with
-    one log line per card saying what it budgeted from. Outside WSL2 mode the function returns what it did before.
+    one log line per card saying what it budgeted from. Outside WSL2 mode the function returns what it did before. A
+    test switch, `XEN_WSL_ESTIMATE=1` (with WSL2 mode on), uses the estimate even where sysman reads the card, so the
+    two can be compared on a native Linux card.
   - `scripts/start-server.sh`: a context or KV pool you did not set yourself is capped at `XEN_WSL_CONTEXT_CAP`
     (131072; `off`) in WSL2 mode: the Qwen4 preset's 1M-token pool spilled into Windows' shared memory (20-44 tok/s
     instead of 270+). Your own `XEN_CONTEXT` / `XEN_KV_POOL_TOKENS` are kept. It passes `--wsl on|off` when it decided.

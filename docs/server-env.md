@@ -323,7 +323,9 @@ applies.
 | `XEN_WSL_KEEPALIVE_S` | The server, after this many seconds with no request running, waiting or being read, sends itself a greedy 1-token request of a fixed prompt and checks that its answer matches the first one (a mismatch: a loud WARNING and `xenithium:idle_keepalive_mismatches_total`). `--wsl-keepalive-s` wins. Default `30` in WSL2 mode, off elsewhere; `0` = off; `1..3600`; another value is refused (exit 2).<br><br>Gives: + the card's memory is not paged out while idle (the report: replies of `!!!!!` after ~4 minutes idle until a restart; a 1-token request every 45 s prevented it).<br>Takes: - one forward pass of a 6-token prompt per interval while idle; it shows in the request and token counters. |
 
 Every server (not only in WSL2 mode) also counts replies of one punctuation token 32 or more times in a row
-(`xenithium:garbage_replies_total`, with a WARNING line): what memory that came back wrong produces.
+(`xenithium:garbage_replies_total`, with a WARNING line): what memory that came back wrong produces. A test switch,
+`XEN_WSL_ESTIMATE=1` with WSL2 mode on, makes the engine use the estimate even where sysman reads the card (to compare
+the two on a native Linux card; [wsl.md](wsl.md#testing-on-linux)).
 
 ## Switches the server reads itself
 

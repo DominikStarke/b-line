@@ -180,6 +180,14 @@ void test_estimate() {
              !util::punctuation_only("42"),
          "not punctuation only: letters, empty, spaces, non-ASCII, digits");
   expect(util::kWslKeepaliveS == 30 && util::kGarbageRunTokens == 32, "defaults: keep-alive 30 s, garbage run 32 tokens");
+  {
+    EnvGuard g("XEN_WSL_ESTIMATE", nullptr);
+    const bool off_unset = !util::wsl_estimate_forced();
+    setenv("XEN_WSL_ESTIMATE", "0", 1);
+    const bool off_zero = !util::wsl_estimate_forced();
+    setenv("XEN_WSL_ESTIMATE", "1", 1);
+    expect(off_unset && off_zero && util::wsl_estimate_forced(), "XEN_WSL_ESTIMATE (the Linux test switch): unset / 0 off, 1 on");
+  }
 }
 
 // ---------------------------------------------------------------- the command line

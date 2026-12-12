@@ -137,6 +137,13 @@ instanceIdleTimeout=-1
   [install.md](install.md#low-ram-hosts-32-gb-system-ram)).
 - The server's own keep-alive covers the card's memory; `instanceIdleTimeout` covers the distro. Both are needed.
 
+## Testing on Linux
+
+Two parts can be checked on a native Linux card. `XEN_WSL=1 XEN_WSL_ESTIMATE=1` (a test switch) makes the engine use
+the estimate even though sysman reads the card: the `l0: WSL2 mode` line and the `hot experts N of 10240` it chose can
+then be set beside the count sysman gives the same settings without the switch. `XEN_WSL=1` alone turns on the
+128K cap and the keep-alive (watch `xenithium:idle_keepalive_total` grow while idle, and the first-check log line).
+
 ## What we ask WSL2 users to test
 
 We could not run any of this on Windows. If you have an Arc card there:

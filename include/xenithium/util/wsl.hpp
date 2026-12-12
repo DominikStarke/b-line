@@ -154,6 +154,13 @@ inline WslVram wsl_vram_estimate(uint64_t l0_total, const CardSpec *spec, uint64
   return out;
 }
 
+// XEN_WSL_ESTIMATE=1: a test switch. With WSL2 mode on, l0::vram_state uses the estimate even where sysman reads the
+// card, so the estimate's choices can be compared with sysman's on a native Linux card. Off (unset, empty, 0) otherwise.
+inline bool wsl_estimate_forced() {
+  const char *v = std::getenv("XEN_WSL_ESTIMATE");
+  return v && v[0] != '\0' && std::string_view(v) != "0";
+}
+
 // ---- the idle keep-alive --------------------------------------------------------------------------------------------
 // The server's default interval in WSL mode: a 1-token internal request after this many idle seconds (the report's
 // 45 s worked against a page-out after about 4 minutes; 30 s leaves room). 0 elsewhere.

@@ -531,7 +531,9 @@ VramState vram_state(const DeviceInfo &card) {
   static std::once_flag once;
   static bool sysman = false;
   std::call_once(once, [] { sysman = zesInit(0) == ZE_RESULT_SUCCESS; });
-  if (!sysman || !card.has_pci) return wsl_vram_state(card);
+  // XEN_WSL_ESTIMATE=1 (a test switch, with WSL2 mode on): the estimate even where sysman reads the card, so a native
+  // Linux card can show what the estimate chooses against what sysman would (docs/wsl.md, "Testing on Linux")
+  if (!sysman || !card.has_pci || (util::wsl_mode() && util::wsl_estimate_forced())) return wsl_vram_state(card);
   uint32_t nd = 0;
   if (zesDriverGet(&nd, nullptr) != ZE_RESULT_SUCCESS) return wsl_vram_state(card);
   std::vector<zes_driver_handle_t> drivers(nd);
