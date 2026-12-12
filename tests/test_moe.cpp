@@ -1454,17 +1454,15 @@ struct RouteCheck {
 };
 RouteCheck route_check(const std::vector<int32_t> &rids, const std::vector<float> &rtw, const std::vector<float> &rsg, const std::vector<float> &rlog,
                        const std::vector<int32_t> &dids, const std::vector<float> &dtw, const std::vector<float> &dsg, const std::vector<float> &dlog,
-                       int router_n, int K, int M, const char *tag) {
+                       int router_n, int E, int K, int M, const char *tag) {
   RouteCheck rc;
   double worst_gap = 0;
   for (int r = 0; r < M; ++r) {
     const size_t ro = static_cast<size_t>(r) * router_n, ko = static_cast<size_t>(r) * K;
-    const auto v = route_tol::judge(&rids[ko], &rtw[ko], &rlog[ro], &dids[ko], &dtw[ko], &dlog[ro], router_n, K);
+    const auto v = route_tol::judge(&rids[ko], &rtw[ko], &rlog[ro], &dids[ko], &dtw[ko], &dlog[ro], E, K);
     worst_gap = std::max(worst_gap, v.max_gap);
-    auto gate_ok = [&](float sg, const std::vector<float> &lg) {
-      return std::fabs(sg - 1.f / (1.f + std::exp(-route_tol::bf16_to_f(route_tol::bf16_bits_rne(lg[ro + router_n - 1]))))) <= 1e-6f;
-    };
-    const bool sg_ok = gate_ok(rsg[static_cast<size_t>(r)], rlog) && gate_ok(dsg[static_cast<size_t>(r)], dlog);
+    // the gate logit is entry E of the row; router_n (the row stride) is E + 1 padded to 16
+    const bool sg_ok = route_tol::gate_ok(rsg[static_cast<size_t>(r)], &rlog[ro], E) && route_tol::gate_ok(dsg[static_cast<size_t>(r)], &dlog[ro], E);
     rc.ok &= v.kind != route_tol::Kind::bad && sg_ok;
     rc.ties += v.kind == route_tol::Kind::boundary;
     if (v.kind == route_tol::Kind::exact && sg_ok) continue;
@@ -1805,7 +1803,7 @@ void test_rows(xenithium::Fabric &f, const Model &m0, const char *tag, int M) {
   f.compute(0).memcpy(rlog.data(), rs[0].logits, rlog.size() * 4).wait();
   std::vector<float> rsg(static_cast<size_t>(M));
   f.compute(0).memcpy(rsg.data(), rs[0].sg, rsg.size() * 4).wait();
-  const RouteCheck rcheck = route_check(rids, rtw, rsg, rlog, dids, dtw, dsg, dlog, d[0].w.router.n, K, M, tag);
+  const RouteCheck rcheck = route_check(rids, rtw, rsg, rlog, dids, dtw, dsg, dlog, d[0].w.router.n, m.s.experts, K, M, tag);
   const bool route = rcheck.ok;
   const auto dec16 = read16(f.compute(0), odec[0], static_cast<size_t>(M) * H);
   std::vector<float> dec(dec16.size());

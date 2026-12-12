@@ -74,7 +74,7 @@ int main() {
       const float *al = &blk[static_cast<size_t>(r) * n], *bl = &seq[static_cast<size_t>(r) * n];
       route_tol::host_route(al, d.E, K, ai.data(), aw.data());
       route_tol::host_route(bl, d.E, K, bi.data(), bw.data());
-      const auto v = route_tol::judge(ai.data(), aw.data(), al, bi.data(), bw.data(), bl, n, K);
+      const auto v = route_tol::judge(ai.data(), aw.data(), al, bi.data(), bw.data(), bl, d.E, K);
       max_gap = std::max(max_gap, v.max_gap);
       switch (v.kind) {
         case route_tol::Kind::exact: ++exact; break;
@@ -114,23 +114,39 @@ int main() {
     std::vector<float> aw(K), bw(K);
     route_tol::host_route(l.data(), E, K, ai.data(), aw.data());
     bi = ai, bw = aw;
-    expect(route_tol::judge(ai.data(), aw.data(), l.data(), bi.data(), bw.data(), l.data(), n, K).kind == route_tol::Kind::exact, "judge: identical routes are exact");
+    expect(route_tol::judge(ai.data(), aw.data(), l.data(), bi.data(), bw.data(), l.data(), E, K).kind == route_tol::Kind::exact, "judge: identical routes are exact");
     l2 = l;
     l2[static_cast<size_t>(ai[1])] += 0.0625f;  // a real difference: one logit moved four bf16 steps
     int32_t ci[8];
     float cw[8];
     route_tol::host_route(l2.data(), E, K, ci, cw);
-    expect(route_tol::judge(ci, cw, l2.data(), bi.data(), bw.data(), l.data(), n, K).kind == route_tol::Kind::bad, "judge: a logit off by more than the tolerance is bad");
+    expect(route_tol::judge(ci, cw, l2.data(), bi.data(), bw.data(), l.data(), E, K).kind == route_tol::Kind::bad, "judge: a logit off by more than the tolerance is bad");
     auto ids_bad = ai;
     std::swap(ids_bad[0], ids_bad[K - 1]);
     auto w_bad = aw;
     std::swap(w_bad[0], w_bad[K - 1]);
-    expect(route_tol::judge(ids_bad.data(), w_bad.data(), l.data(), bi.data(), bw.data(), l.data(), n, K).kind == route_tol::Kind::order ||
-               route_tol::judge(ids_bad.data(), w_bad.data(), l.data(), bi.data(), bw.data(), l.data(), n, K).kind == route_tol::Kind::bad,
+    expect(route_tol::judge(ids_bad.data(), w_bad.data(), l.data(), bi.data(), bw.data(), l.data(), E, K).kind == route_tol::Kind::order ||
+               route_tol::judge(ids_bad.data(), w_bad.data(), l.data(), bi.data(), bw.data(), l.data(), E, K).kind == route_tol::Kind::bad,
            "judge: a reordered list is order-only or bad, never a silent exact");
     auto ids_wrong = ai;
     ids_wrong[K - 1] = (ai[K - 1] + 1) % E;  // an id that is not the route of the logits, logits equal
-    expect(route_tol::judge(ids_wrong.data(), aw.data(), l.data(), bi.data(), bw.data(), l.data(), n, K).kind == route_tol::Kind::bad, "judge: ids that are not the route of their own logits are bad even with equal logits");
+    expect(route_tol::judge(ids_wrong.data(), aw.data(), l.data(), bi.data(), bw.data(), l.data(), E, K).kind == route_tol::Kind::bad, "judge: ids that are not the route of their own logits are bad even with equal logits");
+  }
+  {  // the device layout (c593 card run): the logit buffer's row stride is E + 1 padded to 16; the gate logit is entry E
+    const int E = 256, K = 8, ld = (E + 1 + 15) / 16 * 16;  // 272: entries E + 1 .. 271 are padding (zero weights: logit 0)
+    std::mt19937 rng(9);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> row(ld, 0.f);
+    for (int e = 0; e <= E; ++e) row[static_cast<size_t>(e)] = nd(rng) * 0.7f;
+    row[E] = 1.3f;  // the gate logit
+    std::vector<int32_t> ids(K);
+    std::vector<float> w(K);
+    route_tol::host_route(row.data(), E, K, ids.data(), w.data());
+    const float sg = 1.f / (1.f + std::exp(-rb(row[E])));  // what both paths store: sigmoid(bf16(logit E))
+    expect(route_tol::gate_ok(sg, row.data(), E), "gate check: sigmoid(bf16(logit E)) of the padded row matches");
+    const float old_sg_ref = 1.f / (1.f + std::exp(-rb(row[ld - 1])));  // the c593 first version read the last padded entry (logit 0 -> 0.5)
+    expect(std::fabs(sg - old_sg_ref) > 1e-3f, "the padded last entry is not the gate (reading it, as the first c593 version did, reports a false mismatch on every row)");
+    expect(route_tol::judge(ids.data(), w.data(), row.data(), ids.data(), w.data(), row.data(), E, K).kind == route_tol::Kind::exact, "judge on a padded row: identical routes are exact");
   }
   std::printf(g_fail ? "FAILED: %d failure(s)\n" : "all passed\n", g_fail);
   return g_fail ? 1 : 0;

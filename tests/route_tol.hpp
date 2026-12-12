@@ -65,11 +65,12 @@ struct Verdict {
 };
 
 // Row r of path A (moe_rows) against path B (decode). a_* / b_*: that path's device ids, top-k weights and fp32 router
-// logits (n = E + 1 entries, the last the shared gate's). exact: same ids in order, weights within wtol. order: same
+// logits (rows of the logit buffer: entries 0..E-1 the experts', entry E the shared gate's; the buffer's row stride is
+// padded past E + 1 (test_moe: a multiple of 16), so the padding is never read as a logit). exact: same ids in order, weights within wtol. order: same
 // set, other order, weights equal per id. boundary: they differ, but (1) every router logit of the row agrees to
 // within `tol` (relative to max(1, |logit|)), and (2) each path's device ids / weights equal the host route of its own
 // logits, i.e. the only difference between the paths is how a sub-tol logit difference rounded to bf16. Else bad.
-inline Verdict judge(const int32_t *ai, const float *aw, const float *al, const int32_t *bi, const float *bw, const float *bl, int n, int K,
+inline Verdict judge(const int32_t *ai, const float *aw, const float *al, const int32_t *bi, const float *bw, const float *bl, int E, int K,
                      double tol = 1.0 / 4096, double wtol = 1e-5) {
   Verdict v;
   if (std::equal(ai, ai + K, bi)) {
@@ -92,7 +93,7 @@ inline Verdict judge(const int32_t *ai, const float *aw, const float *al, const 
     }
   }
   v.kind = Kind::bad;
-  for (int e = 0; e < n; ++e) {
+  for (int e = 0; e <= E; ++e) {
     const double g = std::fabs(static_cast<double>(al[e]) - bl[e]) / std::max(1.0, std::fabs(static_cast<double>(bl[e])));
     if (g > v.max_gap) v.max_gap = g, v.worst_expert = e;
   }
@@ -103,7 +104,7 @@ inline Verdict judge(const int32_t *ai, const float *aw, const float *al, const 
   auto own = [&](const int32_t *ids, const float *w, const float *lg) {
     std::vector<int32_t> hi(static_cast<size_t>(K));
     std::vector<float> hw(static_cast<size_t>(K));
-    host_route(lg, n - 1, K, hi.data(), hw.data());
+    host_route(lg, E, K, hi.data(), hw.data());
     for (int j = 0; j < K; ++j)
       if (hi[static_cast<size_t>(j)] != ids[j] || std::fabs(hw[static_cast<size_t>(j)] - w[j]) > wtol) return false;
     return true;
@@ -118,6 +119,12 @@ inline Verdict judge(const int32_t *ai, const float *aw, const float *al, const 
   }
   v.kind = Kind::boundary;
   return v;
+}
+
+// The shared gate a path stores: sigmoid(bf16(router logit E)) per row (moe.cpp route: rt->shared_gate[r]; moe_rows
+// topk_row: sc.sg[r]); fp32, one per row, sigmoid already applied, not per token or per card.
+inline bool gate_ok(float sg, const float *row_logits, int E, float tol = 1e-6f) {
+  return std::fabs(sg - 1.f / (1.f + std::exp(-bf16_to_f(bf16_bits_rne(row_logits[E]))))) <= tol;
 }
 
 }  // namespace route_tol
