@@ -18,9 +18,9 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
-## 1.0 candidate (rc10) (Dec 2026, Eastern, unreleased): no more pauses while the spill index is written, Windows 11 + WSL2 mode, a model table with measured speeds in the installer, Benchmark and Metrics tabs in the web page, a 24 GB card preset, the optional DBlaze-FT drafter
+## 1.0 candidate (rc11) (Dec 2026, Eastern, unreleased): no more pauses while the spill index is written, Windows 11 + WSL2 mode, a model table with measured speeds in the installer, Benchmark and Metrics tabs in the web page, a 24 GB card preset, the optional DBlaze-FT drafter
 
-rc10 gives the same answers as rc9. With KV spill on, the spill index is written on its own thread, so a busy disk no
+rc11 gives the same answers as rc9 on the default path (the 17 to 32 slot opt-in is off unless set). With KV spill on, the spill index is written on its own thread, so a busy disk no
 longer pauses every user. Everything else is opt-in or only for new setups: WSL2 mode only turns on under WSL2 (or with
 `XEN_WSL=1`), the installer installs what it installed before unless you pick another row, and the new presets are used
 only by name.
@@ -30,7 +30,7 @@ only by name.
   and above 32. Measured (12 Dec, Arc Pro B70, rc9 against the flag): 2 cards 1,178 to 1,248 tok/s in all at 32 users (+5.9 %), 1
   card 810 to 850 (+4.9 %), each user about half as fast. Each extra slot takes about 0.10 GiB per card on one card and 0.05 on two,
   counted from the allocations in the launcher's plan and at load. With the variable unset nothing changes (it is read only
-  when `XEN_SLOTS` is above 16 on one or two cards). It is also a launcher setting ("17 to 32 slots on one or two cards"). Host tests: `q38-wins-host`, `launch`. Docs: `docs/server-env.md`, the cookbook.
+  when `XEN_SLOTS` is above 16 on one or two cards). It is also a normal launcher setting ("17 to 32 slots on one or two cards", under Capacity & memory, off by default). Host tests: `q38-wins-host`, `launch`. Docs: `docs/server-env.md`, the cookbook.
 - **Engine: no pause for everyone while the spill index is written** (Tier-2 KV spill on: `--kv-spill-dir`,
   `XEN_KV_SPILL_DIR`, or the installer's copies, which turn it on). rc9 rewrote `<spill dir>/index.bin` after every
   Tier-2 save and waited for its `fsync` on the scheduler thread; with the disk busy that held every user for 1 to 9 s
@@ -140,6 +140,7 @@ only by name.
   the whitelist, a failing and a stopped run, the single-copy UI, `--no-ui`) and the auditor allows the sixth fetch root
   `END_BENCH`; `test-install.sh` checks the table, a pick of another row (8-bit, Qwen3.8), a bad pick, flags deciding,
   and the WSL2 stop.
+- **Tests: `test-update-core` is deterministic** (it failed in about 3 of 12 runs): its fake repositories now get fixed commit dates, and the "non-TTY without --yes refused, tree unchanged" check compares the head of its own repository instead of another fake repository's. 20 of 20 runs pass.
 - **Tests: the `bench` host gate no longer fails in a container whose account is not the home folder's owner** (issue
   #6, reported by ufaf0052: 48 of 49 host gates in their Docker build, `HOME=/home/<them>`, the tests most likely run as
   another account such as root). Its "home path inside another path" case passed only when the login name equalled the
