@@ -735,7 +735,7 @@ METRICS_GAP_FACTOR = 3.0   # a sample more than 3 intervals after the one before
 XE_ACT_FREQ = ("tile0/gt0/freq0/act_freq",)            # MHz now; 0 while the GT is idle
 XE_MAX_FREQ = ("tile0/gt0/freq0/rp0_freq",)            # MHz, the hardware maximum
 XE_IDLE_MS = ("tile0/gt0/gtidle/idle_residency_ms",)   # ms the GT has spent idle (C6), cumulative
-XE_VRAM_TOTAL = ("tile0/physical_vram_size_bytes",)    # root-only on most kernels: then null
+XE_VRAM_TOTAL = ("tile0/physical_vram_size_bytes",)    # not present on every kernel (absent on octo's: its 12 cards have no such file): then null
 
 _SINCE_RE = re.compile(r"[0-9]{1,18}")
 _FDINFO_MEM = re.compile(r"drm-(resident|total)-(vram[0-9]+):\s*([0-9]+)\s*(B|KiB|MiB|GiB)?\s*$")

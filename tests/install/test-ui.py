@@ -1268,7 +1268,7 @@ def sec_metrics(work):
     devs = make_live_sysfs(sysroot, [(0, "0000:03:00.0"), (1, "0000:83:00.0")])
     gl = LIB.GpuLive(sysroot, proc)
     info, live = gl.read(100.0, 6.0)
-    check(S, "GpuLive: info per card (bdf, cap 275 W, max clock 2800 MHz, VRAM total null without the root-only file)",
+    check(S, "GpuLive: info per card (bdf, cap 275 W, max clock 2800 MHz, VRAM total null when the file is absent)",
           info == [{"card": 0, "bdf": "0000:03:00.0", "cap_w": 275.0, "max_freq_mhz": 2800, "vram_total_gib": None},
                    {"card": 1, "bdf": "0000:83:00.0", "cap_w": 275.0, "max_freq_mhz": 2800, "vram_total_gib": None}], info)
     check(S, "GpuLive: first read has clock, temp and VRAM but no power and no busy (no interval yet)",
