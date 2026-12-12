@@ -153,6 +153,7 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
                  cfg_.kv_spill_dir.c_str(), cfg_.kv_spill_gib, cfg_.kv_spill_records,
                  static_cast<long long>(cfg_.kv_spill_min_tokens));
     const std::string idx_path = cfg_.kv_spill_dir + "/index.bin";
+    idx_flush_.start(idx_path);
     const auto lres = spill_idx_.load_index_status(idx_path, m_.spill_model_tag());
     if (lres == model::KvSpillIndex::LoadResult::kTagMismatch) {
       std::fprintf(stderr,
@@ -198,7 +199,13 @@ BatchEngine::~BatchEngine() {
         if (spill_idx_.size() > n0) ++flushed;
       }
     }
-    spill_idx_.save_index(cfg_.kv_spill_dir + "/index.bin", m_.spill_model_tag());
+    // the index goes through the flusher thread like every save; the wait is capped (stop-lumnus gives 30 s in all,
+    // 20 s of it the slot flush above): an index not written in time leaves the last whole one on disk.
+    idx_flush_.save(spill_idx_.serialize_index(m_.spill_model_tag()));
+    const double left = std::max(2.0, 28.0 - dsec(clock::now() - t0).count());
+    const bool idx_ok = idx_flush_.flush(std::min(left, 8.0));
+    if (!idx_ok) std::fprintf(stderr, "engine: Tier-2 KV spill index write did not finish in time; the previous index stays\n");
+    idx_flush_.stop(0.0);
     if (flushed > 0 || timed_out)
       std::fprintf(stderr, "engine: Tier-2 KV spill shutdown flush wrote %d slot(s) in %.1f s%s\n", flushed,
                    dsec(clock::now() - t0).count(), timed_out ? " (20 s cap reached)" : "");
@@ -1793,7 +1800,7 @@ void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, boo
   e.kv_tokens = kv_key != 0 ? pos : 0;
   spill_idx_.add(std::move(e));
   for (const auto &[kv, sn] : spill_idx_.take_trimmed()) m_.spill_drop(kv, sn);  // the record bound's victims leave the store too
-  if (save_idx) spill_idx_.save_index(cfg_.kv_spill_dir + "/index.bin", m_.spill_model_tag());
+  if (save_idx) idx_flush_.save(spill_idx_.serialize_index(m_.spill_model_tag()));  // written by the flusher thread, not here
   {
     const double ms = dsec(clock::now() - t_spill).count() * 1e3;
     static const bool sp_log = util::env_flag("XEN_SPILL_LOG");

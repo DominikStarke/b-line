@@ -861,6 +861,7 @@ class BatchEngine final : public Engine {
   // bytes. spill_on_ is false unless the model has a store and the config names a directory: then none of this runs.
   bool spill_on_ = false;
   model::KvSpillIndex spill_idx_;
+  model::KvSpillIndexFlusher idx_flush_;  // index.bin is written on this thread (never fsynced on the scheduler thread)
   // The state a slot gives up goes to Tier-2: its newest snapshot's bytes and the KV page image below it, with the
   // tokens behind them in spill_idx_. `hist` is the sequence's tokens (a parked entry's history, or for a preempted
   // request its prompt and every token it emitted: what its next request will ask for).
