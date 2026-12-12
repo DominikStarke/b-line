@@ -412,7 +412,8 @@ With one copy there is no router: the server itself listens on your port with `-
 ## Web UI
 
 The install starts a built-in localhost web chat and status page at `/ui`: `scripts/ui/index.html`, one self-contained
-document (Chat, Status, Setup, Models and Benchmark tabs; no external resources of any kind; it talks only to this machine).
+document (Chat, Status, Metrics, Setup, Models and Benchmark tabs; no external resources of any kind; it talks only to this
+machine).
 
 - With several copies the router serves it on your port: `http://127.0.0.1:8000/ui`.
 - With one copy, `scripts/bline-ui.py` (started and supervised by `bline-ctl.sh`) serves it on its own port: your
@@ -433,6 +434,20 @@ document (Chat, Status, Setup, Models and Benchmark tabs; no external resources 
   (`XEN_BENCH_API_KEY`), never on its command line, and is cut out of the log lines the page shows. Runs are written
   where the launcher's Bench tab and `xenithium-bench compare` find them (`$XEN_BENCH_RUNS`, else
   `~/.xenithium/bench/runs`, named `<time>-ui-quick`). It needs `build/xenithium-bench` (built with the engine).
+- The **Metrics** tab draws the last 10 minutes as live charts, one reading every 2 s: decode speed (all requests and per
+  request), requests running and waiting, KV cache use, engine steps per second, tokens per step with the drafter, each
+  card's power and busy share, and the Tier-2 spill saves, restores and index moves and the preemptions as counters, with
+  the current values as tiles above and a table under every chart. `GET /ui/api/metrics` (key needed, the same headers as
+  `/ui/api/status`, read-only: GET and HEAD only) answers from a ring of 300 readings kept by the router or the
+  single-copy UI; `?since=N` returns only the readings after N. Readings are taken only while someone reads the route:
+  the first read starts one sampler thread, which ends 30 s after the last read, so with nobody watching nothing is
+  scraped or read (`--metrics-interval S`, `--metrics-idle S` change the 2 s and the 30 s). The page asks only while the
+  tab is shown and the browser tab is visible. Each reading is every copy's own `/metrics` plus, per card, from the xe
+  driver's sysfs with no root: the board power from the hwmon energy counter, the busy share from
+  `tile0/gt0/gtidle/idle_residency_ms` (the share of the interval the GT was not idle), the clock from
+  `tile0/gt0/freq0/act_freq`, and the VRAM your own programs hold on it from the kernel's DRM fdinfo (`/proc/<pid>/fdinfo`,
+  this user's processes only; `--procfs ''` turns it off). Reading the clock or the idle counter can wake a card the
+  driver had put to sleep (runtime power management); a card the server runs on is in use anyway.
 
 ## Start, stop, status
 

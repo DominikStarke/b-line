@@ -9,6 +9,8 @@
 # with wall time, so any two scrapes show movement the UI can rate. A message containing "THINK" streams
 # delta.reasoning chunks before delta.content; stream_options.include_usage adds a final usage chunk
 # (choices: []) last before [DONE].
+# --rich-metrics adds what the Metrics tab charts (waiting, drafter steps and accepted tokens, engine steps, the Tier-2
+# spill counters, preemptions), all moving with wall time. GET /fake/scrapes (no key) = how many /metrics reads it served.
 import argparse, json, math, os, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -19,13 +21,14 @@ ap.add_argument("--name", default="b")
 ap.add_argument("--key-file")
 ap.add_argument("--slow", type=float, default=1.5)
 ap.add_argument("--served")
+ap.add_argument("--rich-metrics", action="store_true")
 a = ap.parse_args()
 key = open(a.key_file).read().strip() if a.key_file else None
 
 MODEL = a.served or "qwen4-35b-a3b"
 T0 = time.monotonic()
 mlock = threading.Lock()
-mstate = {"gen": 0.0}   # tokens streamed by finished chats, added on top of the wall-time ramp
+mstate = {"gen": 0.0, "scrapes": 0}   # tokens streamed by finished chats (on top of the wall-time ramp); /metrics reads
 
 
 def metrics_text():
@@ -52,6 +55,15 @@ def metrics_text():
     metric("xenithium:kv_used_tokens", "gauge", "Pool tokens held by running requests (and parked prefix-cache sequences).", used)
     metric("vllm:generation_tokens_total", "counter", "Tokens generated.", gen)
     metric("xenithium:request_slots", "gauge", "Requests the engine runs at once (0 = unlimited).", slots)
+    if a.rich_metrics:   # 100 drafter steps/s with 200 accepted tokens/s = 3.0 tokens per step; 110 engine steps/s
+        metric("vllm:num_requests_waiting", "gauge", "Requests waiting to be scheduled.", float(int(el) % 3))
+        metric("vllm:spec_decode_num_drafts_total", "counter", "Speculative steps, one per request.", 100.0 * el)
+        metric("vllm:spec_decode_num_accepted_tokens_total", "counter", "Accepted draft tokens.", 200.0 * el)
+        metric("xenithium:engine_steps_total", "counter", "Engine steps.", 110.0 * el)
+        metric("xenithium:kv_spill_saves_total", "counter", "Sequences the RAM tier gave up that went to NVMe (Tier-2 spill).", float(int(el / 2)))
+        metric("xenithium:kv_spill_restores_total", "counter", "Requests continued from an NVMe record.", float(int(el / 3)))
+        metric("xenithium:kv_spill_index_moved_total", "counter", "NVMe reloads whose record moved in the index.", float(int(el / 10)))
+        metric("vllm:num_preemptions_total", "counter", "Requests preempted to free KV pages.", float(int(el / 5)))
     return ("\n".join(out) + "\n").encode()
 
 
@@ -90,7 +102,13 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             return self._json({"ok": True})
+        if self.path == "/fake/scrapes":   # test hook: the /metrics reads served so far
+            with mlock:
+                n = mstate["scrapes"]
+            return self._json({"scrapes": n})
         if self.path == "/metrics":   # no auth, like the real xenithium-server
+            with mlock:
+                mstate["scrapes"] += 1
             b = metrics_text()
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")

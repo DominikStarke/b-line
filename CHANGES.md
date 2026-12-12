@@ -18,7 +18,7 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
-## 1.0 candidate (rc10) (Dec 2026, Eastern, unreleased): no more pauses while the spill index is written, Windows 11 + WSL2 mode, a model table with measured speeds in the installer, a Benchmark tab in the web page, a 24 GB card preset, the optional DBlaze-FT drafter
+## 1.0 candidate (rc10) (Dec 2026, Eastern, unreleased): no more pauses while the spill index is written, Windows 11 + WSL2 mode, a model table with measured speeds in the installer, Benchmark and Metrics tabs in the web page, a 24 GB card preset, the optional DBlaze-FT drafter
 
 rc10 gives the same answers as rc9. With KV spill on, the spill index is written on its own thread, so a busy disk no
 longer pauses every user. Everything else is opt-in or only for new setups: WSL2 mode only turns on under WSL2 (or with
@@ -94,6 +94,18 @@ only by name.
   "stop"}` (one run at a time; nothing about the suite, URL or flags comes from the page). The key goes to the benchmark
   as `XEN_BENCH_API_KEY` in its environment, never on its command line, and is cut out of the log lines shown; the
   results are whitelisted to the headline numbers (no notes, no paths). `--bench-bin` / `--bench-runs` on both scripts.
+- **Web page: a Metrics tab.** Live charts of the last 10 minutes, a reading every 2 s: decode speed (all requests, per
+  request), requests running / waiting, KV cache use, engine steps per second, tokens per step with the drafter, each
+  card's power and busy share, and the Tier-2 spill saves / restores / index moves and preemptions as counters, with
+  tiles for the current values and a table view under each chart (plain SVG drawn by the page, no library; one y-axis
+  per chart, colours checked for colour blindness, light and dark). New `GET /ui/api/metrics` on the router and the
+  single-copy UI: behind the key, the same headers, read-only, a fixed ring of 300 readings (`?since=N` for the newer
+  ones). It reads the copies' `/metrics` and the cards' xe sysfs (energy, `gtidle` idle counter, `act_freq`; no root)
+  and the VRAM this user's programs hold (DRM fdinfo) only while someone reads it: one sampler thread, started by a
+  read, ending 30 s after the last one; with nobody watching nothing runs (host test: no scrape, no thread; while
+  watched, 1-3 ms of router CPU per reading with two stand-in copies and two cards). The page asks only while the tab
+  is shown and visible.
+  `--metrics-interval`, `--metrics-idle`, `--procfs` on both scripts. `test-ui.py` gets a `metrics` section.
 - **One 24 GB card**: presets `qwen4-35b-a3b-24gb` (text) and `qwen4-35b-a3b-24gb-vision` for one Arc Pro B60: 128K
   context and KV pool, 4 slots, `XEN_RESERVE=1.6`, the recorded hot-expert ranking, and a hot-expert ceiling of 9,500
   (vision off) / 8,500 (vision on), from the community reports (issue #6: the engine kept 9,051-9,182 on a native B60 at a

@@ -30,6 +30,8 @@
 # GET /ui/api/models (key needed): the model picker's hardware + fit JSON (bline_ui_lib.build_models_payload).
 # GET / POST /ui/api/bench (key needed): the Benchmark tab - start or stop xenithium-bench's quick suite against this
 # port, and its state, log tail and results (bline_ui_lib.BenchRunner; nothing but the quick suite can be started).
+# GET /ui/api/metrics (key needed): the Metrics tab - the last 10 minutes of the copies' /metrics and the cards' power,
+# busy %, clock and VRAM, one sample every 2 s (bline_ui_lib.MetricsHistory). Read-only; sampled only while it is read.
 # --no-ui turns the /ui routes off; without scripts/bline_ui_lib.py next to this script they do not exist.
 import argparse
 import hashlib
@@ -224,6 +226,23 @@ def make_handler(pool, key, args, tracker=None):
         bench = UI.BenchRunner(getattr(args, "bench_bin", None) or os.path.join(REPO_DIR, "build", "xenithium-bench"),
                                getattr(args, "bench_runs", None) or UI.default_bench_runs(),
                                bench_url(getattr(args, "listen", None) or "127.0.0.1:8000"), key)
+    metrics = None
+    if ui_on and hasattr(UI, "MetricsHistory"):
+        def metrics_source():
+            # each up copy's /metrics (no key: the server serves it openly), the down ones as such, and this port's queue
+            copies = []
+            for b in pool.backends:
+                if not b.up:
+                    copies.append((b.name, False, None))
+                    continue
+                ok, m = UI.scrape_copy_metrics(b.host, b.port, timeout=1.0)
+                copies.append((b.name, True, m if ok else None))
+            return copies, pool.waiting
+
+        metrics = UI.MetricsHistory(metrics_source, sysfs_root=getattr(args, "sysfs", "/sys"),
+                                    proc_root=getattr(args, "procfs", "/proc"),
+                                    interval_s=getattr(args, "metrics_interval", None) or UI.METRICS_INTERVAL_S,
+                                    idle_s=getattr(args, "metrics_idle", None) or UI.METRICS_IDLE_S)
 
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -319,6 +338,13 @@ def make_handler(pool, key, args, tracker=None):
             self._send(200, bench.status(), extra=dict(UI.UI_SECURITY_HEADERS))
             return self._log(200, None, t0)
 
+        def _serve_metrics(self, t0):
+            # Read-only. ?since=<n> (the page's newest sample) gives only the newer samples; nothing else of the query is
+            # read. Reading is what keeps the sampler running: it stops by itself when nobody has read for a while.
+            payload = metrics.read(UI.parse_since(self.path.partition("?")[2]))
+            self._send(200, payload, extra=dict(UI.UI_SECURITY_HEADERS))
+            return self._log(200, None, t0)
+
         def do_GET(self): self._handle()
         def do_POST(self): self._handle()
         def do_HEAD(self): self._handle()
@@ -362,6 +388,11 @@ def make_handler(pool, key, args, tracker=None):
                     self._err(401, "invalid or missing API key", "authentication_error", {"WWW-Authenticate": "Bearer"})
                     return self._log(401, None, t0)
                 return self._serve_bench(t0, n)
+            if path == "/ui/api/metrics" and metrics is not None and self.command in ("GET", "HEAD"):
+                if not self._authorized():   # checked before anything is read or sampled
+                    self._err(401, "invalid or missing API key", "authentication_error", {"WWW-Authenticate": "Bearer"})
+                    return self._log(401, None, t0)
+                return self._serve_metrics(t0)
             if not path.startswith("/v1/") and path != "/router/status":
                 self._err(404, "not found", "NotFoundError")
                 return self._log(404, None, t0)
@@ -532,7 +563,13 @@ def main():
                     help="key file path shown by /ui/api/status (the path only, never its content); default --key-file")
     ap.add_argument("--api-base", default=None, help="API base URL shown by /ui/api/status; default http://<listen>/v1")
     ap.add_argument("--sysfs", default="/sys", help="sysfs root to read GPU hwmon from (empty string disables)")
-    ap.add_argument("--no-ui", action="store_true", help="do not serve /ui, /ui/api/status and /ui/api/models")
+    ap.add_argument("--procfs", default="/proc",
+                    help="proc root the Metrics tab reads the cards' VRAM use from (DRM fdinfo; empty string disables)")
+    ap.add_argument("--metrics-interval", type=float, default=None,
+                    help="seconds between the Metrics tab's samples (default 2; 0.2-60)")
+    ap.add_argument("--metrics-idle", type=float, default=None,
+                    help="seconds after the last read of /ui/api/metrics before its sampling stops (default 30; 1-3600)")
+    ap.add_argument("--no-ui", action="store_true", help="do not serve /ui and its /ui/api routes (status, models, bench, metrics)")
     ap.add_argument("--bench-bin", default=None, help="the xenithium-bench binary the Benchmark tab runs (default <repo>/build/xenithium-bench)")
     ap.add_argument("--bench-runs", default=None, help="where its runs go (default $XEN_BENCH_RUNS, else ~/.xenithium/bench/runs)")
     args = ap.parse_args()

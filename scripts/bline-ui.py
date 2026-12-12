@@ -4,7 +4,7 @@
 #
 # bline-ui.py - the single-copy B-Line UI and proxy: one browser port for the dashboard (/ui), the
 # status JSON (/ui/api/status, mode "single"), the model picker JSON (/ui/api/models), the Benchmark tab's
-# /ui/api/bench (xenithium-bench's quick suite against this port), /health, and the
+# /ui/api/bench (xenithium-bench's quick suite against this port), the Metrics tab's /ui/api/metrics, /health, and the
 # OpenAI passthrough /v1/* (streaming SSE byte-for-byte) to the one copy given by --backend. Python 3
 # standard library only. /ui/api/models is served by the shared bline-router.py handler this file
 # reuses, behind the same Bearer _authorized() check as /ui/api/status.
@@ -69,6 +69,12 @@ def main():
     ap.add_argument("--key-file", help="file with the API key (one line); required when --listen is not the loopback")
     ap.add_argument("--api-base", default=None, help="API base URL shown by /ui/api/status; default http://<listen>/v1")
     ap.add_argument("--sysfs", default="/sys", help="sysfs root to read GPU hwmon from (empty string disables)")
+    ap.add_argument("--procfs", default="/proc",
+                    help="proc root the Metrics tab reads the cards' VRAM use from (DRM fdinfo; empty string disables)")
+    ap.add_argument("--metrics-interval", type=float, default=None,
+                    help="seconds between the Metrics tab's samples (default 2; 0.2-60)")
+    ap.add_argument("--metrics-idle", type=float, default=None,
+                    help="seconds after the last read of /ui/api/metrics before its sampling stops (default 30; 1-3600)")
     ap.add_argument("--ui-path", default=os.path.join(HERE, "ui", "index.html"),
                     help="the dashboard shell served on /ui (default: the repo's scripts/ui/index.html)")
     ap.add_argument("--key-file-display", default=None,
@@ -81,7 +87,7 @@ def main():
     ap.add_argument("--connect-timeout", type=float, default=5.0)
     ap.add_argument("--read-timeout", type=float, default=3600.0, help="seconds the copy may stay silent mid-answer")
     ap.add_argument("--client-timeout", type=float, default=120.0, help="seconds a silent client is dropped after")
-    ap.add_argument("--no-ui", action="store_true", help="do not serve /ui, /ui/api/status and /ui/api/models")
+    ap.add_argument("--no-ui", action="store_true", help="do not serve /ui and its /ui/api routes (status, models, bench, metrics)")
     ap.add_argument("--bench-bin", default=None, help="the xenithium-bench binary the Benchmark tab runs (default <repo>/build/xenithium-bench)")
     ap.add_argument("--bench-runs", default=None, help="where its runs go (default $XEN_BENCH_RUNS, else ~/.xenithium/bench/runs)")
     args = ap.parse_args()
