@@ -21,6 +21,7 @@ variables.
 ## Unreleased
 
 - The opt-in `XEN_MAX_OUTPUT_TOKENS` / `--max-output-tokens` setting caps generated tokens, including reasoning, for Chat Completions, Responses and Completions. The launcher exposes it as **Max output**. `0` disables the cap. (PR #19, TanWeiXuan)
+- Docker: `docker/Dockerfile` exposes the `XEN_DEPS_DEBS` build-arg in `deps` and `runtime` for pre-fetched locked PPA `.deb` files (covers only the locked PPA `.deb` files; the Ubuntu and Intel apt packages still need network access or a local apt mirror, and `--volume` is Podman-only). (PR #24, nilo85)
 
 ## 1.0 candidate (rc11) (Dec 2026, Eastern, unreleased): no more pauses while the spill index is written, Windows 11 + WSL2 mode, a model table with measured speeds in the installer, Benchmark and Metrics tabs in the web page, a 24 GB card preset, the optional DBlaze-FT drafter
 

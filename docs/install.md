@@ -253,6 +253,14 @@ code). `--build-from-source` forces the compile. It is not `--from-source`, whic
   oneAPI 2026.2 (`XEN_ONEAPI`), and optionally `ZE_LOADER_DIR` (`scripts/b70/build-ze-loader.sh`). The generic route, without our device-code step, is `scripts/build-host.sh [target...]`.
 - **In a container:** the Dockerfile's stages are `deps` (compiler, oneDNN, build tools from `scripts/install-deps.sh`), `build` (the engine, then the host gates) and `runtime`. `scripts/docker.sh build` builds all three. To use only the toolchain,
   `docker build -f docker/Dockerfile --target deps -t bline-deps .` gives an image with the compiler and nothing of ours; mount the source tree into it and run `scripts/build-host.sh` there. `memlock` must be unlimited when the server runs in a container (`compose.yaml` sets it).
+- **Pre-fetched locked PPA `.deb` files (Podman):** pass `XEN_DEPS_DEBS` with `--volume` to reuse a local folder of locked PPA `.deb` files (still sha256-checked against `docker/deps.lock`):
+  ```bash
+  podman build -t xenithium:beta \
+    --build-arg XEN_DEPS_DEBS=/debs \
+    --volume /path/to/locked-debs:/debs:ro \
+    -f docker/Dockerfile .
+  ```
+  This covers only the locked PPA `.deb` files — the Ubuntu and Intel apt packages in the same stages still come from the network (so a fully offline build needs a local apt mirror as well). `--volume` is Podman/Buildah-only (`docker build` does not have `--volume`).
 - **Before you start:** `scripts/install-deps.sh` (which the installer offers when oneAPI is missing) adds Intel's apt repository and the kobuk-team PPA, installs that PPA's GPU packages system-wide and pins them in `/etc/apt/preferences.d/xenithium-deps.pref`; that can hold back or downgrade the host's own GPU packages. If you would rather not, install the two oneAPI packages by hand, as the installer shows.
 - **Answers to read:** the server's `message.reasoning` (and `delta.reasoning` when streaming) hold the thinking; the reply is in `content`. `max_tokens` counts the reasoning tokens too, so a long thought can leave `content` empty: raise `max_tokens`, or set `XEN_THINKING_BUDGET` (see [qwen4-best-answers.md](qwen4-best-answers.md)).
 
