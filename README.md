@@ -532,6 +532,8 @@ scripts/docker.sh logs -f server
 scripts/docker.sh down
 ```
 
+To reuse pre-fetched locked PPA `.deb` files during a container build (Podman only, as `docker build` has no `--volume`), pass `--build-arg XEN_DEPS_DEBS=/debs --volume /path/to/locked-debs:/debs:ro` to `podman build -t xenithium:beta -f docker/Dockerfile .`. This covers only the locked PPA `.deb` files; the Ubuntu and Intel apt packages in the same stages still need network access (or a local apt mirror). See [docs/install.md](docs/install.md).
+
 </details>
 
 ---
