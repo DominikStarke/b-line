@@ -103,7 +103,7 @@ and names `ONEAPI_LIB`.
 **Ubuntu 24.04 hosts.** Intel's oneAPI 2026.2 apt packages require `glibc 2.43` (Ubuntu 26.04; Ubuntu 24.04 ships
 `glibc 2.39`). On Ubuntu 24.04 with a Linux 7.0+ kernel (`xe` driver), use the **Docker image** (`docker/Dockerfile`,
 `compose.yaml`, or `scripts/docker.sh`), which runs Ubuntu 26.04 and oneAPI 2026.2 inside the container over the host's
-kernel and `/dev/dri` (see [README: Run with Docker Compose](../README.md#run-with-docker-compose)). Testers have also
+kernel and `/dev/dri` (see [README: Deployment & Execution (Docker)](../README.md#-deployment--execution)). Testers have also
 run natively on Ubuntu 24.04.5 with kernel 7.0 (see [README Replications](../README.md#replications)), but that native
 24.04 path is **reported working only — exact oneAPI install details are unknown and not verified by us**.
 
@@ -129,8 +129,7 @@ cd ~/qwen4-port && scripts/b70/build.sh --test
 
 This is Xenithium's normal build (icpx, Release, Ninja, ahead-of-time code for Battlemage) with one change: a small
 `ocloc` wrapper goes first on `PATH`, so the device code is compiled by the 26.44 compiler. `--test` runs the CPU-only
-gates (`ctest -L host`). Expected: all pass except `thinking-budget-host` (fails 4 checks, the same as on the base
-before the port) and sometimes `launch-host` on a fresh tree ("MoE ranking none yet").
+gates (`ctest -L host`). Expected: all host gates pass.
 
 ### 4. Weights
 

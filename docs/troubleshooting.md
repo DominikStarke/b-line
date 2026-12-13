@@ -232,10 +232,10 @@ one chosen for it, once the folder held `--kv-spill-records` conversations (64 b
 rc8 has it (CHANGES.md, rc9).
 
 **Check.** `grep -cE 'runs again from token 0|outgrew the KV capacity' ~/.local/share/bline/logs/*.log` (or your server's
-log). On rc9, `curl -s http://127.0.0.1:8000/metrics | grep kv_spill_index_moved` (use your port) counts the reloads that
+log). On rc9 and later, `curl -s http://127.0.0.1:8000/metrics | grep kv_spill_index_moved` (use your port) counts the reloads that
 older releases would have done on the wrong record.
 
-**Fix.** Update to rc9 (`scripts/bline-ctl.sh update`). Until then, turn the spill off: `spill_gib=off` in
+**Fix.** Update to the latest release (rc9 or later) with `scripts/bline-ctl.sh update`. Until then, turn the spill off: `spill_gib=off` in
 `~/.local/share/bline/layout`, then `scripts/bline-ctl.sh stop` and `start`; with your own launch, drop `--kv-spill-dir`
 (and `XEN_KV_SPILL_DIR`), or add `--kv-spill-records 0`, which stops the bound that moves the records (the list of saved
 conversations then grows without a bound).
