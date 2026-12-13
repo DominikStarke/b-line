@@ -373,6 +373,7 @@ int server_main(int argc, char **argv) {
   // The request body cap: -1 = no limit (a reverse proxy caps instead), the default 64 MiB otherwise.
   scfg.limits.max_body_bytes = o.max_body_bytes < 0 ? static_cast<size_t>(-1) : static_cast<size_t>(o.max_body_bytes);
   if (o.max_body_bytes < 0) std::fprintf(stderr, "server: no request body limit (--max-body-bytes -1): a reverse proxy should cap it\n");
+  scfg.max_output_tokens = o.max_output_tokens;
   if (!o.api_key_file.empty()) {  // c112x: the key comes from a file, never from argv
     std::ifstream kf(o.api_key_file);
     std::string key((std::istreambuf_iterator<char>(kf)), std::istreambuf_iterator<char>());

@@ -18,6 +18,10 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
+## Unreleased
+
+- The opt-in `XEN_MAX_OUTPUT_TOKENS` / `--max-output-tokens` setting caps generated tokens, including reasoning, for Chat Completions, Responses and Completions. The launcher exposes it as **Max output**. `0` disables the cap. (PR #19, TanWeiXuan)
+
 ## 1.0 candidate (rc11) (Dec 2026, Eastern, unreleased): no more pauses while the spill index is written, Windows 11 + WSL2 mode, a model table with measured speeds in the installer, Benchmark and Metrics tabs in the web page, a 24 GB card preset, the optional DBlaze-FT drafter
 
 rc11 gives the same answers as rc9 on the default path (the 17 to 32 slot opt-in is off unless set). With KV spill on, the spill index is written on its own thread, so a busy disk no
