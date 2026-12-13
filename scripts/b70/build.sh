@@ -46,12 +46,11 @@ fi
 
 cmake -S . -B "$BUILD" -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Release "${EXTRA[@]}"
 cmake --build "$BUILD" -j "$JOBS" --target xenithium-server xenithium-bake xenithium-inspect xenithium-probe \
-  xenithium-bench xenithium-render-tokens
+  xenithium-bench xenithium-render-tokens xenithium-launch
 sha256sum "$BUILD/xenithium-server"
 
 if [ "${1:-}" = --test ]; then
-  # CPU-only gates. Known on every build of this branch: thinking-budget-host fails 4 checks (same on the base before
-  # the port); launch-host can fail with "MoE ranking none yet" on a fresh tree. Everything else should pass.
+  # CPU-only host test gates.
   cmake --build "$BUILD" -j "$JOBS"
-  ctest --test-dir "$BUILD" -L host --output-on-failure || true
+  ctest --test-dir "$BUILD" -L host --output-on-failure
 fi

@@ -65,7 +65,9 @@ RAM_MARGIN_GIB=8       # ... and wants this much more available
 LOW_RAM_COPY_GIB=3     # with the low-RAM settings a copy holds only its prefix cache (XEN_PREFIX_CACHE_GIB=3) in RAM, not the table
 SLOTS=16
 FROM_SOURCE=0
-DOWNLOADER=hf IMPORT_DIRS=() MIRROR=   # --downloader hf|native, --import-dir DIR (repeatable), --mirror NAME: the pre-baked model download
+DOWNLOADER=native
+IMPORT_DIRS=()
+MIRROR=
 BUILD_FROM_SOURCE=0         # --build-from-source: compile the engine here (what the installer always does)
 LOW_RAM_REQ=auto            # --low-ram auto|on|off
 LOW_RAM_BELOW_GIB=40        # auto: a host with less RAM than this gets the low-RAM settings (a 32 GB machine reads 30 GiB: MemTotal 31,472,492 kB)
@@ -143,8 +145,9 @@ Flags:
                         pinned in scripts/data/engine-release.json matches this machine (NEO compute runtime and oneAPI
                         versions, CPU, kernel, glibc, GPU), step 3 downloads and verifies it instead of compiling for 10-20
                         minutes; if it does not match, or none is pinned yet, step 3 compiles. Not --from-source (the model).
-  --downloader hf|native  (qwen4 pre-baked model) hf (default) is the Hugging Face tool; native is scripts/bline-fetch.py: progress
-                        with ETA, resume, every file's sha256 checked as it arrives, and a fallback to the next mirror
+  --downloader hf|native  native (default) is scripts/bline-fetch.py: no pipx/hf required, progress with ETA, resume,
+                        every file's checksum checked as it arrives, and mirror fallback (covers pre-baked models,
+                        drafters, and pinned Qwen3.8); hf uses the Hugging Face CLI (also used for --from-source)
   --import-dir DIR      (qwen4 pre-baked model, repeatable) look in DIR for model files you already have (any file name, any
                         folder; found by size, then sha256) and use them instead of downloading them; what is missing is
                         fetched with the native downloader. Nothing in DIR is changed. Needs the sizes list of the model
@@ -278,7 +281,10 @@ act() {  # act "what" cmd...   : dry-run prints, otherwise prints and runs
   fi
   plan "$what"; "$@"
 }
-fetch_import() {  # fetch_import DEST ARGS...: bline-fetch import-local; 3 (only part found) is fine, the download takes the rest
+fetch_data_dir() {
+  if [ -f "$DATA/mirrors.json" ]; then printf '%s' "$DATA"; else printf '%s' "$REPO/scripts/data"; fi
+}
+fetch_import() {
   local dest=$1; shift; local rc=0
   python3 -I "$REPO/scripts/bline-fetch.py" import-local --dest "$dest" "$@" || rc=$?
   [ $rc = 0 ] || [ $rc = 3 ] || die "bline-fetch import-local failed (exit $rc, see above); nothing was changed in the folders you gave."
@@ -845,7 +851,7 @@ if [ "$N_SMALL" -gt 0 ]; then
   # small cards: one card per copy (a 2-card copy of 12 GB cards is not what the preset budgets)
   COPIES_OF=1
   [ "$BITS" = 4 ] || die "--small-cards works with the 4-bit model only (the 8-bit experts are twice the size: 30 GiB in host RAM per copy over a 12-16 GB card)."
-  warn "10-16 GB card(s) found (--small-cards): EXPERIMENTAL. Qwen4-35B-A3B runs with most experts in host RAM, read over PCIe; the ${SMALL_CLASS} GB preset is used (context $([ "$SMALL_CLASS" = 12 ] && echo 65,536 || echo 131,072), 1 user per copy, no vision, no drafter). No native card has run it yet: speeds are ESTIMATES (docs/SMALLCARD.md)."
+  warn "10-16 GB card(s) found (--small-cards): EXPERIMENTAL. Qwen4-35B-A3B runs with most experts in host RAM, read over PCIe; the ${SMALL_CLASS} GB preset is used (context $([ "$SMALL_CLASS" = 12 ] && echo 65,536 || echo 131,072), 1 user per copy, DFlash 2 drafter on, no vision); not measured on a native ${SMALL_CLASS} GB card yet (speeds were measured on a capped 32 GB B70; docs/SMALLCARD.md)."
   [ "$N_B570" = 0 ] || warn "Arc B570 (10 GB) is below the 12 GB preset's budget: fewer experts stay in VRAM, so it is slower again. Untested."
   info "host RAM: expect to need about 45 GiB free for a copy (the 21 GB table + the experts that stay in RAM + working room); a 32 GB host: set XEN_PLE_RESIDENT=0 in $BLINE_HOME/copies.env (the table is then read from disk)."
 fi
@@ -1375,8 +1381,7 @@ elif [ $USE_PREBUILT = 1 ]; then
     ok "prebuilt engine installed in $BD"
   fi
 else
-  info "Compiles the server with oneAPI (about 10-20 minutes the first time) and runs the CPU-only tests."
-  info "Known: the test thinking-budget-host fails 4 checks (also on the base), launch-host can fail on a fresh tree."
+  info "Compiles the server with oneAPI (about 10-20 minutes the first time) and runs the CPU-only host tests."
   if [ $DRY = 1 ]; then plan "build"; info "(cd $REPO && NEO_DIR=$NEO_DIR ${LOADER_ENV[*]:1} $SCRIPTS/b70/build.sh --test) > $BLINE_HOME/logs/build.log"
   else
     [ -e "$BD" ] || added dir "$BD"
@@ -1478,7 +1483,12 @@ if [ "$MODEL_KIND" = qwen38 ]; then
       info "Integrity: after the download, sha256sum -c checks every file listed in $(basename "$Q38_SUMS"); the --revision pin covers the small non-LFS files."
     fi
     info "Plan: Intel's public AutoRound int4 checkpoint now; B-Line's own int4 (generic calibration only) will follow after quality checks (see docs/qwen38.md)."
-    need_hf
+    Q38_USE_NATIVE=0
+    if [ "$DOWNLOADER" = native ] && [[ $Q38_REV =~ ^[0-9a-f]{40}$ ]] && [ -n "$Q38_SUMS" ]; then
+      Q38_USE_NATIVE=1
+    else
+      need_hf
+    fi
     if [ -n "$(ls -A "$MODEL_OUT" 2>/dev/null)" ]; then
       if [ "$(classify "$MODEL_OUT")" = partial-q38 ] && is_added model "$MODEL_OUT"; then
         info "removing unfinished download at $MODEL_OUT (created by an earlier run of this installer)"
@@ -1489,7 +1499,16 @@ if [ "$MODEL_KIND" = qwen38 ]; then
     fi
     confirm "Download $Q38_REPO (about $Q38_DL_GIB GB)?" || die "download not confirmed."
     [ -e "$MODEL_OUT" ] || added model "$MODEL_OUT"; [ -e "$MODEL_OUT.part" ] || added model "$MODEL_OUT.part"
-    if [[ $Q38_REV =~ ^[0-9a-f]{40}$ ]]; then
+    if [ "$Q38_USE_NATIVE" = 1 ]; then
+      FA=(--target qwen38-model --manifest "$Q38_SUMS" --data-dir "$(fetch_data_dir)")
+      if [ ${#IMPORT_DIRS[@]} -gt 0 ]; then
+        IA=(); for d in "${IMPORT_DIRS[@]}"; do IA+=(--scan "$d"); done
+        act "look for Qwen3.8 files you already have (${IMPORT_DIRS[*]})" fetch_import "$MODEL_OUT.part" "${FA[@]}" "${IA[@]}"
+      fi
+      [ -z "${BLINE_FETCH_URL_TEMPLATE:-}" ] || FA+=(--url-template "$BLINE_FETCH_URL_TEMPLATE" --rev "$Q38_REV")
+      [ -z "$MIRROR" ] || FA+=(--mirror "$MIRROR")
+      act "download Qwen3.8-Flash-Next with bline-fetch (resumes where it stopped; every file is verified)" python3 -I "$REPO/scripts/bline-fetch.py" download --dest "$MODEL_OUT.part" "${FA[@]}" || die "$(q38_dl_fail_msg)"
+    elif [[ $Q38_REV =~ ^[0-9a-f]{40}$ ]]; then
       act "download Qwen3.8-Flash-Next (resumes where it stopped)" "${HF:-hf}" download "$Q38_REPO" --revision "$Q38_REV" --local-dir "$MODEL_OUT.part" || die "$(q38_dl_fail_msg)"
     else
       act "download Qwen3.8-Flash-Next (resumes where it stopped)" "${HF:-hf}" download "$Q38_REPO" --local-dir "$MODEL_OUT.part" || die "$(q38_dl_fail_msg)"
@@ -1526,15 +1545,30 @@ if [ "$MODEL_KIND" = qwen38 ]; then
   else
     info "The DFlash 2 drafter ($Q38_DRAFT_REPO, about $Q38_DRAFT_DL_GIB GB) is a third-party model by Inco AI (Apache-2.0)."
     info "It is downloaded directly from Hugging Face to your disk, NEVER re-hosted by B-Line. Check its licence on its Hugging Face page (or pass --no-drafter)."
-    need_hf
-    confirm "Download the DFlash 2 drafter (~$Q38_DRAFT_DL_GIB GB) from huggingface.co/$Q38_DRAFT_REPO?" || die "download not confirmed."
-    [ -e "$Q38_DRAFT_OUT" ] || added model "$Q38_DRAFT_OUT"
     Q38_DRAFT_SUMS=$(q38_sums "$Q38_DRAFT_MANIFEST" "$Q38_DRAFT_MANIFEST_OLD") || Q38_DRAFT_SUMS=
     if [[ $Q38_DRAFT_REV =~ ^[0-9a-f]{40}$ ]]; then
       [ -n "$Q38_DRAFT_SUMS" ] || die "no checksum list for $Q38_DRAFT_REPO at revision $Q38_DRAFT_REV: looked for $DATA/$Q38_DRAFT_MANIFEST and $DATA/$Q38_DRAFT_MANIFEST_OLD. Restore scripts/data/ and run again."
       info "Integrity: after the download, sha256sum -c checks every file listed in $(basename "$Q38_DRAFT_SUMS"); the --revision pin covers the small non-LFS files."
     fi
-    if [[ $Q38_DRAFT_REV =~ ^[0-9a-f]{40}$ ]]; then
+    Q38_DRAFT_NATIVE=0
+    if [ "$DOWNLOADER" = native ] && [[ $Q38_DRAFT_REV =~ ^[0-9a-f]{40}$ ]] && [ -n "$Q38_DRAFT_SUMS" ]; then
+      Q38_DRAFT_NATIVE=1
+    else
+      need_hf
+    fi
+    confirm "Download the DFlash 2 drafter (~$Q38_DRAFT_DL_GIB GB) from huggingface.co/$Q38_DRAFT_REPO?" || die "download not confirmed."
+    [ -e "$Q38_DRAFT_OUT" ] || added model "$Q38_DRAFT_OUT"
+    if [ "$Q38_DRAFT_NATIVE" = 1 ]; then
+      FA=(--target qwen38-drafter --manifest "$Q38_DRAFT_SUMS" --data-dir "$(fetch_data_dir)")
+      if [ ${#IMPORT_DIRS[@]} -gt 0 ] && [ -f "${Q38_DRAFT_SUMS}.sizes" ]; then
+        IA=(); for d in "${IMPORT_DIRS[@]}"; do IA+=(--scan "$d"); done
+        act "look for Qwen3.8 drafter files you already have (${IMPORT_DIRS[*]})" fetch_import "$Q38_DRAFT_OUT" "${FA[@]}" "${IA[@]}"
+      fi
+      _q38d_tpl=${BLINE_FETCH_DRAFTER_URL_TEMPLATE:-${BLINE_FETCH_URL_TEMPLATE:-}}
+      [ -z "$_q38d_tpl" ] || FA+=(--url-template "$_q38d_tpl" --rev "$Q38_DRAFT_REV")
+      [ -z "$MIRROR" ] || FA+=(--mirror "$MIRROR")
+      act "download the DFlash 2 drafter with bline-fetch" python3 -I "$REPO/scripts/bline-fetch.py" download --dest "$Q38_DRAFT_OUT" "${FA[@]}"
+    elif [[ $Q38_DRAFT_REV =~ ^[0-9a-f]{40}$ ]]; then
       act "download the DFlash 2 drafter" "${HF:-hf}" download "$Q38_DRAFT_REPO" --revision "$Q38_DRAFT_REV" --local-dir "$Q38_DRAFT_OUT"
     else
       warn "$Q38_DRAFT_REPO has no pinned commit revision in this pre-release checkout yet (Q38_DRAFT_REV=$Q38_DRAFT_REV)."
@@ -1596,7 +1630,9 @@ PY
     if [ "$BITS" = 8 ]; then info "It is Qwen4-35B-A3B quantized with BITS=8 scripts/b70/bake.sh (round-to-nearest, no calibration data); every file is checked against"
     else info "It is Qwen4-35B-A3B int4 with GPU-calibrated experts (AutoRound, public data only; not rebuilt by --from-source, which bakes round-to-nearest); every file is checked against"; fi
     info "scripts/data/$BAKED_MANIFEST before it is used. To build the same files yourself: --from-source$([ "$BITS" = 8 ] && echo " --bits 8")."
-    need_hf
+    if [ "$DOWNLOADER" != native ] && [ ${#IMPORT_DIRS[@]} -eq 0 ]; then
+      need_hf
+    fi
     # something of yours at MODEL_OUT: never written into (an unfinished bake of ours is the one exception, removed after the yes)
     stale=0
     if [ -n "$(ls -A "$MODEL_OUT" 2>/dev/null)" ]; then
@@ -1610,9 +1646,7 @@ PY
     fi
     [ -e "$MODEL_OUT" ] || added model "$MODEL_OUT"; [ -e "$MODEL_OUT.part" ] || added model "$MODEL_OUT.part"
     if [ "$DOWNLOADER" = native ] || [ ${#IMPORT_DIRS[@]} -gt 0 ]; then
-      # scripts/bline-fetch.py: reuse what --import-dir holds (size pre-filter, then sha256), fetch the rest with resume,
-      # mirror fallback and a sha256 check per file. The folder is verified again below like any other download.
-      FT=${BAKED_MANIFEST%.sha256}; FA=(--target "$FT" --data-dir "$DATA")
+      FT=${BAKED_MANIFEST%.sha256}; FA=(--target "$FT" --manifest "$DATA/$BAKED_MANIFEST" --data-dir "$(fetch_data_dir)")
       if [ ${#IMPORT_DIRS[@]} -gt 0 ]; then
         IA=(); for d in "${IMPORT_DIRS[@]}"; do IA+=(--scan "$d"); done
         act "look for model files you already have (${IMPORT_DIRS[*]})" fetch_import "$MODEL_OUT.part" "${FA[@]}" "${IA[@]}"
@@ -1621,7 +1655,7 @@ PY
       [ -z "$MIRROR" ] || FA+=(--mirror "$MIRROR")
       act "download the pre-baked model with bline-fetch (resumes where it stopped; every file's sha256 is checked)" python3 -I "$REPO/scripts/bline-fetch.py" download --dest "$MODEL_OUT.part" "${FA[@]}"
     else
-    act "download the pre-baked model (resumes where it stopped)" hf_dl "${HF:-hf}" "$BAKED_REPO" "$BAKED_REV" "$MODEL_OUT.part" "$BAKED_DL_GIB"
+      act "download the pre-baked model (resumes where it stopped)" hf_dl "${HF:-hf}" "$BAKED_REPO" "$BAKED_REV" "$MODEL_OUT.part" "$BAKED_DL_GIB"
     fi
     if [ $DRY = 1 ]; then plan "check the folder has only the listed files (no links), the format, the sha256 of every file, then rename $MODEL_OUT.part to $MODEL_OUT"
     else
@@ -1654,12 +1688,24 @@ PY
   else
     info "The DFlash2 drafter ($DRAFT_REPO, revision ${DRAFT_REV:0:12}, 0.8 GB) belongs to RadixArk. Its page lists Apache-2.0 (checked 8 Dec 2026);"
     info "it is downloaded from their page to your disk, not re-hosted by us. Read docs/drafting.md; keep its licence with any copy you share."
-    [ -n "$(hf_tool)" ] || [ ! -x "$HOME/.local/bin/hf" ] || export PATH="$HOME/.local/bin:$PATH"
-    HF=$(hf_tool)
-    [ -n "$HF" ] || [ $DRY = 1 ] || die "hf is missing: pipx install huggingface_hub (sudo apt install pipx first if needed), then run again."
-    confirm "Download the drafter (0.8 GB) from huggingface.co/$DRAFT_REPO?" || die "download not confirmed."
-    [ -e "$SRC_DIR/Qwen4-35B-A3B-Dflash2" ] || added model "$SRC_DIR/Qwen4-35B-A3B-Dflash2"
-    act "download the drafter" hf_dl "${HF:-hf}" "$DRAFT_REPO" "$DRAFT_REV" "$SRC_DIR/Qwen4-35B-A3B-Dflash2" 0.8
+    if [ "$DOWNLOADER" = native ] && [ -f "$DATA/qwen4-35b-a3b-dflash2.sha256" ]; then
+      confirm "Download the drafter (0.8 GB) from huggingface.co/$DRAFT_REPO?" || die "download not confirmed."
+      [ -e "$SRC_DIR/Qwen4-35B-A3B-Dflash2" ] || added model "$SRC_DIR/Qwen4-35B-A3B-Dflash2"
+      FA=(--target qwen4-35b-a3b-dflash2 --manifest "$DATA/qwen4-35b-a3b-dflash2.sha256" --data-dir "$(fetch_data_dir)")
+      if [ ${#IMPORT_DIRS[@]} -gt 0 ] && [ -f "$DATA/qwen4-35b-a3b-dflash2.sha256.sizes" ]; then
+        IA=(); for d in "${IMPORT_DIRS[@]}"; do IA+=(--scan "$d"); done
+        act "look for drafter files you already have (${IMPORT_DIRS[*]})" fetch_import "$SRC_DIR/Qwen4-35B-A3B-Dflash2" "${FA[@]}" "${IA[@]}"
+      fi
+      _q4d_tpl=${BLINE_FETCH_DRAFTER_URL_TEMPLATE:-${BLINE_FETCH_URL_TEMPLATE:-}}
+      [ -z "$_q4d_tpl" ] || FA+=(--url-template "$_q4d_tpl" --rev "$DRAFT_REV")
+      [ -z "$MIRROR" ] || FA+=(--mirror "$MIRROR")
+      act "download the drafter with bline-fetch" python3 -I "$REPO/scripts/bline-fetch.py" download --dest "$SRC_DIR/Qwen4-35B-A3B-Dflash2" "${FA[@]}"
+    else
+      need_hf
+      confirm "Download the drafter (0.8 GB) from huggingface.co/$DRAFT_REPO?" || die "download not confirmed."
+      [ -e "$SRC_DIR/Qwen4-35B-A3B-Dflash2" ] || added model "$SRC_DIR/Qwen4-35B-A3B-Dflash2"
+      act "download the drafter" hf_dl "${HF:-hf}" "$DRAFT_REPO" "$DRAFT_REV" "$SRC_DIR/Qwen4-35B-A3B-Dflash2" 0.8
+    fi
     verify_sums "$SRC_DIR/Qwen4-35B-A3B-Dflash2" "$DATA/qwen4-35b-a3b-dflash2.sha256" "the drafter" || die "the drafter does not match its sha256: delete $SRC_DIR/Qwen4-35B-A3B-Dflash2/model.safetensors and run again."
     mark_verified "$SRC_DIR/Qwen4-35B-A3B-Dflash2"
     DRAFTER_DIR=$SRC_DIR/Qwen4-35B-A3B-Dflash2

@@ -323,8 +323,67 @@ open(os.path.join(good, "config.json"), "ab").write(b"x")
 r = fetch("make-sizes", "--manifest", man, "--dir", good, "--out", os.path.join(work, "bad.sizes"))
 check("make-sizes: refuses a copy that does not match its sha256", r.returncode == 1 and not os.path.exists(os.path.join(work, "bad.sizes")), r.stderr)
 
+# ---- 4b comments and '# blob <git-sha1> <path>' entries (qwen38 manifests) ------------------------------------------
+def git_blob_oid(b):
+    return hashlib.sha1(("blob %d\0" % len(b)).encode("ascii") + b).hexdigest()
+
+
+BLOB_CONTENT = {
+    "model.safetensors": os.urandom(4096),
+    "config.json": b'{"architectures": ["DFlash2DraftModel"], "hidden_size": 2560}\n',
+    "README.md": b"# DFlash2 drafter\nApache-2.0\n",
+}
+bdata = os.path.join(work, "bdata")
+os.makedirs(bdata)
+bman = os.path.join(bdata, "draft.sha256")
+open(bman, "w").write(
+    "# header comment\n"
+    "%s  model.safetensors\n"
+    "# --- non-LFS files ---\n"
+    "# blob %s config.json\n"
+    "# blob %s README.md\n"
+    % (sha(BLOB_CONTENT["model.safetensors"]), git_blob_oid(BLOB_CONTENT["config.json"]),
+       git_blob_oid(BLOB_CONTENT["README.md"]))
+)
+bsizes = os.path.join(bdata, "draft.sha256.sizes")
+open(bsizes, "w").write("".join("%d  %s\n" % (len(b), n) for n, b in sorted(BLOB_CONTENT.items())))
+with fakeserver.Server({}, cert, key) as bs1, fakeserver.Server({}, cert, key) as bs2:
+    bs1.files = {"/d1/r1/" + n: b for n, b in BLOB_CONTENT.items()}
+    bs2.files = {"/d2/r1/" + n: b for n, b in BLOB_CONTENT.items()}
+    json.dump({"schema_version": 1, "targets": {"d": {"manifest": "draft.sha256", "sums_file": None, "mirrors": [
+        {"name": "m1", "url_template": bs1.base + "/d1/{rev}/{path}", "rev": "r1", "auth_env": None},
+        {"name": "m2", "url_template": bs2.base + "/d2/{rev}/{path}", "rev": "r1", "auth_env": None},
+    ]}}}, open(os.path.join(bdata, "mirrors.json"), "w"))
+    bdst = os.path.join(work, "blob-dl")
+    r = fetch("download", "--data-dir", bdata, "--target", "d", "--test-allow-insecure", "--backoff", "0", "--dest", bdst)
+    check("manifest with # comments and # blob git-sha1: downloads and verifies all files, exit 0",
+          r.returncode == 0 and all(open(os.path.join(bdst, n), "rb").read() == b for n, b in BLOB_CONTENT.items())
+          and not os.path.exists(os.path.join(bdst, "SHA256SUMS")), r.stderr)
+    bs1.files["/d1/r1/config.json"] = b'{"tampered": true}' + b" " * (len(BLOB_CONTENT["config.json"]) - 18)
+    bdst2 = os.path.join(work, "blob-fb")
+    r = fetch("download", "--data-dir", bdata, "--target", "d", "--test-allow-insecure", "--backoff", "0", "--dest", bdst2)
+    check("git-blob sha1 mismatch on mirror 1 falls back to mirror 2 and names mismatch",
+          r.returncode == 0 and "git-blob sha1 mismatch" in r.stderr
+          and open(os.path.join(bdst2, "config.json"), "rb").read() == BLOB_CONTENT["config.json"], r.stderr)
+    bimp_src = os.path.join(work, "blob-src")
+    os.makedirs(bimp_src)
+    for idx_b, (n, b) in enumerate(BLOB_CONTENT.items()):
+        open(os.path.join(bimp_src, "f%d.dat" % idx_b), "wb").write(b)
+    bimp_dst = os.path.join(work, "blob-imp")
+    r = fetch("import-local", "--data-dir", bdata, "--target", "d", "--dest", bimp_dst, "--scan", bimp_src, "--mode", "copy")
+    check("import-local with mixed sha256 and # blob git-sha1: imports all files, exit 0",
+          r.returncode == 0 and all(open(os.path.join(bimp_dst, n), "rb").read() == b for n, b in BLOB_CONTENT.items()),
+          r.stdout + r.stderr)
+    bm_out = os.path.join(work, "blob-made.sizes")
+    r = fetch("make-sizes", "--manifest", bman, "--dir", bdst, "--out", bm_out)
+    check("make-sizes with mixed sha256 and # blob git-sha1: exit 0 and covers every file",
+          r.returncode == 0 and set(blf.load_sizes(bm_out)) == set(BLOB_CONTENT), r.stderr)
+
 # ---- 5 the shipped data -------------------------------------------------------------------------------------------
 mj = json.load(open(os.path.join(REPO, "scripts", "data", "mirrors.json")))
+check("shipped mirrors.json: covers int4, int8, both drafters, and qwen38-model",
+      {"qwen4-35b-a3b-bline-int4", "qwen4-35b-a3b-bline-int8", "qwen4-35b-a3b-dflash2",
+       "qwen38-drafter", "qwen38-model"} <= set(mj["targets"]))
 check("shipped mirrors.json: every target's manifest exists, every URL is https, tokens only by env name",
       all(os.path.isfile(os.path.join(REPO, "scripts", "data", t["manifest"])) and all(m["url_template"].startswith("https://") and "{rev}" in m["url_template"] and "{path}" in m["url_template"]
                                                                                        for m in t["mirrors"]) for t in mj["targets"].values()))
@@ -332,11 +391,14 @@ inst = open(os.path.join(REPO, "scripts", "install.sh")).read()
 revs = {t["mirrors"][0]["rev"] for t in mj["targets"].values()}
 check("shipped mirrors.json: the revisions are the ones install.sh pins", all(r in inst for r in revs), revs)
 for tid in mj["targets"]:
-    sz = os.path.join(REPO, "scripts", "data", mj["targets"][tid]["manifest"] + ".sizes")
+    mpath = os.path.join(REPO, "scripts", "data", mj["targets"][tid]["manifest"])
+    sz = mpath + ".sizes"
+    check("shipped sizes list exists for %s" % tid, os.path.isfile(sz), sz)
     if os.path.isfile(sz):
-        listed = {l.split(None, 1)[1].strip() for l in open(sz) if l.strip()}
-        wanted = {l.split(None, 1)[1].strip().lstrip("*") for l in open(os.path.join(REPO, "scripts", "data", mj["targets"][tid]["manifest"])) if l.strip()}
-        check("shipped sizes list for %s covers every file of the checksum list" % tid, listed == wanted)
+        listed = set(blf.load_sizes(sz))
+        wanted = {rel for _, rel in blf.load_manifest(mpath)}
+        check("shipped sizes list for %s covers every file of the checksum list" % tid, listed == wanted,
+              "diff: %s" % (listed ^ wanted))
 
 n_ok, n = sum(results), len(results)
 print("\n%d passed, %d failed" % (n_ok, n - n_ok))

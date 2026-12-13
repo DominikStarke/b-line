@@ -363,6 +363,53 @@ try:
 except LIB.UpdateError as e:
     check("stage_new_engine: no build.sh and no fetch script refuses plainly", "build.sh" in str(e))
 
+# stage_new_engine: layout env vars (NEO_DIR, ZE_LOADER_DIR, XEN_ONEAPI, XEN_DNNL_ROOT) + progress streaming + log tee
+erepo = os.path.join(WORK, "envstagerepo")
+os.makedirs(os.path.join(erepo, "scripts", "b70"))
+env_dump = os.path.join(WORK, "env-build.txt")
+fetch_dump = os.path.join(WORK, "env-fetch.txt")
+with open(os.path.join(erepo, "scripts", "bline-engine-fetch.py"), "w") as f:
+    f.write("#!/usr/bin/env python3\nimport json, os, sys\n"
+            "open(%r, 'w').write(json.dumps({'argv': sys.argv[1:], 'NEO_DIR': os.environ.get('NEO_DIR'), "
+            "'ZE_LOADER_DIR': os.environ.get('ZE_LOADER_DIR'), 'XEN_ONEAPI': os.environ.get('XEN_ONEAPI'), "
+            "'XEN_DNNL_ROOT': os.environ.get('XEN_DNNL_ROOT')}))\n"
+            "sys.exit(3)\n" % fetch_dump)
+os.chmod(os.path.join(erepo, "scripts", "bline-engine-fetch.py"), 0o755)
+with open(os.path.join(erepo, "scripts", "b70", "build.sh"), "w") as f:
+    f.write("#!/bin/sh\n"
+            "printf 'NEO=%%s|ZE=%%s|ONEAPI=%%s|DNNL=%%s\\n' \"$NEO_DIR\" \"$ZE_LOADER_DIR\" \"$XEN_ONEAPI\" \"$XEN_DNNL_ROOT\" > %r\n"
+            "echo '-- Configuring done'\n"
+            "echo '[1/4] Building CXX object a.o'\n"
+            "echo '[4/4] Linking CXX executable xenithium-server'\n"
+            "echo '100%% tests passed, 0 tests failed out of 52'\n"
+            "mkdir -p \"$BUILD\"; printf 'E-ENV' > \"$BUILD/xenithium-server\"; chmod +x \"$BUILD/xenithium-server\"\n" % env_dump)
+os.chmod(os.path.join(erepo, "scripts", "b70", "build.sh"), 0o755)
+ehome = os.path.join(WORK, "envhome")
+os.makedirs(ehome)
+fake_lay = {
+    "neo_dir": "/opt/custom-neo-26.44",
+    "ze_loader": "/opt/custom-ze-1.34",
+    "xen_oneapi": "/opt/custom-oneapi-2026.2",
+    "xen_dnnl_root": "/opt/custom-dnnl-3.13",
+}
+ebuf = _io.StringIO()
+with contextlib.redirect_stdout(ebuf):
+    staged_env = LIB.stage_new_engine(erepo, os.path.join(erepo, "scripts"), os.path.join(WORK, "envbuild"),
+                                      layout=fake_lay, bline_home=ehome)
+out_env = ebuf.getvalue()
+fdump = json.loads(open(fetch_dump).read())
+log_txt = open(os.path.join(ehome, "logs", "update-build.log")).read()
+check("stage_new_engine: forwards layout env vars to check-compat (--neo-dir + env)",
+      fdump["NEO_DIR"] == "/opt/custom-neo-26.44" and fdump["ZE_LOADER_DIR"] == "/opt/custom-ze-1.34"
+      and fdump["XEN_ONEAPI"] == "/opt/custom-oneapi-2026.2" and fdump["XEN_DNNL_ROOT"] == "/opt/custom-dnnl-3.13"
+      and "--neo-dir" in fdump["argv"] and "/opt/custom-neo-26.44" in fdump["argv"])
+check("stage_new_engine: forwards layout env vars to build.sh",
+      open(env_dump).read().strip() == "NEO=/opt/custom-neo-26.44|ZE=/opt/custom-ze-1.34|ONEAPI=/opt/custom-oneapi-2026.2|DNNL=/opt/custom-dnnl-3.13")
+check("stage_new_engine: tees build.sh output to $BLINE_HOME/logs/update-build.log and streams [build] progress",
+      "[1/4] Building CXX object a.o" in log_txt and "[4/4] Linking CXX executable" in log_txt
+      and "[build] 1/4 targets" in out_env and "[build] 4/4 targets" in out_env
+      and "100% tests passed" in out_env and os.path.isfile(os.path.join(staged_env, "xenithium-server")))
+
 # swap_build_dir without a running stack: the old dir is kept as build_dir.prev
 old_bd = os.path.join(WORK, "swapbd")
 os.makedirs(old_bd)
