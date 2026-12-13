@@ -37,16 +37,12 @@ FROM deps AS build
 ARG XEN_BUILD_REV=
 COPY . /opt/xenithium
 ENV XEN_ONEAPI=/opt/intel/oneapi/2026.2
-# Same configure as scripts/build-host.sh (Release, icpx, AOT for bmg), then the host gates (ctest label host; the gpu
-# gates need the cards: run scripts/test.sh on the host or in the container). Exclude the two known branch host failures
-# (thinking-budget-host, and launch on a fresh tree) from the hard gate so any other host test failure still aborts the
-# image build; run those two as informational output only.
+# Same configure as scripts/build-host.sh (Release, icpx, AOT for bmg), then all host gates (ctest label host; the gpu
+# gates need the cards: run scripts/test.sh on the host or in the container).
 RUN bash -c 'set -euo pipefail; source scripts/oneapi-env.sh; \
       cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Release -DXENITHIUM_BUILD_REV="${XEN_BUILD_REV}"; \
       cmake --build build -j "$(nproc)"; \
-      ctest --test-dir build -L host -E "^(thinking-budget-host|launch)$" --output-on-failure; \
-      ctest --test-dir build -L host -R "^(thinking-budget-host|launch)$" --output-on-failure || \
-        echo "Note: known branch host test failure (thinking-budget-host / launch on a fresh tree); continuing." >&2'
+      ctest --test-dir build -L host --output-on-failure'
 # What the runtime image takes: the tools (not the test binaries) and the kernel library they load from build/.
 RUN mkdir -p /stage/build && \
     find build -maxdepth 1 -type f \( -name 'xenithium-*' ! -name 'xenithium-test-*' -o -name '*.so' \) \
