@@ -15,6 +15,7 @@ Exit codes: 0 ok/warn (no failures) | 1 one or more checks failed | 2 bad argume
 """
 import argparse
 import glob
+import http.client
 import importlib.util
 import json
 import os
@@ -68,6 +69,26 @@ def _read_text(path, default=""):
 
 def _reach(host):
     return "127.0.0.1" if host in ("0.0.0.0", "localhost", "", None) else host
+
+
+def _url_host(host):
+    """An IPv6 host needs [brackets] inside a URL, or "http://::1:8123/health" is not a parseable URL."""
+    host = host or ""
+    return "[%s]" % host if (":" in host and not host.startswith("[")) else host
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse every 3xx instead of following it: a redirect target is never this B-Line, and following one
+    would carry the Authorization header to whatever server the redirect names."""
+
+    def _refuse(self, req, fp, code, msg, headers):
+        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+
+    http_error_301 = http_error_302 = http_error_303 = http_error_307 = http_error_308 = _refuse
+
+
+# No proxy (HTTP_PROXY/http_proxy/HTTPS_PROXY/https_proxy are ignored) and no redirects.
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
 
 def _is_ui_front(layout):
@@ -365,13 +386,14 @@ PREBUILT_MARKER = os.path.join("build", ".bline-prebuilt.json")
 def _lib_matches(dirpath, patterns):
     """True when <dirpath>/lib/ (or dirpath itself) holds a file matching any pattern. A runtime-only host
     carries libdnnl.so.3 and NO unversioned libdnnl.so - that symlink ships with the -devel package - so
-    matching the glob is what keeps `doctor` from warning on a host that runs the prebuilt engine fine."""
+    matching the glob is what keeps `doctor` from warning on a host that runs the prebuilt engine fine.
+    A match must be a real file: a dangling symlink or a directory of that name is not a library."""
     if not dirpath or not os.path.isdir(dirpath):
         return False
     for base in (os.path.join(dirpath, "lib"), dirpath):
         for pat in patterns:
             try:
-                if glob.glob(os.path.join(base, pat)):
+                if any(os.path.isfile(p) for p in glob.glob(os.path.join(base, pat))):
                     return True
             except OSError:
                 continue
@@ -798,13 +820,22 @@ def check_settings(bline_home, repo, has_layout, settings_lib):
 
 
 def _http_get(url, headers=None, timeout=3):
+    """(status, body bytes) through _NO_PROXY_OPENER: no HTTP_PROXY, no redirect following, never raises."""
     req = urllib.request.Request(url, headers=headers or {}, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _NO_PROXY_OPENER.open(req, timeout=timeout) as r:
             return r.status, r.read()
     except urllib.error.HTTPError as e:
-        return e.code, e.read()
-    except OSError:
+        try:
+            body = e.read()
+        except (OSError, http.client.HTTPException):
+            body = b""
+        try:
+            e.close()
+        except Exception:
+            pass
+        return e.code, body
+    except (OSError, http.client.HTTPException):
         return 0, b""
 
 
@@ -828,7 +859,7 @@ def check_server_health(bline_home, layout, has_layout, live, update_lib):
     unhealthy = []
     for name, host, port in targets:
         alive = _proc_tagged(bline_home, name, update_lib)
-        code, _ = _http_get("http://%s:%d/health" % (host, port), timeout=3)
+        code, _ = _http_get("http://%s:%d/health" % (_url_host(host), port), timeout=3)
         healthy = (code == 200)
         statuses.append({"name": name, "port": port, "process_up": alive, "health_ok": healthy, "http_status": code})
         if not healthy:
@@ -858,7 +889,7 @@ def check_server_health(bline_home, layout, has_layout, live, update_lib):
             main_host, main_port = front, int(layout["ui_port"])
         else:
             main_host, main_port = targets[0][1], targets[0][2]
-        base = "http://%s:%d" % (main_host, main_port)
+        base = "http://%s:%d" % (_url_host(main_host), main_port)
         keyfile = layout.get("keyfile") or ""
         try:
             with open(keyfile, encoding="utf-8", errors="replace") as fh:

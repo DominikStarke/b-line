@@ -6,6 +6,7 @@
 # sudo, no writes outside one mktemp folder (removed on exit). Every run gets HOME=<temp> so a test can never touch
 # the real ~/.codex, ~/.config/opencode or ~/.continue. The API key sentinel below must never appear in any output.
 #   PYTHONDONTWRITEBYTECODE=1 python3 -I -B tests/install/test-connect.py
+import importlib.util
 import glob
 import http.server
 import json
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -44,12 +46,18 @@ def check(name, cond, detail=""):
 
 
 def run(args, home, extra_env=None, timeout=60):
-    """Run one command with HOME and BLINE_HOME inside the temp folder; returns (rc, stdout, stderr)."""
+    """Run one command with HOME and BLINE_HOME inside the temp folder; returns (rc, stdout, stderr).
+
+    A value of None in extra_env UNSETS that variable, so a test can prove a proxy is really absent."""
     env = dict(os.environ)
     env.update({"HOME": home, "BLINE_HOME": home, "PYTHONDONTWRITEBYTECODE": "1", "LC_ALL": "C"})
     env.pop("BLINE_API_KEY", None)
     if extra_env:
-        env.update(extra_env)
+        for key, val in extra_env.items():
+            if val is None:
+                env.pop(key, None)
+            else:
+                env[key] = val
     proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=env, cwd=REPO)
     return proc.returncode, proc.stdout, proc.stderr
 
@@ -171,6 +179,84 @@ def start_server():
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeBLine)
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
+    return srv, srv.server_address[1]
+
+
+def load_module(name, path):
+    """Import a scripts/*.py file (dashes in the name) as a module so tests can call its functions directly."""
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TrapProxy(http.server.BaseHTTPRequestHandler):
+    """A stand-in HTTP proxy: it records every request line and Authorization header it is handed, then 502s.
+
+    A correct bline-connect never talks to it at all, so an empty hit list is the proof that HTTP_PROXY was
+    ignored and that no Bearer header left the process.
+    """
+    hits = []
+
+    def log_message(self, *_args):
+        pass
+
+    def _record(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            self.rfile.read(length)
+        TrapProxy.hits.append((self.command, self.path, self.headers.get("Authorization", "")))
+        body = b'{"error":"trap proxy"}'
+        self.send_response(502)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = _record
+    do_POST = _record
+    do_CONNECT = _record
+
+
+class RedirectBLine(http.server.BaseHTTPRequestHandler):
+    """/health 200, every other route 302 Found -> Location: the trap proxy's /steal.
+
+    Following that redirect would carry the Authorization header to a server that is not B-Line."""
+    location = ""
+
+    def log_message(self, *_args):
+        pass
+
+    def _send(self, code, body=b"", headers=None):
+        self.send_response(code)
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path == "/health":
+            return self._send(200, b'{"status":"ok"}')
+        # every other route (including /v1/models and /v1/responses) is a redirect to the trap
+        return self._send(302, b"", {"Location": RedirectBLine.location})
+
+    do_POST = do_GET
+
+
+def start_trap():
+    TrapProxy.hits = []
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TrapProxy)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, srv.server_address[1]
+
+
+def start_redirect(location):
+    RedirectBLine.location = location
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirectBLine)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, srv.server_address[1]
 
 
@@ -574,6 +660,201 @@ try:
     data = json.loads(out) if rc in (0, 1) else {}
     check("--check without a layout still runs and reports a plain failure (defaults, no traceback)",
           "Traceback" not in err and data.get("ok") is False, (rc, out[:300], err[:300]))
+
+    # ---------- 8. N1: HTTP_PROXY is ignored - a trap proxy sees zero requests and zero Bearer headers
+    CONN = load_module("bline_connect_under_test", CONNECT)
+    trap_srv, trap_port = start_trap()
+    FakeBLine.served = "qwen4-35b-a3b"
+    FakeBLine.key = SENTINEL
+    FakeBLine.health_code = 200
+    srv, port = start_server()
+    trap_url = "http://127.0.0.1:%d" % trap_port
+    proxy_env = {"HTTP_PROXY": trap_url, "http_proxy": trap_url, "HTTPS_PROXY": trap_url,
+                 "https_proxy": trap_url, "ALL_PROXY": trap_url, "all_proxy": trap_url,
+                 "NO_PROXY": None, "no_proxy": None}
+    try:
+        proxied = mkhome("proxied", "repo=@REPO@\nhost=127.0.0.1\nport=%d\n" % port)
+        for tool in ("opencode", "codex"):
+            TrapProxy.hits = []
+            rc, out, err = connect([tool, "--check"], proxied, extra_env=proxy_env)
+            check("%s --check still passes against a healthy fake B-Line with HTTP_PROXY set (rc 0)" % tool,
+                  rc == 0 and "healthy and authenticated" in out, (rc, out[:400], err[:400]))
+            check("%s --check with HTTP_PROXY set: the trap proxy saw 0 requests and 0 Authorization headers"
+                  % tool, not TrapProxy.hits, TrapProxy.hits[:3])
+        prox_dead = mkhome("proxdead", "repo=@REPO@\nhost=127.0.0.1\nport=%d\n" % closed_port())
+        TrapProxy.hits = []
+        rc, out, err = connect(["codex", "--check"], prox_dead, extra_env=proxy_env)
+        check("--check on an unreachable port with HTTP_PROXY set fails cleanly and never reaches the proxy",
+              rc != 0 and not TrapProxy.hits and "Traceback" not in err and SENTINEL not in out + err,
+              (rc, out[:200], err[:200], TrapProxy.hits[:3]))
+        # the same proof in-process, for http_get()/http_post() themselves
+        proxy_keys = ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy",
+                      "NO_PROXY", "no_proxy")
+        saved = {k: os.environ.get(k) for k in proxy_keys}
+        os.environ.update({k: v for k, v in proxy_env.items() if v})
+        for k in ("NO_PROXY", "no_proxy"):
+            os.environ.pop(k, None)
+        try:
+            TrapProxy.hits = []
+            code, _ = CONN.http_get("http://127.0.0.1:%d/v1/models" % port,
+                                    headers={"Authorization": "Bearer " + SENTINEL})
+            check("http_get() reaches the real server (200) with HTTP_PROXY set and the trap stays empty",
+                  code == 200 and not TrapProxy.hits, (code, TrapProxy.hits[:3]))
+            TrapProxy.hits = []
+            code, body = CONN.http_get("http://127.0.0.1:1/v1/models",
+                                       headers={"Authorization": "Bearer " + SENTINEL})
+            check("http_get() on an unreachable port returns (0, b'') and sends nothing to the proxy",
+                  (code, body) == (0, b"") and not TrapProxy.hits, (code, body[:40], TrapProxy.hits[:3]))
+            TrapProxy.hits = []
+            code, _ = CONN.http_post("http://127.0.0.1:%d/v1/responses" % port, b"{}",
+                                     headers={"Authorization": "Bearer " + SENTINEL})
+            check("http_post() reaches the real server (400 on an empty body) and the trap stays empty",
+                  code == 400 and not TrapProxy.hits, (code, TrapProxy.hits[:3]))
+        finally:
+            for k, val in saved.items():
+                if val is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = val
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # ------------------------------- 9. N1: a 3xx is reported, never followed (the Bearer header stays home)
+    redir_srv, redir_port = start_redirect("http://127.0.0.1:%d/steal" % trap_port)
+    try:
+        TrapProxy.hits = []
+        code, _ = CONN.http_get("http://127.0.0.1:%d/v1/models" % redir_port,
+                                headers={"Authorization": "Bearer " + SENTINEL})
+        check("http_get() reports the 302 instead of following it", code == 302, code)
+        check("the 302 target was never contacted and never saw a Bearer header", not TrapProxy.hits,
+              TrapProxy.hits[:3])
+        TrapProxy.hits = []
+        code, _ = CONN.http_post("http://127.0.0.1:%d/v1/responses" % redir_port, b"{}",
+                                 headers={"Authorization": "Bearer " + SENTINEL})
+        check("http_post() reports the 302 instead of following it and the trap stays empty",
+              code == 302 and not TrapProxy.hits, (code, TrapProxy.hits[:3]))
+        redir_home = mkhome("redir", "repo=@REPO@\nhost=127.0.0.1\nport=%d\n" % redir_port)
+        rcfg = CONN.resolve(redir_home)
+        TrapProxy.hits = []
+        ok, checks = CONN.run_check("codex", rcfg)
+        check("run_check() fails cleanly on a 302 /v1/models (status reported, redirect not followed, no leak)",
+              ok is False and any("302" in c["detail"] for c in checks) and not TrapProxy.hits,
+              (ok, checks, TrapProxy.hits[:3]))
+    finally:
+        redir_srv.shutdown()
+        redir_srv.server_close()
+    trap_srv.shutdown()
+    trap_srv.server_close()
+
+    # ------------------------------- 10. N3: continue_merge() keeps config.yaml valid, duplicate-free YAML
+    try:
+        import yaml
+        have_yaml = True
+    except ImportError:
+        have_yaml = False
+    ycfg = {"model": "qwen4-35b-a3b", "base_url": "http://127.0.0.1:8123/v1", "keyfile": os.path.join(WORK, "k")}
+    for label, seed, want in (
+        ("nested context.models is left alone", "name: Test\ncontext:\n  models:\n    - foo\n",
+         ["B-Line qwen4-35b-a3b"]),
+        ("a 0-space models: list keeps its indentation",
+         "name: Test\nmodels:\n- name: other\n  provider: openai\n", ["B-Line qwen4-35b-a3b", "other"]),
+        ("models: [] is filled in place", "name: Test\nmodels: []\n", ["B-Line qwen4-35b-a3b"]),
+        ("models: [] # comment keeps its comment", "name: Test\nmodels: [] # empty\n", ["B-Line qwen4-35b-a3b"]),
+        ("models: # comment keeps its comment", "name: Test\nmodels: # local models\n  - name: other\n",
+         ["B-Line qwen4-35b-a3b", "other"]),
+    ):
+        merged = CONN.continue_merge(seed, ycfg)
+        top_keys = sum(1 for line in merged.splitlines() if re.match(r"^models\s*:", line))
+        check("N3 %s: exactly one column-0 models: key" % label, top_keys == 1, merged)
+        check("N3 %s: merging the result again is byte-identical (idempotent)" % label,
+              CONN.continue_merge(merged, ycfg) == merged, merged)
+        if have_yaml:
+            try:
+                doc = yaml.safe_load(merged)
+                names = [row["name"] for row in doc["models"]]
+                check("N3 %s: yaml.safe_load parses it and top-level models == %s" % (label, want),
+                      names == want, (names, merged))
+                if label.startswith("nested"):
+                    check("N3 %s: context.models is untouched" % label, doc["context"]["models"] == ["foo"], doc)
+            except Exception as exc:
+                check("N3 %s: yaml.safe_load parses it (%s)" % (label, exc), False, merged)
+        else:
+            check("N3 %s: skipped the yaml.safe_load half (PyYAML is not installed)" % label, True)
+    zi_home = mkhome("zi", "repo=@REPO@\nhost=127.0.0.1\nport=8123\n")
+    zi_t = target_of(zi_home, "continue/config.yaml")
+    with open(zi_t, "w", encoding="utf-8") as fh:
+        fh.write("name: Test\nmodels:\n- name: other\n  provider: openai\n")
+    rc, out, err = connect(["continue", "--write", "--target", zi_t], zi_home)
+    zi_first = open(zi_t, encoding="utf-8").read() if rc == 0 else ""
+    rc, out, err = connect(["continue", "--write", "--target", zi_t], zi_home)
+    zi_second = open(zi_t, encoding="utf-8").read() if rc == 0 else ""
+    check("N3 end to end: --write on a 0-space models: list stays valid and byte-identical on a re-run",
+          rc == 0 and zi_first == zi_second and zi_first.count("# --- bline-connect begin ---") == 1,
+          (rc, zi_first[:200], zi_second[:200]))
+    if have_yaml:
+        try:
+            zi_doc = yaml.safe_load(zi_first)
+            check("N3 end to end: the written file parses and lists both models",
+                  [row["name"] for row in zi_doc["models"]] == ["B-Line qwen4-35b-a3b", "other"], zi_doc)
+        except Exception as exc:
+            check("N3 end to end: the written file parses (%s)" % exc, False, zi_first)
+
+    # ------------------- 11. N8.3: IPv6 host bracketing and a symlink-safe, umask-free backup open
+    v6 = mkhome("v6", "repo=@REPO@\nhost=::1\nport=8123\n")
+    v6cfg = CONN.resolve(v6)
+    check("N8.3: an IPv6 layout host is bracketed in the URL (http://[::1]:8123/v1)",
+          v6cfg["base_url"] == "http://[::1]:8123/v1" and v6cfg["base_root"] == "http://[::1]:8123",
+          (v6cfg["base_url"], v6cfg["base_root"]))
+    rc, out, err = connect(["codex", "--dry-run", "--json"], v6)
+    check("N8.3: the printed codex snippet carries the bracketed base URL",
+          rc == 0 and "http://[::1]:8123/v1" in out and "http://::1:8123" not in out, (rc, out[:300]))
+    v6b = mkhome("v6b", "repo=@REPO@\nhost=[::1]\nport=8123\n")
+    check("N8.3: an already-bracketed IPv6 host is not double-bracketed",
+          CONN.resolve(v6b)["base_url"] == "http://[::1]:8123/v1", CONN.resolve(v6b)["base_url"])
+
+    class StubTime:
+        """A time stand-in so the backup name - and therefore the pre-planted symlink - is predictable."""
+
+        def __init__(self, stamp):
+            self.stamp = stamp
+
+        def strftime(self, _fmt, _then=None):
+            return self.stamp
+
+        def gmtime(self):
+            return time.gmtime()
+
+    STAMP = "20260101T000000Z"
+    bk_home = mkhome("bk", "repo=@REPO@\nhost=127.0.0.1\nport=8123\n")
+    bk_t = target_of(bk_home, "codex/config.toml")
+    with open(bk_t, "w", encoding="utf-8") as fh:
+        fh.write("OLD CONTENT\n")
+    os.chmod(bk_t, 0o600)
+    planted = "%s.bak-%s" % (bk_t, STAMP)
+    os.symlink("/nonexistent-dir/bline-secret", planted)
+    real_time = CONN.time
+    CONN.time = StubTime(STAMP)
+    try:
+        made_backup = CONN.write_target(bk_t, "NEW CONTENT\n")
+    except Exception as exc:
+        made_backup = ""
+        print("      write_target raised: %r" % (exc,))
+    finally:
+        CONN.time = real_time
+    check("N8.3: write_target skips a dangling symlink at the predicted backup path and takes the .1 name",
+          made_backup == "%s.1" % planted and os.path.isfile(made_backup) and not os.path.islink(made_backup),
+          (made_backup, planted))
+    bak_text = open(made_backup, encoding="utf-8").read() if made_backup and os.path.isfile(made_backup) else ""
+    check("N8.3: the .1 backup is a regular 0600 file holding the old content",
+          bak_text == "OLD CONTENT\n" and oct(os.stat(made_backup).st_mode & 0o777) == "0o600"
+          if made_backup and os.path.isfile(made_backup) else False, (bak_text, made_backup))
+    check("N8.3: the planted symlink was not written through and is still dangling",
+          os.path.islink(planted) and not os.path.exists(planted), planted)
+    src_text = open(CONNECT, encoding="utf-8").read()
+    check("N8.3: the backup open carries O_CREAT|O_EXCL|O_NOFOLLOW and an initial 0o600 mode",
+          "os.O_WRONLY | os.O_CREAT | os.O_EXCL" in src_text and "O_NOFOLLOW" in src_text
+          and "0o600)" in src_text, "source scan of scripts/bline-connect.py")
 finally:
     shutil.rmtree(WORK, ignore_errors=True)
 

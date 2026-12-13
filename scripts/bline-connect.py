@@ -17,13 +17,17 @@ name only (env_key = "BLINE_API_KEY", "{env:BLINE_API_KEY}", ${{ secrets.BLINE_A
 command that reads the key file at launch time ($(cat <keyfile>), shell-quoted). --write backs up an existing file
 (<target>.bak-<YYYYMMDDTHHMMSSZ>) and then replaces it atomically, refuses a symlink target, and never
 silently clobbers a corrupt opencode.json.
+--check talks to B-Line through an opener that ignores HTTP_PROXY/http_proxy/HTTPS_PROXY/https_proxy and
+refuses every 3xx redirect, so a Bearer key can never reach a proxy or a redirect target.
 
 Pure Python 3 standard library, works under `python3 -I`, writes no bytecode.
 Exit codes: 0 done/healthy | 1 a --write or --check step failed | 2 bad arguments or a refused write.
 """
 import argparse
+import http.client
 import json
 import os
+import re
 import shlex
 import stat
 import sys
@@ -48,6 +52,24 @@ HTTP_TIMEOUT = 5
 
 class Refused(Exception):
     """A safe-to-show refusal: printed as one plain line, exit 2."""
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse every 3xx instead of following it.
+
+    A redirect target is never the B-Line front door, so following one would hand the Authorization header to
+    whatever server the redirect names. Raising HTTPError here keeps the status visible to the caller and the
+    key at home.
+    """
+
+    def _refuse(self, req, fp, code, msg, headers):
+        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+
+    http_error_301 = http_error_302 = http_error_303 = http_error_307 = http_error_308 = _refuse
+
+
+# An opener with NO proxy (HTTP_PROXY/http_proxy/HTTPS_PROXY/https_proxy are ignored) and NO redirects.
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
 
 def _reach(host):
@@ -106,12 +128,14 @@ def resolve(bline_home):
         model = MODELS_BY_KIND.get(kind, DEFAULT_MODEL)
         model_source = "model_kind=%s default" % kind
     keyfile = (lay.get("keyfile") or "").strip() or os.path.join(bline_home, "api-key")
+    # An IPv6 host needs [brackets] in a URL: "http://::1:8123" is not a parseable URL.
+    url_host = "[%s]" % host if (":" in host and not host.startswith("[")) else host
     return {
         "host": host,
         "port": port,
         "port_source": source,
-        "base_root": "http://%s:%s" % (host, port),
-        "base_url": "http://%s:%s/v1" % (host, port),
+        "base_root": "http://%s:%s" % (url_host, port),
+        "base_url": "http://%s:%s/v1" % (url_host, port),
         "model": model,
         "model_source": model_source,
         "model_kind": (lay.get("model_kind") or "qwen4").strip() or "qwen4",
@@ -208,38 +232,75 @@ def opencode_launch(cfg):
     return "%s opencode" % _export_cmd(cfg["keyfile"])
 
 
-def continue_block(cfg):
+def continue_block(cfg, indent="  "):
+    """The managed block. Every line inside it is prefixed by `indent`, so the block can sit under a top-level
+    `models:` list written at 0-space or 2-space indentation (an empty indent yields the 0-space form)."""
     return "\n".join([
         BEGIN,
-        "  - name: B-Line %s" % cfg["model"],
-        "    provider: openai",
-        "    model: %s" % cfg["model"],
-        "    apiBase: %s" % cfg["base_url"],
-        "    apiKey: ${{ secrets.BLINE_API_KEY }}",
-        "    roles:",
-        "      - chat",
-        "      - edit",
-        "      - apply",
+        indent + "- name: B-Line %s" % cfg["model"],
+        indent + "  provider: openai",
+        indent + "  model: %s" % cfg["model"],
+        indent + "  apiBase: %s" % cfg["base_url"],
+        indent + "  apiKey: ${{ secrets.BLINE_API_KEY }}",
+        indent + "  roles:",
+        indent + "    - chat",
+        indent + "    - edit",
+        indent + "    - apply",
         END,
     ]) + "\n"
 
 
+def _detect_list_indent(lines, start_idx):
+    """The indentation a `models:` list uses below line start_idx: "" for a 0-space list, the exact leading
+    whitespace for an indented one, "  " when the next line is another top-level key or the file ends."""
+    for line in lines[start_idx:]:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if line.startswith("- ") or line == "-":
+            return ""
+        m = re.match(r"^(\s+)-(?:\s|$)", line)
+        if m:
+            return m.group(1)
+        return "  "
+    return "  "
+
+
 def continue_merge(existing_text, cfg):
-    """Insert the managed model entry under the top-level `models:` key of config.yaml (or create the file)."""
-    block = continue_block(cfg)
+    """Insert the managed model entry under the top-level `models:` key of config.yaml (or create the file).
+
+    Only a column-0 `models:` is Continue's model list: an indented `  models:` under `context:` is a different
+    key and is left alone. `models: []` and `models: # comment` are that same key and are filled in place, so
+    the file never ends up with two top-level `models:` keys.
+    """
     if not existing_text.strip():
-        return "name: B-Line Local\nversion: 1.0.0\nschema: v1\nmodels:\n" + block
+        return "name: B-Line Local\nversion: 1.0.0\nschema: v1\nmodels:\n" + continue_block(cfg, "  ")
     lines = existing_text.splitlines()
     for i, line in enumerate(lines):
         if line.strip() == BEGIN:
             for j in range(i + 1, len(lines)):
                 if lines[j].strip() == END:
-                    return "\n".join(lines[:i] + block.splitlines() + lines[j + 1:]) + "\n"
+                    # A re-run must be byte-identical: reuse the indentation this block already has.
+                    indent = None
+                    for inner in lines[i + 1:j]:
+                        m = re.match(r"^(\s*)-(?:\s|$)", inner)
+                        if m:
+                            indent = m.group(1)
+                            break
+                    if indent is None:
+                        indent = _detect_list_indent(lines, j + 1)
+                    return "\n".join(lines[:i] + continue_block(cfg, indent).splitlines()
+                                     + lines[j + 1:]) + "\n"
             raise Refused("config.yaml has a bline-connect begin marker with no end marker; fix it by hand first")
     for i, line in enumerate(lines):
-        if line.strip() == "models:":
-            return "\n".join(lines[:i + 1] + block.splitlines() + lines[i + 1:]) + "\n"
-    return existing_text.rstrip("\n") + "\n\nmodels:\n" + block
+        m_empty = re.match(r"^models\s*:\s*\[\s*\](?:\s*(#.*))?$", line)
+        if m_empty:
+            head = "models:" + (" " + m_empty.group(1) if m_empty.group(1) else "")
+            return "\n".join(lines[:i] + [head] + continue_block(cfg, "  ").splitlines()
+                             + lines[i + 1:]) + "\n"
+        if re.match(r"^models\s*:(?:\s*(?:#.*)?)?$", line):
+            indent = _detect_list_indent(lines, i + 1)
+            return "\n".join(lines[:i + 1] + continue_block(cfg, indent).splitlines() + lines[i + 1:]) + "\n"
+    return existing_text.rstrip("\n") + "\n\nmodels:\n" + continue_block(cfg, "  ")
 
 
 def continue_launch(cfg):
@@ -377,16 +438,32 @@ def write_target(target, content):
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
         backup = "%s.bak-%s" % (target, stamp)
         n = 0
-        while os.path.exists(backup):
-            n += 1
-            backup = "%s.bak-%s.%d" % (target, stamp, n)
-        with open(target, "rb") as src, open(backup, "wb") as dst:
-            while True:
-                chunk = src.read(1 << 20)
-                if not chunk:
-                    break
-                dst.write(chunk)
-        os.chmod(backup, mode)
+        # O_CREAT|O_EXCL|O_NOFOLLOW: never write *through* a symlink already sitting at the backup path (a
+        # dangling link included), and create the file 0600 first so no umask window ever exposes it.
+        while True:
+            try:
+                bfd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                break
+            except FileExistsError:
+                n += 1
+                if n > 99:
+                    raise Refused("cannot back up %s: %s already exists" % (target, backup))
+                backup = "%s.bak-%s.%d" % (target, stamp, n)
+        try:
+            with os.fdopen(bfd, "wb") as dst:
+                with open(target, "rb") as src:
+                    while True:
+                        chunk = src.read(1 << 20)
+                        if not chunk:
+                            break
+                        dst.write(chunk)
+                os.fchmod(dst.fileno(), mode)
+        except BaseException:
+            try:
+                os.unlink(backup)
+            except OSError:
+                pass
+            raise
     fd, tmp = tempfile.mkstemp(prefix=".bline-connect-", dir=parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -405,35 +482,46 @@ def write_target(target, content):
 # --- --check: live /health + authenticated /v1/models against the running B-Line ---
 
 def http_get(url, headers=None, timeout=HTTP_TIMEOUT):
-    """(status, body bytes). 0 means the request never got an answer. Never raises."""
+    """(status, body bytes). 0 means the request never got an answer. Never raises.
+
+    Goes through _NO_PROXY_OPENER: no HTTP_PROXY/http_proxy, and a 3xx is reported, never followed.
+    """
     req = urllib.request.Request(url, headers=headers or {}, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as exc:
         try:
             body = exc.read()
-        except OSError:
+        except (OSError, http.client.HTTPException):
             body = b""
+        try:
+            exc.close()
+        except Exception:
+            pass
         return exc.code, body
-    except OSError:
+    except (OSError, http.client.HTTPException):
         return 0, b""
 
 
 def http_post(url, body, headers=None, timeout=HTTP_TIMEOUT):
-    """(status, body bytes) for a small POST used to prove a route exists. Never raises."""
+    """(status, body bytes) for a small POST used to prove a route exists. Never raises, no proxy, no redirect."""
     req = urllib.request.Request(url, data=body, method="POST",
                                  headers=dict({"Content-Type": "application/json"}, **(headers or {})))
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as exc:
         try:
             rb = exc.read()
-        except OSError:
+        except (OSError, http.client.HTTPException):
             rb = b""
+        try:
+            exc.close()
+        except Exception:
+            pass
         return exc.code, rb
-    except OSError:
+    except (OSError, http.client.HTTPException):
         return 0, b""
 
 

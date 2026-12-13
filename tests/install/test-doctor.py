@@ -7,6 +7,7 @@
 #   PYTHONDONTWRITEBYTECODE=1 python3 -I tests/install/test-doctor.py [WORKDIR]
 import atexit
 import http.client
+import http.server
 import json
 import os
 import shutil
@@ -14,6 +15,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 sys.dont_write_bytecode = True
@@ -469,6 +471,131 @@ check("F15 end to end (bline-doctor.py --repo <prebuilt repo> --json): driver_ru
       and m_rt.get("details", {}).get("oneapi_version") == "2026.2"
       and m_rt.get("details", {}).get("onednn_ok") is True
       and KEY not in (r_rt.stdout + r_rt.stderr), (r_rt.returncode, str(m_rt)[:300]))
+
+print("== 5. c649 N1/N8.3/N8.4: no-proxy + no-redirect _http_get, bracketed IPv6 host, broken-symlink libs")
+
+TRAP = []
+
+
+class TrapProxy(http.server.BaseHTTPRequestHandler):
+    """A stand-in HTTP proxy: records every request line and Authorization header it is handed, then 502s."""
+
+    def log_message(self, *_args):
+        pass
+
+    def _record(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            self.rfile.read(length)
+        TRAP.append((self.command, self.path, self.headers.get("Authorization", "")))
+        body = b'{"error":"trap proxy"}'
+        self.send_response(502)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = _record
+    do_POST = _record
+    do_CONNECT = _record
+
+
+class RedirectServer(http.server.BaseHTTPRequestHandler):
+    """/health 200, every other route 302 Found -> Location: the trap proxy's /steal."""
+    location = ""
+
+    def log_message(self, *_args):
+        pass
+
+    def do_GET(self):
+        body = b""
+        if self.path.split("?")[0] == "/health":
+            body = b'{"status":"ok"}'
+            self.send_response(200)
+        else:
+            self.send_response(302)
+            self.send_header("Location", RedirectServer.location)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    do_POST = do_GET
+
+
+trap_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TrapProxy)
+threading.Thread(target=trap_srv.serve_forever, daemon=True).start()
+trap_port = trap_srv.server_address[1]
+redir_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirectServer)
+RedirectServer.location = "http://127.0.0.1:%d/steal" % trap_port
+threading.Thread(target=redir_srv.serve_forever, daemon=True).start()
+redir_port = redir_srv.server_address[1]
+
+PROXY_VARS = ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy",
+              "NO_PROXY", "no_proxy")
+saved_proxy = {k: os.environ.get(k) for k in PROXY_VARS}
+for k in PROXY_VARS:
+    os.environ.pop(k, None)
+os.environ["HTTP_PROXY"] = "http://127.0.0.1:%d" % trap_port
+os.environ["http_proxy"] = "http://127.0.0.1:%d" % trap_port
+try:
+    TRAP.clear()
+    got = DOC._http_get("http://127.0.0.1:1/v1/models", headers={"Authorization": "Bearer secret-probe"})
+    check("N1: doctor._http_get on an unreachable port returns (0, b'') with HTTP_PROXY set and 0 trap hits",
+          got == (0, b"") and not TRAP, (got, TRAP[:3]))
+    TRAP.clear()
+    got = DOC._http_get("http://127.0.0.1:%d/health" % redir_port,
+                        headers={"Authorization": "Bearer secret-probe"})
+    check("N1: doctor._http_get still reaches the real server (200) with HTTP_PROXY set; the trap saw nothing",
+          got[0] == 200 and not TRAP, (got[0], TRAP[:3]))
+    TRAP.clear()
+    code, _body = DOC._http_get("http://127.0.0.1:%d/v1/models" % redir_port,
+                                headers={"Authorization": "Bearer secret-probe"})
+    check("N1: doctor._http_get reports the 302 instead of following it to the trap",
+          code == 302 and not TRAP, (code, TRAP[:3]))
+    check("N1: no Authorization header ever reached the trap proxy",
+          not [h for _c, _p, h in TRAP], TRAP[:3])
+finally:
+    for k, val in saved_proxy.items():
+        if val is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = val
+trap_srv.shutdown()
+trap_srv.server_close()
+redir_srv.shutdown()
+redir_srv.server_close()
+
+url_host = getattr(DOC, "_url_host", None)
+check("N8.3: doctor brackets an IPv6 host in a URL and leaves IPv4 and pre-bracketed hosts alone",
+      url_host is not None and url_host("::1") == "[::1]" and url_host("2001:db8::1") == "[2001:db8::1]"
+      and url_host("127.0.0.1") == "127.0.0.1" and url_host("[::1]") == "[::1]",
+      [url_host(h) if url_host else None for h in ("::1", "2001:db8::1", "127.0.0.1", "[::1]")])
+doc_src = open(DOCTOR, encoding="utf-8").read()
+check("N8.3: both doctor URL builders (the /health probe and the --live base) bracket the host",
+      '"http://%s:%d/health" % (_url_host(host), port)' in doc_src
+      and 'base = "http://%s:%d" % (_url_host(main_host), main_port)' in doc_src,
+      "source scan of scripts/bline-doctor.py")
+
+sym_dir = os.path.join(WORK, "broken-symlink-oneapi")
+os.makedirs(os.path.join(sym_dir, "lib"), exist_ok=True)
+os.symlink("/nonexistent/libdnnl.so.3", os.path.join(sym_dir, "lib", "libdnnl.so.3"))
+check("N8.4: a dangling libdnnl.so.3 symlink is not a oneDNN install (_has_dnnl is False)",
+      DOC._has_dnnl(sym_dir) is False, DOC._has_dnnl(sym_dir))
+dir_dir = os.path.join(WORK, "dir-named-like-a-lib")
+os.makedirs(os.path.join(dir_dir, "lib", "libdnnl.so.3"), exist_ok=True)
+check("N8.4: a DIRECTORY named libdnnl.so.3 is not a library (_has_dnnl is False)",
+      DOC._has_dnnl(dir_dir) is False, DOC._has_dnnl(dir_dir))
+real_dnnl = os.path.join(sym_dir, "lib", "libdnnl.so.3")
+os.remove(real_dnnl)
+open(real_dnnl, "w").close()
+check("N8.4: the same path as a real file is a library again (_has_dnnl is True)",
+      DOC._has_dnnl(sym_dir) is True, DOC._has_dnnl(sym_dir))
+flat = os.path.join(WORK, "broken-flat-oneapi")
+os.makedirs(flat, exist_ok=True)
+os.symlink("/nonexistent/libsycl.so.8", os.path.join(flat, "libsycl.so.8"))
+check("N8.4: a dangling libsycl.so.8 in the release root is not a SYCL runtime (_lib_matches is False)",
+      DOC._lib_matches(flat, DOC.SYCL_PATS) is False, DOC._lib_matches(flat, DOC.SYCL_PATS))
 
 print()
 print("%d passed, %d failed" % (PASS, FAIL))
