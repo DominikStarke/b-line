@@ -34,6 +34,9 @@
 # from histogram deltas) and the cards' power, busy %, clock, temperature and VRAM, one sample every 2 s; ?view=hour = the
 # last hour at 10 s (bline_ui_lib.MetricsHistory). Read-only; sampled only while it is read.
 # --no-ui turns the /ui routes off; without scripts/bline_ui_lib.py next to this script they do not exist.
+# GET /ui/assets/<name>.js (no key, fixed filename allow-list): split UI module assets.
+# GET /ui/api/agent/config, POST /ui/api/agent/{turn,approve,stop} (key needed): opt-in agent loop & workspace tools
+# (bline_agent_lib.py; OFF by default unless $BLINE_HOME/agent.json or --agent-config enables them; 403 when OFF).
 import argparse
 import hashlib
 import hmac
@@ -76,6 +79,28 @@ def load_ui_lib():
 
 
 UI = load_ui_lib()
+UI_ASSET_ALLOWLIST = ("theme.js", "app.js", "chat.js", "agent.js")
+
+
+def load_agent_lib():
+    """Load bline_agent_lib.py from this script's own directory via importlib.util (works under `python3 -I`).
+    Never called under --no-ui, and skipped at startup when no agent.json exists."""
+    sys.dont_write_bytecode = True
+    path = os.path.join(HERE, "bline_agent_lib.py")
+    if not os.path.isfile(path):
+        return None
+    spec = importlib.util.spec_from_file_location("bline_agent_lib", path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _resolve_agent_paths(args):
+    bline_home = getattr(args, "bline_home", None) or os.environ.get("BLINE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share", "bline")
+    cfg_path = getattr(args, "agent_config", None) or os.path.join(bline_home, "agent.json")
+    return bline_home, cfg_path
 
 
 class Backend:
@@ -250,6 +275,31 @@ def make_handler(pool, key, args, tracker=None):
                                     idle_s=getattr(args, "metrics_idle", None) or UI.METRICS_IDLE_S,
                                     coarse_s=getattr(args, "metrics_coarse", None) or UI.COARSE_INTERVAL_S)
 
+    agent = None
+    if ui_on:
+        agent_home, agent_cfg_path = _resolve_agent_paths(args)
+        if agent_cfg_path and os.path.exists(agent_cfg_path):
+            agent_mod = load_agent_lib()
+            if agent_mod is not None:
+                acfg = agent_mod.load_agent_config(
+                    config_path=agent_cfg_path,
+                    bline_home=agent_home,
+                    key_file=getattr(args, "key_file", None),
+                )
+                if acfg.error:
+                    sys.stderr.write("bline-router: agent disabled (%s)\n" % acfg.error)
+                    sys.stderr.flush()
+                elif acfg.enabled:
+                    ka = getattr(args, "agent_keepalive", None)
+                    agent = agent_mod.AgentRuntime(
+                        acfg,
+                        chat_url=bench_url(getattr(args, "listen", None) or "127.0.0.1:8000") + "/chat/completions",
+                        api_key=key,
+                        keepalive_s=ka if ka is not None else agent_mod.KEEPALIVE_INTERVAL_S,
+                        connect_timeout=args.connect_timeout,
+                        read_timeout=args.read_timeout,
+                    )
+
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         # TCP_NODELAY towards the client: a stream is many small writes, and Nagle's algorithm held some of them back
@@ -352,6 +402,103 @@ def make_handler(pool, key, args, tracker=None):
             self._send(200, payload, extra=dict(UI.UI_SECURITY_HEADERS))
             return self._log(200, None, t0)
 
+        def _serve_ui_asset(self, name, t0):
+            # Static JS assets served only from the fixed UI_ASSET_ALLOWLIST next to --ui-path (zero traversal).
+            if name not in UI_ASSET_ALLOWLIST:
+                self._err(404, "not found", "NotFoundError")
+                return self._log(404, None, t0)
+            asset_path = os.path.join(os.path.dirname(os.path.abspath(args.ui_path)), name)
+            try:
+                raw = UI.load_ui_html(asset_path)
+            except OSError:
+                self._err(404, "UI asset not found", "NotFoundError")
+                return self._log(404, None, t0)
+            self._send(200, raw=raw, ctype="text/javascript; charset=utf-8", extra=dict(UI.UI_SECURITY_HEADERS))
+            return self._log(200, None, t0)
+
+        def _serve_agent(self, path, t0, n):
+            # All /ui/api/agent/* routes check Bearer _authorized() BEFORE reading any body.
+            # Default OFF: when agent is None, every /ui/api/agent/* route refuses with 403.
+            if not self._authorized():
+                self._err(401, "invalid or missing API key", "authentication_error", {"WWW-Authenticate": "Bearer"})
+                return self._log(401, None, t0)
+            sec = dict(UI.UI_SECURITY_HEADERS)
+            if agent is None:
+                self._send(403, {"error": {"message": "agent tools are disabled; configure agent.json to enable",
+                                           "type": "agent_disabled", "code": 403}}, extra=sec)
+                return self._log(403, None, t0)
+            if path == "/ui/api/agent/config":
+                if self.command not in ("GET", "HEAD"):
+                    sec["Allow"] = "GET, HEAD"
+                    self._send(405, {"error": {"message": "agent config is read-only", "type": "invalid_request_error", "code": 405}}, extra=sec)
+                    return self._log(405, None, t0)
+                self._send(200, agent.public_config(), extra=sec)
+                return self._log(200, None, t0)
+            if self.command != "POST":
+                sec["Allow"] = "POST"
+                self._send(405, {"error": {"message": "use POST", "type": "invalid_request_error", "code": 405}}, extra=sec)
+                return self._log(405, None, t0)
+            if path in ("/ui/api/agent/approve", "/ui/api/agent/stop"):
+                if n <= 0 or n > 4096:
+                    self._send(400, {"error": {"message": "invalid or oversized control payload", "type": "invalid_request_error", "code": 400}}, extra=sec)
+                    return self._log(400, None, t0)
+                raw = self.rfile.read(n)
+                if len(raw) != n:
+                    self.close_connection = True
+                    return self._log("client-gone", None, t0)
+                try:
+                    body_obj = json.loads(raw.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    self._send(400, {"error": {"message": "invalid JSON body", "type": "invalid_request_error", "code": 400}}, extra=sec)
+                    return self._log(400, None, t0)
+                if not isinstance(body_obj, dict):
+                    self._send(400, {"error": {"message": "JSON object expected", "type": "invalid_request_error", "code": 400}}, extra=sec)
+                    return self._log(400, None, t0)
+                if path == "/ui/api/agent/approve":
+                    st, payload = agent.decide_approval(body_obj.get("approval_id"), body_obj.get("decision"))
+                else:
+                    st, payload = agent.stop_turn(body_obj.get("turn_id"))
+                self._send(st, payload, extra=sec)
+                return self._log(st, None, t0)
+            if path == "/ui/api/agent/turn":
+                max_turn = 4 * 1024 * 1024
+                if n <= 0 or n > max_turn:
+                    st = 413 if n > max_turn else 400
+                    self._send(st, {"error": {"message": "agent turn body missing or exceeds 4 MiB limit",
+                                              "type": "invalid_request_error", "code": st}}, extra=sec)
+                    return self._log(st, None, t0)
+                raw = self.rfile.read(n)
+                if len(raw) != n:
+                    self.close_connection = True
+                    return self._log("client-gone", None, t0)
+                try:
+                    body_obj = json.loads(raw.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    self._send(400, {"error": {"message": "invalid JSON body", "type": "invalid_request_error", "code": 400}}, extra=sec)
+                    return self._log(400, None, t0)
+                started = [False]
+
+                def emit_raw(chunk):
+                    if not started[0]:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                        self.send_header("Connection", "close")
+                        for k, v in sec.items():
+                            self.send_header(k, v)
+                        self.end_headers()
+                        self.close_connection = True
+                        started[0] = True
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+
+                st, err_obj = agent.run_turn(body_obj, emit_raw)
+                if not started[0]:
+                    self._send(st, err_obj, extra=sec)
+                    return self._log(st, None, t0)
+                return self._log(200, "agent", t0)
+            self._err(404, "not found", "NotFoundError")
+            return self._log(404, None, t0)
+
         def do_GET(self): self._handle()
         def do_POST(self): self._handle()
         def do_HEAD(self): self._handle()
@@ -395,6 +542,10 @@ def make_handler(pool, key, args, tracker=None):
                     self._err(401, "invalid or missing API key", "authentication_error", {"WWW-Authenticate": "Bearer"})
                     return self._log(401, None, t0)
                 return self._serve_bench(t0, n)
+            if path.startswith("/ui/assets/") and ui_on and self.command in ("GET", "HEAD"):
+                return self._serve_ui_asset(path[len("/ui/assets/"):], t0)
+            if path in ("/ui/api/agent/config", "/ui/api/agent/turn", "/ui/api/agent/approve", "/ui/api/agent/stop") and ui_on:
+                return self._serve_agent(path, t0, n)
             if path == "/ui/api/metrics" and metrics is not None and self.command in ("GET", "HEAD"):
                 if not self._authorized():   # checked before anything is read or sampled
                     self._err(401, "invalid or missing API key", "authentication_error", {"WWW-Authenticate": "Bearer"})
@@ -581,6 +732,9 @@ def main():
     ap.add_argument("--no-ui", action="store_true", help="do not serve /ui and its /ui/api routes (status, models, bench, metrics)")
     ap.add_argument("--bench-bin", default=None, help="the xenithium-bench binary the Benchmark tab runs (default <repo>/build/xenithium-bench)")
     ap.add_argument("--bench-runs", default=None, help="where its runs go (default $XEN_BENCH_RUNS, else ~/.xenithium/bench/runs)")
+    ap.add_argument("--bline-home", default=None, help="B-Line state folder (locates optional agent.json and adds it to the agent hard-deny list)")
+    ap.add_argument("--agent-config", default=None, help="opt-in agent.json path (OFF by default when absent)")
+    ap.add_argument("--agent-keepalive", type=float, default=None, help=argparse.SUPPRESS)
     args = ap.parse_args()
     if args.key_file_display is None:
         args.key_file_display = args.key_file

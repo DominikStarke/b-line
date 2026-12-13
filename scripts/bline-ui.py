@@ -92,6 +92,9 @@ def main():
     ap.add_argument("--no-ui", action="store_true", help="do not serve /ui and its /ui/api routes (status, models, bench, metrics)")
     ap.add_argument("--bench-bin", default=None, help="the xenithium-bench binary the Benchmark tab runs (default <repo>/build/xenithium-bench)")
     ap.add_argument("--bench-runs", default=None, help="where its runs go (default $XEN_BENCH_RUNS, else ~/.xenithium/bench/runs)")
+    ap.add_argument("--bline-home", default=None, help="B-Line state folder (locates optional agent.json and adds it to the agent hard-deny list)")
+    ap.add_argument("--agent-config", default=None, help="opt-in agent.json path (OFF by default when absent)")
+    ap.add_argument("--agent-keepalive", type=float, default=None, help=argparse.SUPPRESS)
     args = ap.parse_args()
     host, _, port = args.listen.rpartition(":")
     if not port.isdigit() or not host or ":" in host:

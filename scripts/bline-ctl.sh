@@ -15,6 +15,8 @@
 #   scripts/bline-ctl.sh logs [NAME]      follow a log (NAME: copy1, copy2, ..., router, ui, supervisor; default all)
 #   scripts/bline-ctl.sh models ARGS...   the model picker: models list | models info ID | models install ID;
 #                                         works even before install.sh has written a layout
+#   scripts/bline-ctl.sh agent ARGS...    opt-in agent workspace allow-list: agent status | enable DIR... |
+#                                         allow DIR... | revoke DIR... | disable (OFF by default)
 #   scripts/bline-ctl.sh unit             print a systemd --user unit that runs the supervisor (optional; see docs/install.md)
 #   scripts/bline-ctl.sh update [options] the transactional day-2 upgrade (bline-update.py: --check, --dry-run, --yes,
 #                                         --from-tarball, --tarball-sha256=HEX, --build-from-source, --no-restart, ...)
@@ -42,7 +44,7 @@ cmd=${1:-status}
 # stop works from the pid files alone (also after the layout is gone); models and the update/settings commands work
 # without a layout too (the repo is then this script's folder); everything else needs the layout
 case $cmd in
-  stop|restore-clocks|models|update|check-settings|reset-settings) ;;
+  stop|restore-clocks|models|agent|update|check-settings|reset-settings) ;;
   *) [ -f "$LAYOUT" ] || { echo "bline-ctl: no $LAYOUT: run scripts/install.sh first" >&2; exit 1; } ;;
 esac
 
@@ -73,6 +75,14 @@ done < <(cat "$LAYOUT" 2>/dev/null)
 # no layout (models, update, check-settings, reset-settings, stop): the repo is the one this script lives in (BASH_SOURCE, symlink-resolved)
 [ -n "$REPO" ] || REPO=$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")
 if [ "$cmd" = models ]; then shift; exec python3 -I "$REPO/scripts/bline-models.py" "$@"; fi
+if [ "$cmd" = agent ]; then
+  shift
+  agent_args=(--bline-home "$BLINE_HOME")
+  if [ -n "$KEYFILE" ]; then
+    agent_args+=(--key-file "$KEYFILE")
+  fi
+  exec python3 -I "$REPO/scripts/bline_agent_lib.py" "${agent_args[@]}" "$@"
+fi
 # behind a router the copies listen on 127.0.0.1 only; a single copy listens on the host you chose
 if [ -z "$COPY_HOST" ]; then if [ -n "$ROUTER_PORT" ]; then COPY_HOST=127.0.0.1; else COPY_HOST=$HOST_L; fi; fi
 reach() { case $1 in 0.0.0.0|localhost|"") echo 127.0.0.1 ;; *) echo "$1" ;; esac; }
@@ -194,7 +204,7 @@ start_copy() {  # NAME CARDS PORT [RENDER_NODES]
 }
 
 start_router() {
-  local backends=() c rargs=() extra=(--key-file-display "$KEYFILE" --api-base "http://$(reach "$HOST_L"):$ROUTER_PORT/v1")
+  local backends=() c rargs=() extra=(--key-file-display "$KEYFILE" --api-base "http://$(reach "$HOST_L"):$ROUTER_PORT/v1" --bline-home "$BLINE_HOME")
   for c in "${COPIES[@]}"; do read -r _ _ p _ <<<"$c"; backends+=(--backend "http://127.0.0.1:$p"); done
   [ -z "$SLOTS_L" ] || rargs+=(--max-inflight "$SLOTS_L")
   if [ "$NO_UI_L" = 1 ]; then extra+=(--no-ui); fi
@@ -206,12 +216,12 @@ start_router() {
   log "started router (port $ROUTER_PORT)"
 }
 
-start_ui() {  # the dashboard of a single copy (no router): scripts/bline-ui.py, loopback only, one key entry per tab
+start_ui() {
   ( cd "$REPO"
     export BLINE_TAG="$BLINE_HOME:ui"
     setsid python3 -I "$REPO/scripts/bline-ui.py" --listen "127.0.0.1:$UI_PORT" \
       --backend "http://$(reach "$COPY_HOST"):$PORT_L" --key-file "$KEYFILE" \
-      --api-base "http://$(reach "$HOST_L"):$PORT_L/v1" >> "$LOGS/ui.log" 2>&1 < /dev/null &
+      --api-base "http://$(reach "$HOST_L"):$PORT_L/v1" --bline-home "$BLINE_HOME" >> "$LOGS/ui.log" 2>&1 < /dev/null &
     echo $! > "$RUN/ui.pid" )
   log "started ui (port $UI_PORT)"
 }
@@ -358,5 +368,5 @@ EOF
     [ -f "$REPO/scripts/bline-update.py" ] || { echo "bline-ctl: $REPO/scripts/bline-update.py is missing (an older checkout?); run scripts/install.sh again" >&2; exit 1; }
     exec python3 -I "$REPO/scripts/bline-update.py" "$cmd" --bline-home "$BLINE_HOME" --repo "$REPO" "${@:2}"
     ;;
-  *) echo "usage: bline-ctl.sh start|stop [--restore-clocks]|restore-clocks|restart|status|logs [NAME]|unit|update|check-settings|reset-settings" >&2; exit 2 ;;
+  *) echo "usage: bline-ctl.sh start|stop [--restore-clocks]|restore-clocks|restart|status|logs [NAME]|models|agent|unit|update|check-settings|reset-settings" >&2; exit 2 ;;
 esac

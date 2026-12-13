@@ -246,6 +246,60 @@ details.reasoning .reason-body {
 .opts { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: 12.5px; color: var(--dim); }
 .opts select { width: auto; min-height: 32px; padding: 4px 8px; font-size: 13px; }
 .opts .chk { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; }
+.agent-bar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding-bottom: 8px; border-bottom: 1px solid var(--line-soft);
+}
+.ag-modes { display: inline-flex; gap: 4px; }
+.ag-modes button[aria-pressed="true"] {
+  background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600;
+}
+.ag-ws { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--dim); }
+.ag-ws select { width: auto; min-height: 28px; padding: 3px 8px; font-size: 12.5px; }
+.ag-events { display: flex; flex-direction: column; gap: 8px; margin-bottom: 8px; }
+details.ag-tool {
+  border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px;
+  background: color-mix(in srgb, var(--panel-2) 70%, transparent);
+}
+summary.ag-tool-sum {
+  cursor: pointer; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.5px;
+}
+.ag-tag {
+  font-family: var(--mono); font-size: 10.5px; font-weight: 700; letter-spacing: .5px;
+  padding: 1px 6px; border-radius: 5px; background: var(--chip); border: 1px solid var(--line); color: var(--accent);
+}
+.ag-tool-name { font-family: var(--mono); font-weight: 600; color: var(--text); }
+.ag-tool-arg { font-family: var(--mono); color: var(--dim); overflow-wrap: anywhere; flex: 1 1 auto; }
+.ag-tool-st { margin-left: auto; }
+.ag-tool-body { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.ag-sub-k { font-size: 11px; text-transform: uppercase; letter-spacing: .5px; color: var(--faint); }
+pre.ag-pre {
+  margin: 0; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--line-soft);
+  background: var(--bg); font-size: 12px; max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.ag-ask {
+  border: 1px solid color-mix(in srgb, var(--warn) 65%, var(--line)); border-radius: 8px;
+  padding: 10px 12px; background: color-mix(in srgb, var(--warn) 8%, var(--panel));
+  display: flex; flex-direction: column; gap: 8px;
+}
+.ag-ask-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; }
+.ag-diff {
+  border: 1px solid var(--line-soft); border-radius: 6px; background: var(--bg);
+  font-family: var(--mono); font-size: 12px; max-height: 280px; overflow: auto; padding: 6px 0;
+}
+.ag-diff-ln { padding: 0 10px; white-space: pre; }
+.ag-diff-ln.hdr { color: var(--dim); font-weight: 600; }
+.ag-diff-ln.hunk { color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.ag-diff-ln.add { color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
+.ag-diff-ln.del { color: var(--bad); background: color-mix(in srgb, var(--bad) 12%, transparent); }
+.ag-ask-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ag-ask-meta { font-size: 12px; color: var(--dim); font-family: var(--mono); }
+.ag-ask-meta.ok { color: var(--ok); }
+.ag-ask-meta.bad { color: var(--bad); }
+.ag-notice {
+  font-size: 12.5px; color: var(--warn); padding: 6px 10px; border-radius: 6px;
+  border: 1px dashed color-mix(in srgb, var(--warn) 55%, var(--line));
+}
 .caret { display: inline-block; width: 7px; height: 15px; background: var(--accent); vertical-align: -2px; animation: blink 1s steps(2, start) infinite; }
 @keyframes blink { 50% { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .caret { animation: none; } }
@@ -408,6 +462,8 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
   select, input[type="text"], input[type="password"] { min-height: 44px; }
   .opts select { min-height: 44px; padding: 8px 10px; }
   .opts .chk { min-height: 44px; }
+  .ag-ws select { min-height: 44px; padding: 8px 10px; }
+  .ag-ask-actions button { flex: 1 1 120px; }
   .composer-row { flex-direction: column; align-items: stretch; }
   .composer-row textarea { flex: 1 1 auto; }
   .composer-row button { width: 100%; }
@@ -469,6 +525,18 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     <section class="chat-wrap" id="panel-chat" role="tabpanel" aria-labelledby="tab-chat" tabindex="0">
       <div class="chat-log" id="chat-log" aria-live="polite"></div>
       <div class="composer card">
+        <div class="agent-bar" id="agent-bar" hidden>
+          <div class="ag-modes" role="group" aria-label="Chat and agent mode">
+            <button type="button" class="tiny ghost" id="mode-chat" aria-pressed="true">Chat</button>
+            <button type="button" class="tiny ghost" id="mode-plan" aria-pressed="false">Plan</button>
+            <button type="button" class="tiny ghost" id="mode-ask" aria-pressed="false">Ask</button>
+          </div>
+          <span class="ag-ws" id="agent-ws-wrap" hidden>
+            <label for="agent-ws-select">Workspace</label>
+            <select id="agent-ws-select" aria-label="Workspace"></select>
+          </span>
+          <span class="badge" id="agent-mode-hint">Plain chat (no tools)</span>
+        </div>
         <div class="opts">
           <label for="model-select">Model</label>
           <select id="model-select" aria-label="Model"></select>
@@ -625,6 +693,10 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
   var END_HEALTH = "/health";
   var END_BENCH = "/ui/api/bench";
   var END_METRICS = "/ui/api/metrics";
+  var END_AGENT_CONFIG = "/ui/api/agent/config";
+  var END_AGENT_TURN = "/ui/api/agent/turn";
+  var END_AGENT_APPROVE = "/ui/api/agent/approve";
+  var END_AGENT_STOP = "/ui/api/agent/stop";
   var BENCH_POLL_MS = 3000;    /* while a benchmark runs and the tab is visible */
   var POLL_MS = 2000;          /* §2.6: /ui/api/status polled every 2 s */
   var MAX_HISTORY = 40;        /* messages kept in the conversation sent to the model */
@@ -808,6 +880,7 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
         startPolling();
         checkStatusOnce();
         refreshModels();
+        refreshAgentConfig();
         mxStart();
       });
     }).catch(function () {
@@ -837,6 +910,7 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     stopStream(true);
     stopPolling();
     resetMetrics();
+    agentReset();
     wipeKey();
     state.authed = false;
     state.models = [];
@@ -1100,6 +1174,7 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
   }
 
   function stopStream(silent) {
+    agentStopTurn();
     if (state.inflight) {
       try { state.inflight.abort(); } catch (err) { /* already settled */ }
     }
@@ -1119,6 +1194,10 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     if (input) { input.value = ""; }
 
     var turn = beginAssistantTurn();
+    if (ag.enabled && ag.mode !== "chat") {
+      sendAgentTurn(turn);
+      return;
+    }
     var ctrl = new AbortController();
     state.inflight = ctrl;
     setBusy(true);
@@ -1855,6 +1934,320 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     b = $("bench-refresh");
     if (b) { b.addEventListener("click", refreshBench); }
     renderBench();
+  }
+
+  /* ------------------------------ Opt-in Agent (Task 3) -------------------------------
+     Inline mount for single-file CSP compatibility; superseded by /ui/assets/agent.js
+     once the split-asset CSP lands. Zero storage access, zero HTML sinks, strictly opt-in:
+     stays hidden and idle unless GET /ui/api/agent/config returns enabled: true. */
+  var AG_TAGS = {
+    list_dir: "LIST", read_file: "READ", grep_text: "GREP", find_files: "FIND",
+    write_file: "WRITE", patch_file: "PATCH", web_fetch: "WEB", web_search: "SEARCH", load_skill: "SKILL"
+  };
+  var ag = { enabled: false, config: null, mode: "chat", workspace: "", activeTurnId: null };
+
+  function agTag(name) {
+    var n = String(name || "");
+    if (AG_TAGS[n]) { return AG_TAGS[n]; }
+    return n.indexOf("mcp__") === 0 ? "MCP" : "TOOL";
+  }
+  function agSummary(name, args) {
+    var a = (args && typeof args === "object") ? args : {};
+    if (typeof a.path === "string" && a.path) {
+      return (name === "grep_text" && typeof a.query === "string") ? (a.query + " in " + a.path) : a.path;
+    }
+    if (typeof a.query === "string" && a.query) { return a.query; }
+    if (typeof a.pattern === "string" && a.pattern) { return a.pattern; }
+    return name || "tool";
+  }
+  function agRenderBar() {
+    var bar = $("agent-bar");
+    if (!bar) { return; }
+    setHidden(bar, !ag.enabled);
+    if (!ag.enabled) { return; }
+    var modes = ["chat", "plan", "ask"], i, b;
+    for (i = 0; i < modes.length; i += 1) {
+      b = $("mode-" + modes[i]);
+      if (b) { b.setAttribute("aria-pressed", ag.mode === modes[i] ? "true" : "false"); }
+    }
+    var wsWrap = $("agent-ws-wrap"), wsSel = $("agent-ws-select");
+    if (wsSel && ag.config && Array.isArray(ag.config.workspaces)) {
+      clearNode(wsSel);
+      for (i = 0; i < ag.config.workspaces.length; i += 1) {
+        var w = ag.config.workspaces[i], opt = el("option", null, w.name || w.id);
+        opt.value = w.id || w.name || "";
+        wsSel.appendChild(opt);
+      }
+      if (ag.config.workspaces.length > 0) {
+        if (!ag.workspace) { ag.workspace = ag.config.workspaces[0].id || ""; }
+        wsSel.value = ag.workspace;
+        setHidden(wsWrap, false);
+      } else {
+        setHidden(wsWrap, true);
+      }
+    }
+    var hint = $("agent-mode-hint");
+    if (hint) {
+      if (ag.mode === "plan") {
+        hint.textContent = "Read-only workspace tools (cannot edit files)";
+        hint.className = "badge up";
+      } else if (ag.mode === "ask") {
+        hint.textContent = "Approve diff before every file write";
+        hint.className = "badge warn";
+      } else {
+        hint.textContent = "Plain chat (no tools)";
+        hint.className = "badge";
+      }
+    }
+  }
+  function setAgentMode(mode) {
+    if (mode !== "chat" && mode !== "plan" && mode !== "ask") { return; }
+    if (!ag.enabled && mode !== "chat") { return; }
+    ag.mode = mode;
+    agRenderBar();
+  }
+  function refreshAgentConfig() {
+    if (!state.authed) { return; }
+    fetch(END_AGENT_CONFIG, { method: "GET", headers: bearer(), cache: "no-store" }).then(function (resp) {
+      if (!resp.ok) {
+        ag.enabled = false; ag.config = null; ag.mode = "chat"; ag.workspace = "";
+        agRenderBar();
+        return null;
+      }
+      return resp.json().then(function (cfg) {
+        ag.config = (cfg && typeof cfg === "object") ? cfg : null;
+        ag.enabled = !!(ag.config && ag.config.enabled === true);
+        ag.mode = "chat";
+        ag.workspace = (ag.config && Array.isArray(ag.config.workspaces) && ag.config.workspaces.length)
+          ? (ag.config.workspaces[0].id || "") : "";
+        agRenderBar();
+      });
+    }).catch(function () {
+      ag.enabled = false; ag.config = null; ag.mode = "chat"; agRenderBar();
+    });
+  }
+  function agentDecide(approvalId, decision, done) {
+    var h = bearer();
+    h["Content-Type"] = "application/json";
+    fetch(END_AGENT_APPROVE, {
+      method: "POST", headers: h, cache: "no-store",
+      body: JSON.stringify({ approval_id: approvalId, decision: decision })
+    }).then(function (resp) {
+      if (done) { done(resp.ok, resp.ok ? "" : ("HTTP " + resp.status)); }
+    }).catch(function () {
+      if (done) { done(false, "Cannot reach " + END_AGENT_APPROVE); }
+    });
+  }
+  function agentStopTurn() {
+    var tid = ag.activeTurnId;
+    if (!tid) { return; }
+    var h = bearer();
+    h["Content-Type"] = "application/json";
+    fetch(END_AGENT_STOP, {
+      method: "POST", headers: h, cache: "no-store",
+      body: JSON.stringify({ turn_id: tid })
+    }).catch(function () { /* best effort */ });
+  }
+  function agDiffEl(diffText) {
+    var pre = el("div", "ag-diff"), lines = String(diffText || "(no diff)").split("\n"), i, ln, cls;
+    pre.setAttribute("tabindex", "0");
+    for (i = 0; i < lines.length; i += 1) {
+      ln = lines[i];
+      cls = "ag-diff-ln";
+      if (ln.indexOf("+++") === 0 || ln.indexOf("---") === 0) { cls += " hdr"; }
+      else if (ln.indexOf("@@") === 0) { cls += " hunk"; }
+      else if (ln.indexOf("+") === 0) { cls += " add"; }
+      else if (ln.indexOf("-") === 0) { cls += " del"; }
+      pre.appendChild(el("div", cls, ln));
+    }
+    return pre;
+  }
+  function agToolCard(ev) {
+    var det = el("details", "ag-tool"), sum = el("summary", "ag-tool-sum");
+    sum.appendChild(el("span", "ag-tag", agTag(ev.name)));
+    sum.appendChild(el("span", "ag-tool-name", String(ev.name || "tool")));
+    sum.appendChild(el("span", "ag-tool-arg", agSummary(ev.name, ev.arguments)));
+    var st = el("span", "badge ag-tool-st", "running");
+    sum.appendChild(st);
+    det.appendChild(sum);
+    var body = el("div", "ag-tool-body");
+    body.appendChild(el("div", "ag-sub-k", "Arguments"));
+    body.appendChild(el("pre", "ag-pre", JSON.stringify(ev.arguments || {}, null, 2)));
+    body.appendChild(el("div", "ag-sub-k", "Output"));
+    var outPre = el("pre", "ag-pre", "Running ...");
+    body.appendChild(outPre);
+    det.appendChild(body);
+    return { root: det, status: st, outPre: outPre };
+  }
+  function agAskCard(ev) {
+    var card = el("div", "ag-ask");
+    card.setAttribute("role", "region");
+    card.setAttribute("aria-label", "Approve workspace write");
+    var head = el("div", "ag-ask-head");
+    head.appendChild(el("span", "badge warn", "Approval needed"));
+    head.appendChild(el("strong", null, String(ev.summary || ("Approve " + (ev.name || "write")))));
+    if (ev.workspace || ev.path) {
+      head.appendChild(el("span", "mono muted", (ev.workspace ? ev.workspace + ":" : "") + (ev.path || "")));
+    }
+    card.appendChild(head);
+    if (typeof ev.diff === "string" && ev.diff) { card.appendChild(agDiffEl(ev.diff)); }
+    var row = el("div", "ag-ask-actions");
+    var okBtn = el("button", "primary", "Approve write"), noBtn = el("button", "danger", "Deny");
+    okBtn.type = "button"; noBtn.type = "button";
+    var meta = el("span", "ag-ask-meta", "");
+    row.appendChild(okBtn); row.appendChild(noBtn); row.appendChild(meta);
+    card.appendChild(row);
+    var settled = false, timer = null, left = (typeof ev.timeout_s === "number" && ev.timeout_s > 0) ? Math.ceil(ev.timeout_s) : 300;
+    function tick() {
+      if (settled) { return; }
+      meta.textContent = "Auto-denies in " + Math.max(0, left) + "s";
+      if (left > 0) { left -= 1; timer = setTimeout(tick, 1000); }
+    }
+    tick();
+    function resolve(label, cls) {
+      settled = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+      okBtn.disabled = true; noBtn.disabled = true;
+      meta.textContent = label;
+      meta.className = "ag-ask-meta" + (cls ? " " + cls : "");
+    }
+    function submit(decision) {
+      if (settled) { return; }
+      okBtn.disabled = true; noBtn.disabled = true;
+      meta.textContent = decision === "approve" ? "Approving ..." : "Denying ...";
+      agentDecide(ev.approval_id, decision, function (ok, errText) {
+        if (!ok && !settled) { okBtn.disabled = false; noBtn.disabled = false; meta.textContent = errText || "Failed"; meta.className = "ag-ask-meta bad"; }
+      });
+    }
+    okBtn.addEventListener("click", function () { submit("approve"); });
+    noBtn.addEventListener("click", function () { submit("deny"); });
+    return { root: card, resolve: resolve };
+  }
+  function sendAgentTurn(turn) {
+    var ctrl = new AbortController();
+    state.inflight = ctrl;
+    ag.activeTurnId = null;
+    setBusy(true);
+    var toolsWrap = el("div", "ag-events");
+    turn.root.insertBefore(toolsWrap, turn.body);
+    var toolCards = {}, askCards = {}, finalText = "", aborted = false;
+    var reqBody = buildChatBody(state.model, state.history.slice(-MAX_HISTORY));
+    reqBody.mode = ag.mode;
+    if (ag.workspace) { reqBody.workspace = ag.workspace; }
+
+    function handle(raw) {
+      if (!raw || raw === "[DONE]") { return; }
+      var ev;
+      try { ev = JSON.parse(raw); } catch (err) { return; }
+      if (!ev || typeof ev.type !== "string") { return; }
+      if (ev.type === "turn_start") { ag.activeTurnId = ev.turn_id || null; return; }
+      if (ev.type === "delta") {
+        if (ev.reasoning) { appendReasoning(turn, ev.reasoning); }
+        if (ev.content) { appendContent(turn, ev.content); }
+        return;
+      }
+      if (ev.type === "usage" && ev.usage) { turn.usage = ev.usage; return; }
+      if (ev.type === "tool_call") {
+        var tc = agToolCard(ev);
+        toolCards[ev.tool_call_id] = tc;
+        toolsWrap.appendChild(tc.root);
+        return;
+      }
+      if (ev.type === "tool_result") {
+        var c = toolCards[ev.tool_call_id];
+        if (c) {
+          var ok = ev.ok === true;
+          var ms = (typeof ev.duration_ms === "number" && isFinite(ev.duration_ms)) ? (" \u00b7 " + Math.round(ev.duration_ms) + " ms") : "";
+          c.status.textContent = (ok ? "ok" : "denied / error") + ms;
+          c.status.className = "badge ag-tool-st " + (ok ? "up" : "down");
+          c.outPre.textContent = String(ev.output || (ok ? "(no output)" : "Tool failed."));
+        }
+        return;
+      }
+      if (ev.type === "approval_required") {
+        var ac = agAskCard(ev);
+        askCards[ev.approval_id] = ac;
+        toolsWrap.appendChild(ac.root);
+        return;
+      }
+      if (ev.type === "approval_resolved") {
+        var k = askCards[ev.approval_id];
+        if (k) {
+          var lbl = ev.decision === "approved" ? "Approved" : (ev.decision === "timeout" ? "Timed out (denied)" : (ev.decision === "cancelled" ? "Cancelled" : "Denied"));
+          k.resolve(lbl, ev.decision === "approved" ? "ok" : "bad");
+        }
+        return;
+      }
+      if (ev.type === "notice" && ev.message) { toolsWrap.appendChild(el("div", "ag-notice", String(ev.message))); return; }
+      if (ev.type === "error" && ev.message) { toolsWrap.appendChild(el("div", "err-line", String(ev.message))); return; }
+      if (ev.type === "turn_end") {
+        if (ev.usage) { turn.usage = ev.usage; }
+        if (ev.finish_reason) { turn.finish = String(ev.finish_reason); }
+        if (typeof ev.content === "string" && ev.content) { finalText = ev.content; }
+        if (ev.finish_reason === "stopped") { aborted = true; }
+      }
+    }
+
+    var hdrs = bearer();
+    hdrs["Content-Type"] = "application/json";
+    fetch(END_AGENT_TURN, {
+      method: "POST", headers: hdrs, body: JSON.stringify(reqBody), signal: ctrl.signal, cache: "no-store"
+    }).then(function (resp) {
+      if (!resp.ok) {
+        return resp.text().then(function (t) {
+          var m = httpErrorText(resp.status, t);
+          finishAssistantTurn(turn, false, m);
+          setMsg($("chat-msg"), m, "bad");
+          return null;
+        });
+      }
+      if (!resp.body || !resp.body.getReader) {
+        finishAssistantTurn(turn, false, "This browser gave no readable stream body.");
+        return null;
+      }
+      var reader = resp.body.getReader(), decoder = new TextDecoder("utf-8"), buf = "";
+      function pump() {
+        return reader.read().then(function (r) {
+          if (r.done) { return true; }
+          var drained = sseDrain(buf, decoder.decode(r.value, { stream: true }));
+          buf = drained.rest;
+          var i;
+          for (i = 0; i < drained.events.length; i += 1) { handle(sseDataOf(drained.events[i])); }
+          return false;
+        });
+      }
+      function loop() { return pump().then(function (done) { return done ? null : loop(); }); }
+      return loop().then(function () {
+        try { decoder.decode(new Uint8Array(0), { stream: false }); } catch (err) { /* flush */ }
+        if (buf !== "") { handle(sseDataOf(buf)); buf = ""; }
+        finishAssistantTurn(turn, aborted, "");
+        state.history.push({ role: "assistant", content: finalText || turn.content });
+      });
+    }).catch(function (err) {
+      if (err && err.name === "AbortError") { finishAssistantTurn(turn, true, ""); }
+      else { finishAssistantTurn(turn, false, "Agent stream failed: " + (err && err.message ? err.message : String(err))); }
+    }).then(function () {
+      ag.activeTurnId = null;
+      state.inflight = null;
+      setBusy(false);
+    });
+  }
+  function wireAgent() {
+    var modes = ["chat", "plan", "ask"], i;
+    for (i = 0; i < modes.length; i += 1) {
+      (function (m) {
+        var b = $("mode-" + m);
+        if (b) { b.addEventListener("click", function () { setAgentMode(m); }); }
+      }(modes[i]));
+    }
+    var wsSel = $("agent-ws-select");
+    if (wsSel) { wsSel.addEventListener("change", function () { ag.workspace = wsSel.value; }); }
+    agRenderBar();
+  }
+  function agentReset() {
+    agentStopTurn();
+    ag.enabled = false; ag.config = null; ag.mode = "chat"; ag.workspace = ""; ag.activeTurnId = null;
+    agRenderBar();
   }
 
   /* ------------------------------------- Metrics tab ----------------------------------
@@ -2745,6 +3138,7 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     wireTabs();
     wirePicker();
     wireBench();
+    wireAgent();
     wireMetrics();
     selectTab("chat");
 
@@ -2820,6 +3214,11 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     refreshMetrics: refreshMetrics,
     ingestMetrics: mxIngest,
     metricsState: mx,
+    agentState: ag,
+    setAgentMode: setAgentMode,
+    refreshAgentConfig: refreshAgentConfig,
+    decideAgentApproval: agentDecide,
+    stopAgentTurn: agentStopTurn,
     state: state
   };
 
