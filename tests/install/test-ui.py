@@ -42,7 +42,7 @@ BLINE_UI = os.path.join(SCRIPTS, "bline-ui.py")
 FAKE = os.path.join(HERE, "fake-backend.py")
 INDEX = os.path.join(SCRIPTS, "ui", "index.html")
 KEY = "bline-testkey-0123456789"          # fake constant, never a real key
-SECTIONS = ["lib", "router", "single", "backend", "auditor", "bench", "metrics", "latency"]
+SECTIONS = ["lib", "router", "single", "backend", "auditor", "bench", "metrics", "latency", "ux"]
 
 _spec = importlib.util.spec_from_file_location("bline_ui_lib", os.path.join(SCRIPTS, "bline_ui_lib.py"))
 LIB = importlib.util.module_from_spec(_spec)
@@ -526,6 +526,14 @@ def sec_router(work):
     err = wait_line(err1)
     check(S, "startup stderr exact", err == "bline-router: listening on 127.0.0.1:%d, 2 copies, key on\n" % rp, repr(err))
 
+    st, h, body = req(rp, "GET", "/")
+    check(S, "GET / without key -> 302 redirect to /ui + security headers",
+          st == 302 and h.get("location") == "/ui" and body == b""
+          and h.get("cache-control") == "no-store" and h.get("x-content-type-options") == "nosniff"
+          and h.get("content-security-policy") == LIB.CSP, (st, h))
+    st, h, body = req(rp, "HEAD", "/")
+    check(S, "HEAD / -> 302 redirect to /ui, empty body",
+          st == 302 and h.get("location") == "/ui" and body == b"", (st, h))
     st, h, body = req(rp, "GET", "/ui")
     check(S, "GET /ui without key -> 200 + shell bytes + security headers",
           st == 200 and body == html_bytes and h.get("content-type") == "text/html; charset=utf-8"
@@ -666,10 +674,12 @@ def sec_router(work):
     s.close()
     check(S, "raw: short body (CL > sent) -> no response, connection closed", buf == b"", buf[:80])
 
-    # --no-ui: /ui becomes a plain 404
+    # --no-ui: / and /ui become a plain 404
     pc, _ = fake("gamma")
     err2 = os.path.join(work, "router2.err")
     rc, _ = start_router([pc], extra=["--sysfs", "", "--no-ui"], errpath=err2)
+    st0, _, body0 = req(rc, "GET", "/")
+    check(S, "--no-ui: GET / -> 404 not found", st0 == 404 and json.loads(body0)["error"]["message"] == "not found", (st0, body0[:120]))
     st, _, body = req(rc, "GET", "/ui")
     e = json.loads(body)["error"]
     check(S, "--no-ui: GET /ui -> 404 not found", st == 404 and e["message"] == "not found", (st, e))
@@ -788,6 +798,10 @@ def sec_single(work):
     check(S, "startup stderr exact",
           err == "bline-ui: listening on http://127.0.0.1:%d -> http://127.0.0.1:%d (ui /ui)\n" % (pu, pf), repr(err))
 
+    st, h, body = req(pu, "GET", "/")
+    check(S, "GET / -> 302 redirect to /ui + security headers",
+          st == 302 and h.get("location") == "/ui" and body == b""
+          and h.get("content-security-policy") == LIB.CSP and h.get("cache-control") == "no-store", (st, h))
     st, h, body = req(pu, "GET", "/ui")
     check(S, "GET /ui -> 200 shell + security headers",
           st == 200 and body == html_bytes and h.get("content-type") == "text/html; charset=utf-8"
@@ -828,6 +842,8 @@ def sec_single(work):
     # --no-ui
     pf3, _ = fake("solo3", key=False)
     pu3, _ = start_ui("http://127.0.0.1:%d" % pf3, extra=["--sysfs", "", "--no-ui"])
+    st0, _, _ = req(pu3, "GET", "/")
+    check(S, "--no-ui: GET / -> 404", st0 == 404, st0)
     st, _, body = req(pu3, "GET", "/ui")
     check(S, "--no-ui: GET /ui -> 404", st == 404, st)
     st, _, body = chat(pu3, "hi", key=None)
@@ -1005,8 +1021,10 @@ def sec_auditor(work):
     check(S, "no innerHTML assignment", not re.search(r"\binnerHTML\s*=(?!=)", html))
     check(S, "no document.write(", not re.search(r"\bdocument\.write\s*\(", html))
     check(S, "html well-formed enough", b"<html" in html_bytes.lower() and b"</html>" in html_bytes.lower())
-    bad = [ln for ln in html.splitlines() if "localStorage" in ln and "bline_theme" not in ln]
-    check(S, "every localStorage reference uses bline_theme", not bad, bad[:3])
+    bad = [ln for ln in html.splitlines() if "localStorage" in ln and "bline_theme" not in ln and "bline_chat_history" not in ln]
+    check(S, "every localStorage reference uses only bline_theme or bline_chat_history", not bad, bad[:3])
+    key_in_ls = [ln for ln in html.splitlines() if "localStorage" in ln and "bline_api_key" in ln]
+    check(S, "API key never touches localStorage", not key_in_ls, key_in_ls[:3])
     bad = [ln for ln in html.splitlines() if "sessionStorage" in ln and "bline_api_key" not in ln]
     check(S, "every sessionStorage reference uses bline_api_key", not bad, bad[:3])
     m = re.search(r'<meta\s+name="viewport"\s+content="([^"]*)"', html)
@@ -1030,6 +1048,20 @@ def sec_auditor(work):
     check(S, "Benchmark tab: the page can only POST start or stop (no suite, url or flag from the browser)",
           "action: action" in html and re.search(r"benchAction\(\"start\"\)", html) is not None
           and re.search(r"benchAction\(\"stop\"\)", html) is not None and "--suite" not in html)
+    check(S, "Web UI polish: no leaked dev TODO text, no catch-22 lock hint, no wrong below/above strings",
+          "lands in a later subtask" not in html
+          and "Setup tab once you are in" not in html
+          and "key_file_path below" not in html
+          and "last lines are above" not in html
+          and "~/.local/share/bline/api-key" in html
+          and "cat ~/.local/share/bline/api-key" in html
+          and 'label: "B-Line installer"' in html
+          and 'label: "B-Line Qwen4"' not in html)
+    check(S, "Web chat controls: New chat, Clear history, Saved chats, Ctrl+Enter hint, real Qwen4 effort defaults",
+          'id="new-chat-btn"' in html and 'id="clear-history-btn"' in html and 'id="history-select"' in html
+          and 'id="composer-hint"' in html and "Ctrl+Enter to send" in html
+          and 'id="thinking-chk"' not in html
+          and '<option value="minimal">' not in html)
 
 
 FAKE_BENCH = r"""#!/usr/bin/env python3
@@ -1857,8 +1889,403 @@ console.log(JSON.stringify(bad));
           r.returncode == 0 and r.stdout.strip() == "[]", (r.stdout, r.stderr))
 
 
+def sec_ux(work):
+    S = "ux"
+    import shutil
+    if shutil.which("node") is None:
+        print("SKIP  ux  DOM/JS checks in node (node is not installed here)")
+        return
+    html = open(INDEX, encoding="utf-8").read()
+    m = re.findall(r"<script>([\s\S]*?)</script>", html)
+    check(S, "page has both inline scripts", len(m) == 2, len(m))
+    if len(m) != 2:
+        return
+    script_code = m[1]
+    harness = r"""
+const fs = require("fs");
+const realSetTimeout = setTimeout;
+const code = fs.readFileSync(process.argv[2], "utf8");
+
+function makeStorage() {
+  const map = new Map();
+  return {
+    getItem(k) { return map.has(k) ? map.get(k) : null; },
+    setItem(k, v) { map.set(String(k), String(v)); },
+    removeItem(k) { map.delete(String(k)); },
+    _keys() { return [...map.keys()]; }
+  };
+}
+
+class FakeNode {
+  constructor(tag) {
+    this.tagName = String(tag || "").toUpperCase();
+    this.children = [];
+    this.attrs = {};
+    this.listeners = {};
+    this.style = {};
+    this.className = "";
+    this.value = "";
+    this.checked = false;
+    this.disabled = false;
+    this.parentNode = null;
+    this._text = "";
+    this.focused = false;
+  }
+  get firstChild() { return this.children[0] || null; }
+  get nextSibling() {
+    if (!this.parentNode) return null;
+    const i = this.parentNode.children.indexOf(this);
+    return i >= 0 && i + 1 < this.parentNode.children.length ? this.parentNode.children[i + 1] : null;
+  }
+  get textContent() {
+    if (this.tagName === "#TEXT") return this._text;
+    if (this.children.length === 0) return this._text;
+    return this.children.map(c => c.textContent).join("");
+  }
+  set textContent(v) {
+    this.children = [];
+    this._text = String(v == null ? "" : v);
+  }
+  get nodeValue() { return this._text; }
+  set nodeValue(v) { this._text = String(v == null ? "" : v); }
+  appendChild(c) {
+    if (c.tagName === "#FRAG") {
+      for (const ch of c.children.slice()) this.appendChild(ch);
+      c.children = [];
+      return c;
+    }
+    if (c.parentNode) c.parentNode.removeChild(c);
+    c.parentNode = this;
+    this.children.push(c);
+    if (this.tagName === "SELECT" && c.tagName === "OPTION" && !this.value) this.value = c.value || c.textContent;
+    return c;
+  }
+  insertBefore(c, ref) {
+    if (!ref) return this.appendChild(c);
+    const i = this.children.indexOf(ref);
+    if (i < 0) return this.appendChild(c);
+    if (c.parentNode) c.parentNode.removeChild(c);
+    c.parentNode = this;
+    this.children.splice(i, 0, c);
+    return c;
+  }
+  removeChild(c) {
+    const i = this.children.indexOf(c);
+    if (i >= 0) { this.children.splice(i, 1); c.parentNode = null; }
+    return c;
+  }
+  setAttribute(k, v) {
+    this.attrs[k] = String(v);
+    if (k === "value") this.value = String(v);
+  }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  removeAttribute(k) { delete this.attrs[k]; }
+  hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }
+  addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
+  dispatch(ev, obj) {
+    for (const fn of (this.listeners[ev] || [])) fn(Object.assign({ currentTarget: this, target: this, preventDefault() {} }, obj));
+  }
+  click() { this.dispatch("click", {}); }
+  focus() { this.focused = true; }
+  findAll(pred, out) {
+    out = out || [];
+    if (pred(this)) out.push(this);
+    for (const c of this.children) c.findAll(pred, out);
+    return out;
+  }
+}
+
+const ids = [
+  "health-dot", "health-text", "theme-toggle", "lock-btn", "auth-gate", "key-input", "connect-btn", "gate-msg",
+  "copy-key-cmd", "app", "tab-chat", "tab-status", "tab-metrics", "tab-setup", "tab-models", "tab-bench",
+  "panel-chat", "panel-status", "panel-metrics", "panel-setup", "panel-models", "panel-bench",
+  "new-chat-btn", "history-select", "clear-history-btn", "chat-log", "model-select", "effort-select",
+  "attach-btn", "image-input", "attach-preview", "prompt-input", "send-btn", "stop-btn", "composer-hint",
+  "enter-send-chk", "chat-msg", "summary-cards", "status-msg", "copy-cards", "gpu-cards",
+  "mx-view-live", "mx-view-hour", "mx-dl-csv", "mx-dl-json", "mx-tiles", "mx-msg", "mx-charts", "mx-cards",
+  "setup-meta", "setup-snippets", "hw-banner", "model-pills", "models-msg", "model-grid", "models-refresh",
+  "models-stamp", "model-list-wrap", "bench-start", "bench-stop", "bench-refresh", "bench-msg", "bench-log",
+  "bench-results"
+];
+const elems = {};
+for (const id of ids) {
+  const tag = id.endsWith("-select") ? "SELECT" : (id.endsWith("-chk") || id.endsWith("-input") ? "INPUT" : "DIV");
+  elems[id] = new FakeNode(tag);
+  elems[id].id = id;
+}
+
+const localStorage = makeStorage();
+const sessionStorage = makeStorage();
+let nowMs = 1000;
+const performance = { now: () => nowMs };
+
+let fakeChatStream = null;
+let lastChatReq = null;
+let fakeModelsPayload = [{ id: "qwen4-35b-a3b", owned_by: "xenithium", architecture: { input_modalities: ["text"] } }];
+let fakeStatusCode = 200;
+
+function makeReader(chunks) {
+  let idx = 0;
+  return {
+    read() {
+      if (idx >= chunks.length) return Promise.resolve({ done: true, value: undefined });
+      const item = chunks[idx++];
+      if (item.advanceMs) nowMs += item.advanceMs;
+      return Promise.resolve({ done: false, value: new TextEncoder().encode(item.text) });
+    }
+  };
+}
+
+function fetch(url, opts) {
+  if (url === "/health") return Promise.resolve({ ok: true, status: 200 });
+  if (url === "/v1/models") {
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ data: fakeModelsPayload }) });
+  }
+  if (url === "/ui/api/status") {
+    if (fakeStatusCode !== 200) return Promise.resolve({ ok: false, status: fakeStatusCode, text: () => Promise.resolve("") });
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({
+      schema_version: 1, mode: "single", credit: "B-Line, built on Niluthon's Xenithium",
+      api_base_url: "http://127.0.0.1:8000/v1", key_file_path: "/home/u/.local/share/bline/api-key",
+      waiting: 0, total_decode_tps: 0, copies: [], gpus: []
+    }) });
+  }
+  if (url === "/ui/api/models") {
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({
+      hardware: { cards: [], ram_available_gib: 64, ram_total_gib: 64, disk_free_gib: 200 },
+      models: [{
+        id: "nanbeige43-33b-int4", name: "Nanbeige4.3-33B INT4", tier: "upstream", install_mode: "upstream_download",
+        fit: { status: "does-not-fit", reasons: ["no cards"] }, measured: false,
+        measured_speeds: { note: "No measured speed is published for this checkpoint.", source: "checked" }
+      }]
+    }) });
+  }
+  if (url === "/v1/chat/completions") {
+    lastChatReq = JSON.parse(opts.body);
+    return Promise.resolve({ ok: true, status: 200, body: { getReader: () => makeReader(fakeChatStream) } });
+  }
+  return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+}
+
+const document = {
+  readyState: "complete",
+  hidden: false,
+  documentElement: new FakeNode("HTML"),
+  body: new FakeNode("BODY"),
+  getElementById: (id) => elems[id] || null,
+  createElement: (tag) => new FakeNode(tag),
+  createElementNS: (ns, tag) => new FakeNode(tag),
+  createTextNode: (t) => { const n = new FakeNode("#TEXT"); n._text = String(t); return n; },
+  createDocumentFragment: () => new FakeNode("#FRAG"),
+  addEventListener() {}
+};
+const window = {
+  document,
+  addEventListener() {},
+  matchMedia: () => ({ matches: false }),
+  BLine: null
+};
+global.window = window;
+global.document = document;
+global.localStorage = localStorage;
+global.sessionStorage = sessionStorage;
+global.performance = performance;
+global.fetch = fetch;
+global.navigator = {};
+global.AbortController = class { constructor() { this.signal = {}; } abort() {} };
+global.TextDecoder = TextDecoder;
+global.setInterval = () => 0;
+global.setTimeout = () => 0;
+global.clearTimeout = () => {};
+
+eval(code);
+
+async function run() {
+  const B = window.BLine;
+  const out = {};
+
+  // 1. Unlock with Qwen4
+  B.verifyAndUnlock("fake-key-123");
+  await new Promise(r => realSetTimeout(r, 20));
+  const q4Opts = elems["effort-select"].children.map(o => o.value);
+  out.q4_efforts = q4Opts;
+  out.q4_default = elems["effort-select"].value;
+  out.q4_vision_hidden = elems["attach-btn"].hasAttribute("hidden");
+
+  // 2. Payload checks for off & xhigh on Qwen4
+  elems["effort-select"].value = "off";
+  out.q4_body_off = B.buildChatBody("qwen4-35b-a3b", [{ role: "user", content: "hi" }]);
+  elems["effort-select"].value = "xhigh";
+  out.q4_body_xhigh = B.buildChatBody("qwen4-35b-a3b", [{ role: "user", content: "hi" }]);
+
+  // 3. Per-model effort levels (Qwen3.8, Nanbeige, Flint, explicit server reasoning_efforts)
+  out.q38_spec = B.effortsForModel({ id: "qwen38-flash-next" });
+  out.nb_spec = B.effortsForModel({ id: "nanbeige43-33b-int4" });
+  out.nb_body_on = (() => { elems["effort-select"].value = "on"; return B.buildChatBody("nanbeige43-33b-int4", []); })();
+  out.nb_body_off = (() => { elems["effort-select"].value = "off"; return B.buildChatBody("nanbeige43-33b-int4", []); })();
+  out.srv_spec = B.effortsForModel({ id: "custom-alias", reasoning_efforts: ["off", "low", "high", "xhigh"], default_reasoning_effort: "high" });
+  out.srv_toggle_spec = B.effortsForModel({ id: "custom-no-effort", reasoning_efforts: [] });
+  out.vision_true = B.modelSupportsVision({ id: "v", architecture: { input_modalities: ["text", "image"] } });
+  out.vision_false = B.modelSupportsVision({ id: "t", architecture: { input_modalities: ["text"] } });
+
+  // 4. Non-thinking reply: <details class="reasoning"> stays hidden + Markdown + XSS safety + decode tok/s from first token
+  elems["effort-select"].value = "off";
+  elems["prompt-input"].value = "Hello plain";
+  nowMs = 10000;
+  fakeChatStream = [
+    { advanceMs: 2000, text: 'data: {"choices":[{"delta":{"content":"**Hi** <img src=x onerror=alert(1)>\\n\\n```python\\nprint(1)\\n```"}}]}\n\n' },
+    { advanceMs: 500, text: 'data: {"choices":[],"usage":{"prompt_tokens":32,"completion_tokens":50}}\n\ndata: [DONE]\n\n' }
+  ];
+  B.sendChat();
+  await new Promise(r => realSetTimeout(r, 30));
+  const arts = elems["chat-log"].findAll(n => n.className === "msg assistant");
+  const lastA = arts[arts.length - 1];
+  const det = lastA.findAll(n => n.tagName === "DETAILS")[0];
+  const imgs = lastA.findAll(n => n.tagName === "IMG");
+  const strongs = lastA.findAll(n => n.tagName === "STRONG");
+  const codeBoxes = lastA.findAll(n => n.className === "md-code");
+  const statsTxt = lastA.findAll(n => n.className === "turn-stats")[0].textContent;
+  out.non_think_hidden = det.hasAttribute("hidden");
+  out.xss_imgs = imgs.length;
+  out.md_bold = strongs.length === 1 && strongs[0].textContent === "Hi";
+  out.md_code_block = codeBoxes.length === 1 && codeBoxes[0].findAll(n => n.tagName === "CODE")[0].textContent === "print(1)";
+  out.non_think_stats = statsTxt;  // 50 tokens / 0.5s decode = 100.0 tok/s (not 50 / 2.5s = 20.0 tok/s!)
+  out.last_req_off = lastChatReq;
+
+  // 5. Thinking reply: <details class="reasoning"> visible, timed separately from content
+  elems["effort-select"].value = "xhigh";
+  elems["prompt-input"].value = "Think hard";
+  nowMs = 20000;
+  fakeChatStream = [
+    { advanceMs: 200, text: 'data: {"choices":[{"delta":{"reasoning":"step 1 "}}]}\n\n' },
+    { advanceMs: 1000, text: 'data: {"choices":[{"delta":{"reasoning":"step 2"}}]}\n\n' },
+    { advanceMs: 300, text: 'data: {"choices":[{"delta":{"content":"Answer 42"}}]}\n\n' },
+    { advanceMs: 3000, text: 'data: {"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":60}}\n\ndata: [DONE]\n\n' }
+  ];
+  B.sendChat();
+  await new Promise(r => realSetTimeout(r, 30));
+  const arts2 = elems["chat-log"].findAll(n => n.className === "msg assistant");
+  const thinkA = arts2[arts2.length - 1];
+  const det2 = thinkA.findAll(n => n.tagName === "DETAILS")[0];
+  const sum2 = thinkA.findAll(n => n.tagName === "SUMMARY")[0].textContent;
+  out.think_visible = !det2.hasAttribute("hidden");
+  out.think_summary = sum2;  // 1.3s thinking, NOT 4.5s total turn!
+  out.last_req_xhigh = lastChatReq;
+
+  // 6. localStorage persistence & zero API key in localStorage
+  out.ls_keys = localStorage._keys();
+  out.ls_has_history = !!localStorage.getItem("bline_chat_history");
+  out.ls_no_key = (localStorage.getItem("bline_chat_history") || "").indexOf("fake-key-123") === -1;
+
+  // 7. New chat clears state.history while preserving saved chat in history-select
+  const savedBefore = JSON.parse(localStorage.getItem("bline_chat_history"));
+  B.newChat();
+  out.after_new_history_len = B.state.history.length;
+  out.after_new_saved_count = savedBefore.chats.length;
+  out.history_select_options = elems["history-select"].children.length;
+
+  // 8. Restoring saved chat restores turns & keeps non-thinking <details> hidden
+  B.selectSavedChat(savedBefore.chats[0].id);
+  const restoredAs = elems["chat-log"].findAll(n => n.className === "msg assistant");
+  out.restored_turns = B.state.history.length;
+  out.restored_non_think_hidden = restoredAs[0].findAll(n => n.tagName === "DETAILS")[0].hasAttribute("hidden");
+  out.restored_think_visible = !restoredAs[1].findAll(n => n.tagName === "DETAILS")[0].hasAttribute("hidden");
+
+  // 9. Clear history wipes localStorage and state.history
+  B.clearChatHistory();
+  out.after_clear_ls = localStorage.getItem("bline_chat_history");
+  out.after_clear_history_len = B.state.history.length;
+
+  // 10. Setup snippets: real path has no <API_KEY_FROM_FILE> and says above, not below
+  const snReal = B.buildSetupSnippets("http://127.0.0.1:8000/v1", "/home/u/.local/share/bline/api-key", "qwen4-35b-a3b");
+  const snPh = B.buildSetupSnippets("http://127.0.0.1:8000/v1", "<API_KEY_FROM_FILE>", "qwen4-35b-a3b");
+  out.curl_real_clean = snReal[0].text.indexOf("<API_KEY_FROM_FILE>") === -1 && snReal[0].text.indexOf("key_file_path above") >= 0 && snReal[0].text.indexOf("below") === -1;
+  out.curl_ph_above = snPh[0].text.indexOf("<API_KEY_FROM_FILE>") >= 0 && snPh[0].text.indexOf("key_file_path above") >= 0;
+  out.py_above = snReal[1].text.indexOf("key_file_path above") >= 0 && snReal[1].text.indexOf("below") === -1;
+
+  // 11. Models tab: no "measured note:"
+  const modelText = elems["model-grid"].textContent;
+  out.models_no_measured_note = modelText.indexOf("measured note:") === -1 && modelText.indexOf("No measured speed") >= 0;
+
+  // 12. Status 500 error: no dev TODO text
+  fakeStatusCode = 500;
+  B.checkStatusOnce();
+  await new Promise(r => realSetTimeout(r, 20));
+  out.status_err_clean = elems["status-msg"].textContent.indexOf("later subtask") === -1 && elems["status-msg"].textContent.indexOf("HTTP 500") >= 0;
+
+  // 13. Benchmark failed message says "below", not "above"
+  B.renderBench({ state: "failed", exit_code: 2, available: true, log: ["err line"] });
+  out.bench_below = elems["bench-msg"].textContent.indexOf("below") >= 0 && elems["bench-msg"].textContent.indexOf("above") === -1;
+
+  // 14. Hint updates with Enter sends toggle
+  out.hint_default = elems["composer-hint"].textContent;
+  elems["enter-send-chk"].checked = true;
+  elems["enter-send-chk"].dispatch("change", {});
+  out.hint_enter = elems["composer-hint"].textContent;
+
+  console.log(JSON.stringify(out));
+}
+run().catch(e => { console.error(e); process.exit(1); });
+"""
+    js_path = os.path.join(work, "ui_script.js")
+    harness_path = os.path.join(work, "ui_harness.js")
+    open(js_path, "w", encoding="utf-8").write(script_code)
+    open(harness_path, "w", encoding="utf-8").write(harness)
+    r = subprocess.run(["node", harness_path, js_path], capture_output=True, text=True, timeout=30)
+    check(S, "node DOM harness ran cleanly", r.returncode == 0, r.stderr[-400:])
+    if r.returncode != 0:
+        return
+    d = json.loads(r.stdout)
+    check(S, "Qwen4 dropdown shows only real levels [off, low, high, xhigh], default high",
+          d["q4_efforts"] == ["off", "low", "high", "xhigh"] and d["q4_default"] == "high", d["q4_efforts"])
+    check(S, "Qwen4 off / xhigh chat payloads match template",
+          d["q4_body_off"]["enable_thinking"] is False and d["q4_body_off"]["reasoning_effort"] == "off"
+          and d["q4_body_xhigh"]["enable_thinking"] is True and d["q4_body_xhigh"]["reasoning_effort"] == "xhigh",
+          (d["q4_body_off"], d["q4_body_xhigh"]))
+    check(S, "Qwen3.8 / Nanbeige / server-declared effort levels match real model capabilities",
+          d["q38_spec"]["levels"] == ["off", "low", "medium", "xhigh"] and d["q38_spec"]["def"] == "xhigh"
+          and d["nb_spec"]["levels"] == ["off", "on"] and d["nb_body_on"]["enable_thinking"] is True
+          and "reasoning_effort" not in d["nb_body_on"] and d["nb_body_off"]["enable_thinking"] is False
+          and "reasoning_effort" not in d["nb_body_off"]
+          and d["srv_spec"]["levels"] == ["off", "low", "high", "xhigh"]
+          and d["srv_toggle_spec"]["mode"] == "toggle",
+          (d["q38_spec"], d["nb_spec"], d["srv_spec"], d["srv_toggle_spec"]))
+    check(S, "vision attach hidden on text-only model, enabled when image modality is declared",
+          d["q4_vision_hidden"] is True and d["vision_true"] is True and d["vision_false"] is False)
+    check(S, "non-thinking reply hides <details class='reasoning'> (no empty Thought for box)",
+          d["non_think_hidden"] is True, d["non_think_hidden"])
+    check(S, "Markdown renders bold + fenced code block safely with zero XSS <img> injection",
+          d["md_bold"] is True and d["md_code_block"] is True and d["xss_imgs"] == 0,
+          (d["md_bold"], d["md_code_block"], d["xss_imgs"]))
+    check(S, "decode tok/s computed from first token time (100.0 tok/s, not 20.0 tok/s over prefill)",
+          "100.0 tok/s" in d["non_think_stats"] and "TTFT 2.00s" in d["non_think_stats"], d["non_think_stats"])
+    check(S, "thinking reply shows <details> with thinking-only duration (1.3s, not 4.5s total)",
+          d["think_visible"] is True and d["think_summary"] == "Thought for 1.3s", (d["think_visible"], d["think_summary"]))
+    check(S, "localStorage persists chat history under bline_chat_history and never stores API key",
+          d["ls_has_history"] is True and d["ls_no_key"] is True and set(d["ls_keys"]) <= {"bline_theme", "bline_chat_history"},
+          d["ls_keys"])
+    check(S, "New chat clears state.history while keeping saved chats in selector",
+          d["after_new_history_len"] == 0 and d["after_new_saved_count"] == 1 and d["history_select_options"] == 2,
+          (d["after_new_history_len"], d["after_new_saved_count"], d["history_select_options"]))
+    check(S, "restored saved chat restores turns and keeps non-thinking <details> hidden",
+          d["restored_turns"] == 4 and d["restored_non_think_hidden"] is True and d["restored_think_visible"] is True,
+          (d["restored_turns"], d["restored_non_think_hidden"], d["restored_think_visible"]))
+    check(S, "Clear history wipes localStorage('bline_chat_history') and state.history",
+          d["after_clear_ls"] is None and d["after_clear_history_len"] == 0,
+          (d["after_clear_ls"], d["after_clear_history_len"]))
+    check(S, "Setup snippets say 'key_file_path above' and drop <API_KEY_FROM_FILE> comment when real path is set",
+          d["curl_real_clean"] is True and d["curl_ph_above"] is True and d["py_above"] is True,
+          (d["curl_real_clean"], d["curl_ph_above"], d["py_above"]))
+    check(S, "Models tab renders unmeasured note without 'measured note:' prefix",
+          d["models_no_measured_note"] is True)
+    check(S, "Status error banner has no dev TODO text; Benchmark failure says 'below'",
+          d["status_err_clean"] is True and d["bench_below"] is True)
+    check(S, "Ctrl+Enter hint visible by default and updates when Enter sends is checked",
+          "Ctrl+Enter" in d["hint_default"] and "Shift+Enter" in d["hint_enter"],
+          (d["hint_default"], d["hint_enter"]))
+
+
 SEC_FUNS = {"lib": sec_lib, "router": sec_router, "single": sec_single, "backend": sec_backend, "auditor": sec_auditor, "bench": sec_bench,
-            "metrics": sec_metrics, "latency": sec_latency}
+            "metrics": sec_metrics, "latency": sec_latency, "ux": sec_ux}
 
 
 def main():

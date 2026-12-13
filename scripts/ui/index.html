@@ -13,7 +13,8 @@
 
 <script>
 /* Part 1 - theme bootstrap. Runs before first paint so there is no flash.
-   The ONLY persisted preference is the theme; the API key is never persisted here. */
+   localStorage holds only theme ("bline_theme") and browser chat history ("bline_chat_history");
+   the API key is never persisted here. */
 (function () {
   "use strict";
   var t = null;
@@ -192,6 +193,19 @@ input[type="password"], input[type="text"], select, textarea {
 }
 input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .gate-note { font-size: 13px; color: var(--dim); }
+.gate-cmd {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line-soft);
+  background: var(--panel-2);
+  font-size: 12.5px;
+}
+.gate-cmd code { background: transparent; padding: 0; font-size: 12.5px; overflow-wrap: anywhere; }
 .msg-line { font-size: 13.5px; min-height: 20px; margin-top: 10px; }
 .msg-line.bad { color: var(--bad); }
 .msg-line.ok { color: var(--ok); }
@@ -209,11 +223,75 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px
 
 /* ---- chat ---- */
 .chat-wrap { display: flex; flex-direction: column; gap: var(--gap); }
+.chat-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+.chat-bar label { font-size: 12.5px; color: var(--dim); }
+.chat-bar select { width: auto; max-width: 320px; min-height: 32px; padding: 4px 8px; font-size: 13px; }
+.chat-bar-gap { flex: 1 1 auto; }
 .chat-log { display: flex; flex-direction: column; gap: 10px; min-height: 120px; }
 .msg { border: 1px solid var(--line-soft); border-radius: var(--radius); padding: 11px 13px; background: var(--panel); }
 .msg.user { background: var(--panel-2); }
 .msg-role { font-size: 11.5px; text-transform: uppercase; letter-spacing: .6px; color: var(--faint); margin-bottom: 5px; }
-.msg-body { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14.5px; }
+.msg-body { overflow-wrap: anywhere; font-size: 14.5px; }
+.msg.user .msg-body, .msg.system .msg-body { white-space: pre-wrap; }
+.msg-img { display: block; max-width: 320px; max-height: 240px; width: auto; height: auto; border-radius: 8px; border: 1px solid var(--line); margin-top: 8px; }
+.md-p { margin: 0 0 8px; }
+.md-p:last-child { margin-bottom: 0; }
+.md-h { font-weight: 700; margin: 10px 0 6px; line-height: 1.3; }
+.md-h:first-child { margin-top: 0; }
+.md-h1 { font-size: 17px; }
+.md-h2 { font-size: 15.5px; }
+.md-h3, .md-h4 { font-size: 14.5px; }
+.md-list { margin: 4px 0 8px; padding-left: 22px; }
+.md-list:last-child { margin-bottom: 0; }
+.md-list li { margin: 2px 0; }
+.md-quote {
+  margin: 6px 0 8px;
+  padding: 4px 10px;
+  border-left: 3px solid var(--accent);
+  color: var(--dim);
+  background: color-mix(in srgb, var(--panel-2) 55%, transparent);
+  border-radius: 0 6px 6px 0;
+}
+.md-quote:last-child { margin-bottom: 0; }
+.md-hr { border: 0; border-top: 1px solid var(--line); margin: 10px 0; }
+.md-code {
+  margin: 8px 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--panel-2);
+}
+.md-code:last-child { margin-bottom: 0; }
+.md-code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--line-soft);
+  font-size: 11.5px;
+  font-family: var(--mono);
+  color: var(--dim);
+}
+.md-code pre {
+  margin: 0;
+  padding: 10px 12px;
+  overflow-x: auto;
+  font-family: var(--mono);
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: pre;
+}
+.md-code pre code { background: transparent; padding: 0; font-size: inherit; }
 .msg-tools { display: flex; gap: 8px; align-items: center; margin-top: 8px; flex-wrap: wrap; }
 details.reasoning {
   border: 1px dashed var(--line);
@@ -243,6 +321,22 @@ details.reasoning .reason-body {
 .composer textarea { min-height: 76px; resize: vertical; }
 .composer-row { display: flex; gap: 8px; align-items: flex-end; flex-wrap: wrap; }
 .composer-row textarea { flex: 1 1 260px; }
+.composer-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--faint); }
+.composer-hint { font-family: var(--mono); font-size: 12px; color: var(--dim); }
+.composer-foot .chk { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; color: var(--dim); }
+.attach-preview {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  background: var(--panel-2);
+  font-size: 12.5px;
+  color: var(--dim);
+}
+.attach-thumb { max-height: 52px; max-width: 96px; border-radius: 6px; border: 1px solid var(--line); }
 .opts { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: 12.5px; color: var(--dim); }
 .opts select { width: auto; min-height: 32px; padding: 4px 8px; font-size: 13px; }
 .opts .chk { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; }
@@ -276,7 +370,7 @@ table.models { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 table.models th, table.models td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line-soft); }
 table.models th { color: var(--faint); font-size: 11.5px; text-transform: uppercase; letter-spacing: .5px; }
 
-/* ---- model picker (item 5 §5.4) ---- */
+/* ---- model picker ---- */
 .hw-banner { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-bottom: 12px; }
 .pills { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
 .pills button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
@@ -407,7 +501,8 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
   button.tiny { min-height: 44px; padding: 9px 11px; }
   select, input[type="text"], input[type="password"] { min-height: 44px; }
   .opts select { min-height: 44px; padding: 8px 10px; }
-  .opts .chk { min-height: 44px; }
+  .opts .chk, .composer-foot .chk { min-height: 44px; }
+  .chat-bar select { min-height: 44px; padding: 8px 10px; max-width: 100%; }
   .composer-row { flex-direction: column; align-items: stretch; }
   .composer-row textarea { flex: 1 1 auto; }
   .composer-row button { width: 100%; }
@@ -442,10 +537,14 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
   <section class="gate card" id="auth-gate" aria-labelledby="auth-title">
     <h2 id="auth-title">Enter the B-Line API key</h2>
     <p class="gate-note">
-      The key lives in the file the installer printed (see <span class="mono">key_file_path</span> on the
-      Setup tab once you are in). It is kept in <span class="mono">this browser tab only</span> and is sent
-      only to this local endpoint &mdash; never to any other host, never written to disk by this page.
+      Your key lives in <code>~/.local/share/bline/api-key</code> (or <code>$BLINE_HOME/api-key</code>).
+      It is kept in <span class="mono">this browser tab only</span> and sent only to this local endpoint
+      &mdash; never to any other host, never written to disk by this page, and never placed in URLs.
     </p>
+    <div class="gate-cmd">
+      <code id="key-cmd-text">cat ~/.local/share/bline/api-key</code>
+      <button type="button" id="copy-key-cmd" class="tiny ghost">Copy command</button>
+    </div>
     <div class="field">
       <input type="password" id="key-input" autocomplete="off" spellcheck="false"
              autocapitalize="off" autocorrect="off" aria-label="API key" placeholder="paste the key">
@@ -467,6 +566,13 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
 
     <!-- Chat panel -->
     <section class="chat-wrap" id="panel-chat" role="tabpanel" aria-labelledby="tab-chat" tabindex="0">
+      <div class="chat-bar">
+        <button type="button" id="new-chat-btn" class="tiny">New chat</button>
+        <label for="history-select">Saved chats</label>
+        <select id="history-select" aria-label="Saved chats"></select>
+        <span class="chat-bar-gap"></span>
+        <button type="button" id="clear-history-btn" class="tiny danger">Clear history</button>
+      </div>
       <div class="chat-log" id="chat-log" aria-live="polite"></div>
       <div class="composer card">
         <div class="opts">
@@ -474,17 +580,23 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
           <select id="model-select" aria-label="Model"></select>
           <label for="effort-select">Reasoning</label>
           <select id="effort-select" aria-label="Reasoning effort">
-            <option value="minimal">minimal</option>
+            <option value="off">off</option>
             <option value="low">low</option>
-            <option value="medium" selected>medium</option>
-            <option value="high">high</option>
+            <option value="high" selected>high</option>
+            <option value="xhigh">xhigh</option>
           </select>
-          <span class="chk"><input type="checkbox" id="thinking-chk" checked> <label for="thinking-chk">Thinking</label></span>
+          <button type="button" id="attach-btn" class="tiny ghost" hidden>Attach image</button>
+          <input type="file" id="image-input" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
         </div>
+        <div class="attach-preview" id="attach-preview" hidden></div>
         <div class="composer-row">
-          <textarea id="prompt-input" rows="3" placeholder="Ask the local model&hellip;" aria-label="Prompt"></textarea>
+          <textarea id="prompt-input" rows="3" placeholder="Ask the local model&hellip; (Ctrl+Enter to send)" aria-label="Prompt"></textarea>
           <button type="button" id="send-btn" class="primary">Send</button>
           <button type="button" id="stop-btn" disabled>Stop</button>
+        </div>
+        <div class="composer-foot">
+          <span class="composer-hint" id="composer-hint">Ctrl+Enter to send</span>
+          <span class="chk"><input type="checkbox" id="enter-send-chk"> <label for="enter-send-chk">Enter sends</label></span>
         </div>
         <p class="msg-line" id="chat-msg" role="status" aria-live="polite"></p>
       </div>
@@ -603,16 +715,17 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
 
 <script>
 /* =====================================================================================
-   B-Line single-file UI - Parts 2, 3 and 4.
+   B-Line single-file UI.
    Zero external URLs, zero <script src>, zero stylesheet links, zero eval,
-   zero document.write, zero innerHTML (all DOM built with createElement + textContent).
+   zero document.write, zero HTML sinks (all DOM built with createElement + textContent).
 
-   Security invariants (see item 2 §2.4 of the task):
+   Security invariants:
      * the API key is held ONLY in sessionStorage("bline_api_key") for this tab;
-     * the only persisted preference is localStorage("bline_theme");
-     * model / reasoning text is rendered with textContent only;
-     * Client Setup snippets carry the key FILE PATH (key_file_path) and the placeholder
-       <API_KEY_FROM_FILE> - never the key content, and never the browser storage.
+     * localStorage holds only theme ("bline_theme") and chat history ("bline_chat_history")
+       - never the API key;
+     * model / reasoning text is rendered with textContent / Text nodes only;
+     * Client Setup snippets carry the key FILE PATH (key_file_path) and only fall back to
+       <API_KEY_FROM_FILE> when no path is known - never the key content or browser storage.
    ===================================================================================== */
 (function () {
   "use strict";
@@ -626,10 +739,13 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
   var END_BENCH = "/ui/api/bench";
   var END_METRICS = "/ui/api/metrics";
   var BENCH_POLL_MS = 3000;    /* while a benchmark runs and the tab is visible */
-  var POLL_MS = 2000;          /* §2.6: /ui/api/status polled every 2 s */
+  var POLL_MS = 2000;          /* /ui/api/status polled every 2 s */
   var MAX_HISTORY = 40;        /* messages kept in the conversation sent to the model */
+  var MAX_SAVED_CHATS = 20;    /* conversations kept in browser storage (bline_chat_history) */
+  var MAX_IMAGE_BYTES = 20 * 1024 * 1024;
   var PLACEHOLDER_KEY_PATH = "<API_KEY_FROM_FILE>";
   var PLACEHOLDER_BASE = "<API_BASE_URL>";
+  var DEFAULT_KEY_CMD = "cat ~/.local/share/bline/api-key";
 
   /* ------------------------------------ DOM helpers ---------------------------------- */
   function $(id) { return document.getElementById(id); }
@@ -686,6 +802,7 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     models: [],
     model: "",
     history: [],
+    pendingImage: null,
     status: null,
     statusOk: false,
     pollTimer: null,
@@ -694,6 +811,101 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     inflight: null,     /* AbortController for the running stream */
     streaming: false
   };
+  var chatStore = { v: 1, active: "", chats: [] };
+
+  /* ---------------------- browser chat history (bline_chat_history) -----------------
+     Stored per browser under localStorage("bline_chat_history"). Never holds the API key
+     and never saves raw image data URLs (keeps a lightweight note instead). */
+  function readChatStore() {
+    var raw = null;
+    try { raw = localStorage.getItem("bline_chat_history"); } catch (err) { raw = null; }
+    if (!raw) { return { v: 1, active: "", chats: [] }; }
+    try {
+      var d = JSON.parse(raw);
+      if (!d || typeof d !== "object" || !Array.isArray(d.chats)) {
+        return { v: 1, active: "", chats: [] };
+      }
+      var list = [], i, c;
+      for (i = 0; i < d.chats.length && list.length < MAX_SAVED_CHATS; i += 1) {
+        c = d.chats[i];
+        if (!c || typeof c !== "object" || typeof c.id !== "string" || !Array.isArray(c.turns)) { continue; }
+        list.push({
+          id: c.id,
+          title: typeof c.title === "string" ? c.title : "Chat",
+          updated: typeof c.updated === "number" ? c.updated : 0,
+          model: typeof c.model === "string" ? c.model : "",
+          turns: c.turns.slice(-MAX_HISTORY)
+        });
+      }
+      return { v: 1, active: typeof d.active === "string" ? d.active : "", chats: list };
+    } catch (err) {
+      return { v: 1, active: "", chats: [] };
+    }
+  }
+  function saveChatStore(store) {
+    var copy = { v: 1, active: store.active || "", chats: (store.chats || []).slice(0, MAX_SAVED_CHATS) };
+    while (true) {
+      try {
+        localStorage.setItem("bline_chat_history", JSON.stringify(copy));
+        return true;
+      } catch (err) {
+        if (copy.chats.length > 1) { copy.chats.pop(); continue; }
+        return false;
+      }
+    }
+  }
+  function wipeChatStore() {
+    try { localStorage.removeItem("bline_chat_history"); } catch (err) { /* storage blocked */ }
+  }
+  function findSavedChat(id) {
+    var i;
+    if (!id) { return null; }
+    for (i = 0; i < chatStore.chats.length; i += 1) {
+      if (chatStore.chats[i].id === id) { return chatStore.chats[i]; }
+    }
+    return null;
+  }
+  function ensureActiveChat(firstText) {
+    var cur = findSavedChat(chatStore.active);
+    if (cur) { return cur; }
+    var id = "c" + String(Date.now()) + "-" + String(Math.floor(Math.random() * 1e6));
+    var title = String(firstText || "Chat").replace(/\s+/g, " ").trim().slice(0, 48) || "Chat";
+    cur = { id: id, title: title, updated: Date.now(), model: state.model || "", turns: [] };
+    chatStore.chats.unshift(cur);
+    if (chatStore.chats.length > MAX_SAVED_CHATS) { chatStore.chats.length = MAX_SAVED_CHATS; }
+    chatStore.active = id;
+    return cur;
+  }
+  function recordTurn(turnObj, firstTitle) {
+    var cur = ensureActiveChat(firstTitle || turnObj.content);
+    cur.updated = Date.now();
+    cur.model = state.model || cur.model;
+    cur.turns.push(turnObj);
+    if (cur.turns.length > MAX_HISTORY) { cur.turns = cur.turns.slice(-MAX_HISTORY); }
+    var idx = chatStore.chats.indexOf(cur);
+    if (idx > 0) {
+      chatStore.chats.splice(idx, 1);
+      chatStore.chats.unshift(cur);
+    }
+    saveChatStore(chatStore);
+    renderHistorySelect();
+  }
+  function renderHistorySelect() {
+    var sel = $("history-select");
+    if (!sel) { return; }
+    clearNode(sel);
+    var fresh = el("option", null, chatStore.chats.length ? "New / current chat" : "(no saved chats)");
+    fresh.value = "";
+    sel.appendChild(fresh);
+    var i, c, opt;
+    for (i = 0; i < chatStore.chats.length; i += 1) {
+      c = chatStore.chats[i];
+      opt = el("option", null, c.title + " (" + c.turns.length + ")");
+      opt.value = c.id;
+      sel.appendChild(opt);
+    }
+    sel.value = findSavedChat(chatStore.active) ? chatStore.active : "";
+  }
 
   /* ================================ Part 2: auth gate ================================ */
   function setHealth(ok, label) {
@@ -715,6 +927,70 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     });
   }
 
+  /* ---- per-model reasoning levels and vision capability ----
+     Prefer the server's explicit reasoning_efforts / default_reasoning_effort fields from
+     GET /v1/models; fall back to the model family when talking to an older server. */
+  function currentModelObj(modelOrId) {
+    if (modelOrId && typeof modelOrId === "object") { return modelOrId; }
+    var id = typeof modelOrId === "string" ? modelOrId : state.model;
+    var idx = indexOfId(id);
+    if (idx >= 0) { return state.models[idx]; }
+    return id ? { id: id } : null;
+  }
+  function effortsForModel(modelOrId) {
+    var m = currentModelObj(modelOrId);
+    if (m && Array.isArray(m.reasoning_efforts)) {
+      if (m.reasoning_efforts.length === 0) {
+        return { mode: "toggle", levels: ["off", "on"], def: "on" };
+      }
+      var list = [], i, v;
+      for (i = 0; i < m.reasoning_efforts.length; i += 1) {
+        v = String(m.reasoning_efforts[i] || "").trim();
+        if (v && list.indexOf(v) < 0) { list.push(v); }
+      }
+      if (list.length) {
+        var def = (typeof m.default_reasoning_effort === "string" && list.indexOf(m.default_reasoning_effort) >= 0)
+          ? m.default_reasoning_effort
+          : (list.indexOf("high") >= 0 ? "high" : list[list.length - 1]);
+        return { mode: "effort", levels: list, def: def };
+      }
+    }
+    var id = modelIdOf(m).toLowerCase();
+    if (/qwen3[._-]?8|qwen3[._-]?5|swift15/.test(id)) {
+      return { mode: "effort", levels: ["off", "low", "medium", "xhigh"], def: "xhigh" };
+    }
+    if (/nanbeige|flint/.test(id)) {
+      return { mode: "toggle", levels: ["off", "on"], def: "on" };
+    }
+    return { mode: "effort", levels: ["off", "low", "high", "xhigh"], def: "high" };
+  }
+  function modelSupportsVision(modelOrId) {
+    var m = currentModelObj(modelOrId);
+    var arch = m && m.architecture;
+    var mods = arch && Array.isArray(arch.input_modalities) ? arch.input_modalities : [];
+    return mods.indexOf("image") >= 0;
+  }
+  function syncModelControls() {
+    var sel = $("effort-select");
+    var spec = effortsForModel(state.model);
+    if (sel) {
+      var prev = sel.value;
+      clearNode(sel);
+      var i, opt;
+      for (i = 0; i < spec.levels.length; i += 1) {
+        opt = el("option", null, spec.levels[i]);
+        opt.value = spec.levels[i];
+        sel.appendChild(opt);
+      }
+      sel.value = spec.levels.indexOf(prev) >= 0 ? prev : spec.def;
+    }
+    var canVision = modelSupportsVision(state.model);
+    setHidden($("attach-btn"), !canVision);
+    if (!canVision && state.pendingImage) {
+      clearPendingImage();
+    }
+  }
+
   function populateModels(list) {
     state.models = Array.isArray(list) ? list : [];
     var sel = $("model-select");
@@ -732,6 +1008,7 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
       if (!state.model || indexOfId(state.model) < 0) { state.model = modelIdOf(state.models[0]); }
       sel.value = state.model;
     }
+    syncModelControls();
     renderModelTable();
   }
 
@@ -787,8 +1064,8 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     fetch(END_MODELS, { method: "GET", headers: bearer(key), cache: "no-store" }).then(function (resp) {
       if (resp.status === 401 || resp.status === 403) {
         setHealth(true, "reachable, key rejected");
-        setMsg($("gate-msg"), "That key was rejected (HTTP " + resp.status + "). Re-enter the key from the " +
-          "file the installer printed - do not add quotes or spaces.", "bad");
+        setMsg($("gate-msg"), "That key was rejected (HTTP " + resp.status + "). Re-enter the key from " +
+          "~/.local/share/bline/api-key (cat ~/.local/share/bline/api-key) - do not add quotes or spaces.", "bad");
         if (btn) { btn.disabled = false; }
         return null;
       }
@@ -812,8 +1089,8 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
       });
     }).catch(function () {
       setHealth(false, "endpoint unreachable");
-      setMsg($("gate-msg"), "Cannot reach this B-Line endpoint. Start the router (multi-copy) or bline-ui.py " +
-        "(single-copy) and reload.", "bad");
+      setMsg($("gate-msg"), "Cannot reach this B-Line endpoint. Check that B-Line is running " +
+        "(scripts/bline-ctl.sh status) and reload.", "bad");
       if (btn) { btn.disabled = false; }
     });
   }
@@ -828,7 +1105,13 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     if (btn) { btn.disabled = false; }
     var input = $("key-input");
     if (input) { input.value = ""; }
-    if (state.history.length === 0) {
+    chatStore = readChatStore();
+    renderHistorySelect();
+    var saved = findSavedChat(chatStore.active);
+    if (saved && saved.turns.length > 0) {
+      restoreChatTurns(saved);
+    } else if (state.history.length === 0) {
+      clearNode($("chat-log"));
       renderSystemMsg("Connected. Model: " + (state.model || "none") + ". Streams come from the local endpoint.");
     }
   }
@@ -838,6 +1121,7 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     stopPolling();
     resetMetrics();
     wipeKey();
+    clearPendingImage();
     state.authed = false;
     state.models = [];
     state.model = "";
@@ -850,6 +1134,7 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     setMsg($("models-msg"), "", null);
     setText($("models-stamp"), "");
     clearNode($("chat-log"));
+    clearNode($("history-select"));
     populateModels([]);
     clearNode($("summary-cards"));
     clearNode($("copy-cards"));
@@ -933,6 +1218,177 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     return rec;
   }
 
+  /* ---- safe Markdown renderer (DOM nodes only; zero HTML parsing) ----
+     Supports fenced code blocks with language + Copy button, headings, blockquotes,
+     unordered / ordered lists, horizontal rules, paragraphs, inline code, bold and italic. */
+  function appendInlineMarkdown(parent, text) {
+    var s = String(text || "");
+    var i = 0, n = s.length, plain = "";
+    function flush() {
+      if (plain) {
+        parent.appendChild(document.createTextNode(plain));
+        plain = "";
+      }
+    }
+    while (i < n) {
+      var ch = s.charAt(i);
+      if (ch === "`") {
+        var endTick = s.indexOf("`", i + 1);
+        if (endTick > i + 1) {
+          flush();
+          parent.appendChild(el("code", null, s.slice(i + 1, endTick)));
+          i = endTick + 1;
+          continue;
+        }
+      }
+      if (ch === "*" && i + 1 < n && s.charAt(i + 1) === "*") {
+        var endBold = s.indexOf("**", i + 2);
+        if (endBold > i + 2) {
+          flush();
+          var strong = el("strong");
+          appendInlineMarkdown(strong, s.slice(i + 2, endBold));
+          parent.appendChild(strong);
+          i = endBold + 2;
+          continue;
+        }
+      }
+      if (ch === "*" && (i + 1 < n && s.charAt(i + 1) !== " " && s.charAt(i + 1) !== "*")) {
+        var endEm = s.indexOf("*", i + 1);
+        if (endEm > i + 1 && s.charAt(endEm - 1) !== " ") {
+          flush();
+          var em = el("em");
+          appendInlineMarkdown(em, s.slice(i + 1, endEm));
+          parent.appendChild(em);
+          i = endEm + 1;
+          continue;
+        }
+      }
+      plain += ch;
+      i += 1;
+    }
+    flush();
+  }
+
+  function renderCodeBlock(lang, codeText) {
+    var box = el("div", "md-code");
+    var head = el("div", "md-code-head");
+    head.appendChild(el("span", null, lang || "code"));
+    head.appendChild(copyButton(function () { return codeText; }, "Copy"));
+    box.appendChild(head);
+    var pre = el("pre");
+    pre.appendChild(el("code", null, codeText));
+    box.appendChild(pre);
+    return box;
+  }
+
+  function renderMarkdown(text) {
+    var frag = document.createDocumentFragment();
+    var norm = normalizeEol(String(text || ""));
+    if (!norm) { return frag; }
+    var lines = norm.split("\n");
+    var i = 0, len = lines.length;
+    var para = [];
+    function flushPara() {
+      if (!para.length) { return; }
+      var p = el("p", "md-p");
+      for (var k = 0; k < para.length; k += 1) {
+        if (k > 0) { p.appendChild(el("br")); }
+        appendInlineMarkdown(p, para[k]);
+      }
+      frag.appendChild(p);
+      para = [];
+    }
+    while (i < len) {
+      var line = lines[i];
+      var fence = line.match(/^\s*```([A-Za-z0-9_+#.-]*)\s*$/);
+      if (fence) {
+        flushPara();
+        var lang = fence[1] || "";
+        var codeLines = [];
+        i += 1;
+        while (i < len && !/^\s*```\s*$/.test(lines[i])) {
+          codeLines.push(lines[i]);
+          i += 1;
+        }
+        if (i < len) { i += 1; }
+        frag.appendChild(renderCodeBlock(lang, codeLines.join("\n")));
+        continue;
+      }
+      if (/^\s*$/.test(line)) {
+        flushPara();
+        i += 1;
+        continue;
+      }
+      if (/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(line)) {
+        flushPara();
+        frag.appendChild(el("hr", "md-hr"));
+        i += 1;
+        continue;
+      }
+      var hm = line.match(/^(#{1,4})\s+(.+)$/);
+      if (hm) {
+        flushPara();
+        var hd = el("div", "md-h md-h" + String(hm[1].length));
+        appendInlineMarkdown(hd, hm[2]);
+        frag.appendChild(hd);
+        i += 1;
+        continue;
+      }
+      if (/^>\s?/.test(line)) {
+        flushPara();
+        var bq = el("blockquote", "md-quote");
+        var firstQ = true;
+        while (i < len && /^>\s?/.test(lines[i])) {
+          if (!firstQ) { bq.appendChild(el("br")); }
+          appendInlineMarkdown(bq, lines[i].replace(/^>\s?/, ""));
+          firstQ = false;
+          i += 1;
+        }
+        frag.appendChild(bq);
+        continue;
+      }
+      if (/^\s*[-*]\s+/.test(line)) {
+        flushPara();
+        var ul = el("ul", "md-list");
+        while (i < len && /^\s*[-*]\s+/.test(lines[i])) {
+          var li = el("li");
+          appendInlineMarkdown(li, lines[i].replace(/^\s*[-*]\s+/, ""));
+          ul.appendChild(li);
+          i += 1;
+        }
+        frag.appendChild(ul);
+        continue;
+      }
+      if (/^\s*\d+\.\s+/.test(line)) {
+        flushPara();
+        var ol = el("ol", "md-list");
+        while (i < len && /^\s*\d+\.\s+/.test(lines[i])) {
+          var oli = el("li");
+          appendInlineMarkdown(oli, lines[i].replace(/^\s*\d+\.\s+/, ""));
+          ol.appendChild(oli);
+          i += 1;
+        }
+        frag.appendChild(ol);
+        continue;
+      }
+      para.push(line);
+      i += 1;
+    }
+    flushPara();
+    return frag;
+  }
+
+  function renderMarkdownInto(node, text, withCaret, caretEl) {
+    if (!node) { return; }
+    clearNode(node);
+    if (text) {
+      node.appendChild(renderMarkdown(text));
+    }
+    if (withCaret && caretEl) {
+      node.appendChild(caretEl);
+    }
+  }
+
   /* Build the assistant message DOM: collapsible reasoning + body + tools + stats. */
   function beginAssistantTurn() {
     var art = el("article", "msg assistant");
@@ -944,9 +1400,7 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     det.appendChild(reason);
 
     var body = el("div", "msg-body");
-    var textNode = document.createTextNode("");
     var caret = el("span", "caret");
-    body.appendChild(textNode);
     body.appendChild(caret);
 
     var tools = el("div", "msg-tools");
@@ -961,11 +1415,17 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
 
     return {
       root: art, details: det, summary: sum, reason: reason, body: body,
-      textNode: textNode, caret: caret,
+      caret: caret,
       tools: tools, stats: stats,
       reasoning: "", content: "", usage: null, finish: "",
       t0: (performance && performance.now ? performance.now() : Date.now()),
-      tFirst: 0
+      tFirstToken: 0,
+      tFirst: 0,
+      tThinkStart: 0,
+      tThinkEnd: 0,
+      tThinkDone: false,
+      thinkSecs: 0,
+      mdRaf: 0
     };
   }
 
@@ -974,29 +1434,63 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     return Math.max(0, (now - turn.t0) / 1000);
   }
 
+  function scheduleTurnRender(turn) {
+    if (turn.mdRaf) { return; }
+    if (typeof window.requestAnimationFrame === "function") {
+      turn.mdRaf = window.requestAnimationFrame(function () {
+        turn.mdRaf = 0;
+        renderMarkdownInto(turn.body, turn.content, true, turn.caret);
+      });
+    } else {
+      renderMarkdownInto(turn.body, turn.content, true, turn.caret);
+    }
+  }
+
   function appendReasoning(turn, text) {
     if (!text) { return; }
+    var now = turnSeconds(turn);
+    if (!turn.tFirstToken) { turn.tFirstToken = now; }
     if (turn.reasoning === "") {
+      turn.tThinkStart = now;
       setHidden(turn.details, false);
     }
+    turn.tThinkEnd = now;
     turn.reasoning += text;
     turn.reason.textContent = turn.reasoning;
-    setText(turn.summary, "Thinking... (" + Math.floor(turnSeconds(turn)) + "s)");
+    setText(turn.summary, "Thinking... (" + Math.max(0, Math.floor(now - turn.tThinkStart)) + "s)");
   }
 
   function appendContent(turn, text) {
     if (!text) { return; }
-    if (turn.content === "" && !turn.tFirst) { turn.tFirst = turnSeconds(turn); }
+    var now = turnSeconds(turn);
+    if (!turn.tFirstToken) { turn.tFirstToken = now; }
+    if (turn.content === "" && !turn.tFirst) {
+      turn.tFirst = now;
+      if (turn.reasoning && !turn.tThinkDone) {
+        turn.tThinkDone = true;
+        turn.tThinkEnd = now;
+        turn.thinkSecs = Math.max(0, turn.tThinkEnd - turn.tThinkStart);
+        setText(turn.summary, "Thought for " + num(turn.thinkSecs, 1) + "s");
+      }
+    }
     turn.content += text;
-    /* A single text node whose nodeValue is replaced wholesale: model output is never
-       parsed as markup, and no previous chunk can survive or duplicate. */
-    turn.textNode.nodeValue = turn.content;
+    scheduleTurnRender(turn);
   }
 
   function finishAssistantTurn(turn, aborted, errorMsg) {
-    if (turn.caret && turn.caret.parentNode) { turn.caret.parentNode.removeChild(turn.caret); }
-    setText(turn.summary, "Thought for " + num(turnSeconds(turn), 1) + "s");
-    setHidden(turn.details, false);
+    if (turn.mdRaf && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(turn.mdRaf);
+      turn.mdRaf = 0;
+    }
+    renderMarkdownInto(turn.body, turn.content, false, null);
+    if (turn.reasoning) {
+      var thinkEnd = turn.tThinkDone ? turn.tThinkEnd : (turn.tThinkEnd || turnSeconds(turn));
+      turn.thinkSecs = Math.max(0, thinkEnd - (turn.tThinkStart || 0));
+      setText(turn.summary, "Thought for " + num(turn.thinkSecs, 1) + "s");
+      setHidden(turn.details, false);
+    } else {
+      setHidden(turn.details, true);
+    }
     setHidden(turn.tools, false);
 
     var secs = Math.max(turnSeconds(turn), 1e-6);
@@ -1004,11 +1498,13 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
       ? turn.usage.completion_tokens : null;
     var prompt = (turn.usage && typeof turn.usage.prompt_tokens === "number")
       ? turn.usage.prompt_tokens : null;
-    var tps = gen !== null ? (gen / secs) : null;
+    var decodeSecs = (turn.tFirstToken > 0 && secs > turn.tFirstToken) ? (secs - turn.tFirstToken) : secs;
+    var tps = gen !== null ? (gen / Math.max(decodeSecs, 1e-6)) : null;
     var bits = [];
     bits.push("prompt " + (prompt !== null ? prompt : "n/a"));
     bits.push("completion " + (gen !== null ? gen : turn.content.length));
     bits.push(num(tps, 1) + " tok/s");
+    if (turn.tFirstToken > 0) { bits.push("TTFT " + num(turn.tFirstToken, 2) + "s"); }
     bits.push(num(secs, 1) + "s");
     if (turn.finish) { bits.push("finish: " + turn.finish); }
     if (aborted) { bits.push("stopped by user"); }
@@ -1024,6 +1520,35 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     turn.tools.appendChild(copyButton(function () { return turn.content; }, "Copy reply"));
   }
 
+  function renderSavedAssistantTurn(saved) {
+    var art = el("article", "msg assistant");
+    var reasoning = typeof saved.reasoning === "string" ? saved.reasoning : "";
+    var content = typeof saved.content === "string" ? saved.content : "";
+    var det = el("details", "reasoning");
+    if (reasoning) {
+      var label = (typeof saved.thinkSecs === "number" && isFinite(saved.thinkSecs))
+        ? ("Thought for " + num(saved.thinkSecs, 1) + "s") : "Thinking";
+      det.appendChild(el("summary", null, label));
+      det.appendChild(el("div", "reason-body", reasoning));
+    } else {
+      det.setAttribute("hidden", "");
+    }
+    art.appendChild(det);
+
+    var body = el("div", "msg-body");
+    renderMarkdownInto(body, content, false, null);
+    art.appendChild(body);
+
+    var tools = el("div", "msg-tools");
+    if (saved.stats) { tools.appendChild(el("span", "turn-stats", saved.stats)); }
+    if (reasoning) {
+      tools.appendChild(copyButton(function () { return reasoning; }, "Copy thinking"));
+    }
+    tools.appendChild(copyButton(function () { return content; }, "Copy reply"));
+    art.appendChild(tools);
+    $("chat-log").appendChild(art);
+  }
+
   function renderSystemMsg(text) {
     var art = el("article", "msg system");
     art.appendChild(el("div", "msg-role", "system"));
@@ -1031,14 +1556,126 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     $("chat-log").appendChild(art);
   }
 
-  function renderUserMsg(text) {
+  function renderUserMsg(text, imageUrl, hadImage) {
     var art = el("article", "msg user");
     art.appendChild(el("div", "msg-role", "you"));
-    art.appendChild(el("div", "msg-body", text));
+    var shown = text || (hadImage ? "[image attached]" : "");
+    art.appendChild(el("div", "msg-body", shown));
+    if (imageUrl) {
+      var img = el("img", "msg-img");
+      img.setAttribute("src", imageUrl);
+      img.setAttribute("alt", "Attached image");
+      art.appendChild(img);
+    } else if (hadImage && text) {
+      art.appendChild(el("div", "turn-stats", "[image was attached in this turn]"));
+    }
     var tools = el("div", "msg-tools");
-    tools.appendChild(copyButton(function () { return text; }, "Copy"));
+    tools.appendChild(copyButton(function () { return text || ""; }, "Copy"));
     art.appendChild(tools);
     $("chat-log").appendChild(art);
+  }
+
+  function restoreChatTurns(saved) {
+    clearNode($("chat-log"));
+    state.history = [];
+    if (!saved || !Array.isArray(saved.turns)) { return; }
+    var i, t;
+    for (i = 0; i < saved.turns.length; i += 1) {
+      t = saved.turns[i];
+      if (!t || typeof t !== "object") { continue; }
+      if (t.role === "user") {
+        var uText = typeof t.content === "string" ? t.content : "";
+        renderUserMsg(uText, null, !!t.hadImage);
+        if (uText) { state.history.push({ role: "user", content: uText }); }
+      } else if (t.role === "assistant") {
+        var aText = typeof t.content === "string" ? t.content : "";
+        renderSavedAssistantTurn(t);
+        state.history.push({ role: "assistant", content: aText });
+      }
+    }
+  }
+
+  function clearPendingImage() {
+    state.pendingImage = null;
+    var prev = $("attach-preview");
+    if (prev) {
+      clearNode(prev);
+      setHidden(prev, true);
+    }
+    var fileIn = $("image-input");
+    if (fileIn) { fileIn.value = ""; }
+  }
+
+  function setPendingImage(name, dataUrl) {
+    state.pendingImage = { name: name, dataUrl: dataUrl };
+    var prev = $("attach-preview");
+    if (!prev) { return; }
+    clearNode(prev);
+    var img = el("img", "attach-thumb");
+    img.setAttribute("src", dataUrl);
+    img.setAttribute("alt", name || "Attached image");
+    prev.appendChild(img);
+    prev.appendChild(el("span", null, name || "image"));
+    var rm = el("button", "tiny ghost", "Remove");
+    rm.type = "button";
+    rm.addEventListener("click", clearPendingImage);
+    prev.appendChild(rm);
+    setHidden(prev, false);
+  }
+
+  function newChat() {
+    stopStream(true);
+    clearPendingImage();
+    chatStore.active = "";
+    saveChatStore(chatStore);
+    state.history = [];
+    clearNode($("chat-log"));
+    renderHistorySelect();
+    setMsg($("chat-msg"), "", null);
+    renderSystemMsg("New chat. Model: " + (state.model || "none") + ".");
+    var input = $("prompt-input");
+    if (input) { input.focus(); }
+  }
+
+  function clearChatHistory() {
+    stopStream(true);
+    clearPendingImage();
+    wipeChatStore();
+    chatStore = { v: 1, active: "", chats: [] };
+    state.history = [];
+    clearNode($("chat-log"));
+    renderHistorySelect();
+    renderSystemMsg("Chat history cleared from this browser.");
+    setMsg($("chat-msg"), "Chat history cleared from this browser.", "ok");
+  }
+
+  function selectSavedChat(id) {
+    stopStream(true);
+    clearPendingImage();
+    setMsg($("chat-msg"), "", null);
+    if (!id) {
+      newChat();
+      return;
+    }
+    var saved = findSavedChat(id);
+    if (!saved) { return; }
+    chatStore.active = saved.id;
+    saveChatStore(chatStore);
+    restoreChatTurns(saved);
+    renderHistorySelect();
+  }
+
+  function updateComposerHint() {
+    var enterSends = !!($("enter-send-chk") && $("enter-send-chk").checked);
+    var hint = $("composer-hint");
+    var ta = $("prompt-input");
+    if (enterSends) {
+      setText(hint, "Enter to send \u00b7 Shift+Enter for newline \u00b7 Ctrl+Enter also sends");
+      if (ta) { ta.setAttribute("placeholder", "Ask the local model\u2026 (Enter to send, Shift+Enter for newline)"); }
+    } else {
+      setText(hint, "Ctrl+Enter to send");
+      if (ta) { ta.setAttribute("placeholder", "Ask the local model\u2026 (Ctrl+Enter to send)"); }
+    }
   }
 
   /* Clipboard with a fallback for non-secure contexts (loopback http). */
@@ -1077,7 +1714,7 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     return b;
   }
 
-  /* Map the UI controls onto the request fields. */
+  /* Map the UI controls onto the request fields, matching only the levels the model supports. */
   function buildChatBody(model, messages) {
     var body = {
       model: model,
@@ -1085,10 +1722,18 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
       stream: true,
       stream_options: { include_usage: true }
     };
-    var effort = $("effort-select") ? $("effort-select").value : "medium";
-    var thinking = $("thinking-chk") ? $("thinking-chk").checked : true;
-    body.enable_thinking = thinking;
-    body.reasoning_effort = thinking ? effort : "minimal";
+    var spec = effortsForModel(model);
+    var sel = $("effort-select");
+    var effort = (sel && sel.value && spec.levels.indexOf(sel.value) >= 0) ? sel.value : spec.def;
+    if (effort === "off") {
+      body.enable_thinking = false;
+      if (spec.mode === "effort") { body.reasoning_effort = "off"; }
+    } else if (spec.mode === "toggle") {
+      body.enable_thinking = true;
+    } else {
+      body.enable_thinking = true;
+      body.reasoning_effort = effort;
+    }
     return body;
   }
 
@@ -1110,22 +1755,33 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     if (state.streaming) { return; }
     var input = $("prompt-input");
     var text = input ? input.value.trim() : "";
-    if (!text) { setMsg($("chat-msg"), "Type something first.", "warn"); return; }
+    var img = state.pendingImage;
+    if (!text && !img) { setMsg($("chat-msg"), "Type something first.", "warn"); return; }
     if (!state.model) { setMsg($("chat-msg"), "No model selected - the endpoint returned no models.", "warn"); return; }
 
     setMsg($("chat-msg"), "", null);
-    renderUserMsg(text);
-    state.history.push({ role: "user", content: text });
+    renderUserMsg(text, img ? img.dataUrl : null, !!img);
+    var wireContent = text;
+    if (img) {
+      wireContent = [];
+      if (text) { wireContent.push({ type: "text", text: text }); }
+      wireContent.push({ type: "image_url", image_url: { url: img.dataUrl } });
+    }
+    state.history.push({ role: "user", content: wireContent });
+    recordTurn({ role: "user", content: text, hadImage: !!img }, text || (img ? img.name : "Image"));
     if (input) { input.value = ""; }
+    if (img) { clearPendingImage(); }
 
     var turn = beginAssistantTurn();
     var ctrl = new AbortController();
     state.inflight = ctrl;
     setBusy(true);
 
+    var reqHeaders = bearer();
+    reqHeaders["Content-Type"] = "application/json";
     fetch(END_CHAT, {
       method: "POST",
-      headers: bearer(),
+      headers: reqHeaders,
       body: JSON.stringify(buildChatBody(state.model, state.history.slice(-MAX_HISTORY))),
       signal: ctrl.signal,
       cache: "no-store"
@@ -1186,10 +1842,27 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
         }
         finishAssistantTurn(turn, false, "");
         state.history.push({ role: "assistant", content: turn.content });
+        recordTurn({
+          role: "assistant",
+          content: turn.content,
+          reasoning: turn.reasoning,
+          thinkSecs: turn.reasoning ? turn.thinkSecs : null,
+          stats: turn.stats.textContent
+        });
       });
     }).catch(function (err) {
       if (err && (err.name === "AbortError")) {
         finishAssistantTurn(turn, true, "");
+        if (turn.content || turn.reasoning) {
+          state.history.push({ role: "assistant", content: turn.content });
+          recordTurn({
+            role: "assistant",
+            content: turn.content,
+            reasoning: turn.reasoning,
+            thinkSecs: turn.reasoning ? turn.thinkSecs : null,
+            stats: turn.stats.textContent
+          });
+        }
       } else {
         finishAssistantTurn(turn, false, "Stream failed: " + (err && err.message ? err.message : String(err)));
       }
@@ -1225,7 +1898,7 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
   function pollTick() {
     state.pollTimer = null;
     if (!state.authed) { return; }
-    if (document.hidden) { return; }        /* §2.6: never poll while the tab is hidden */
+    if (document.hidden) { return; }        /* never poll while the tab is hidden */
     checkStatusOnce(function () {
       if (state.authed && !document.hidden) { state.pollTimer = setTimeout(pollTick, POLL_MS); }
     });
@@ -1242,7 +1915,7 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
       if (!resp.ok) {
         state.statusOk = false;
         setMsg($("status-msg"), "Status endpoint returned HTTP " + resp.status +
-          " (this endpoint lands in a later subtask).", "warn");
+          " on " + END_STATUS + ".", "warn");
         if (done) { done(); }
         return null;
       }
@@ -1389,9 +2062,12 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
   }
 
   function snippetCurl(base, keyPath, model) {
+    var pathLine = (keyPath === PLACEHOLDER_KEY_PATH)
+      ? "# Replace <API_KEY_FROM_FILE> with the path in key_file_path above.\n"
+      : "# Uses key_file_path above; the key itself is never printed.\n";
     return "# The key is read from the file by the shell itself: $(cat ...) is expanded inside\n" +
       "# the shell, so no helper process carries it and nothing here prints the key.\n" +
-      "# <API_KEY_FROM_FILE> = the path in key_file_path below.\n" +
+      pathLine +
       "curl " + base + "/chat/completions \\\n" +
       "  -H \"Authorization: Bearer $(cat " + shQuote(keyPath) + ")\" \\\n" +
       "  -H \"Content-Type: application/json\" \\\n" +
@@ -1402,7 +2078,7 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
 
   function snippetPython(base, keyPath, model) {
     return "# openai SDK for Python (pip install openai). The key is read from the file at\n" +
-      "# call time: open(...) names the path in key_file_path below - the key value is\n" +
+      "# call time: open(...) names the path in key_file_path above - the key value is\n" +
       "# never hardcoded, never echoed, and never taken from the browser.\n" +
       "from openai import OpenAI\n" +
       "\n" +
@@ -1481,13 +2157,13 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     return d;
   }
 
-  /* ========================= Part 5: model picker (item 5 §5.4) =======================
+  /* ========================= Part 5: model picker =======================
      GET /ui/api/models (Bearer, read-only) -> hardware banner, filter pills, one card per
      catalog entry with its fit badge, sizes, cards, measured speeds + doc note, licence
      note and installed/active chips. "Copy install command" only puts
      "scripts/bline-ctl.sh models install <id>" on the clipboard via navigator.clipboard;
      the page itself never installs, downloads or executes anything over HTTP. Everything
-     here renders with createElement + textContent only: zero innerHTML, zero external
+     here renders with createElement + textContent only: zero HTML parsing, zero external
      URLs, no new POST endpoint, no new browser storage. */
   var FIT_META = {
     "fits":         { label: "Fits",          cls: "up" },
@@ -1498,7 +2174,7 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
   var PICKER_FILTERS = [
     { id: "all",       label: "All" },
     { id: "fits",      label: "Fits my box" },
-    { id: "bline",     label: "B-Line Qwen4" },
+    { id: "bline",     label: "B-Line installer" },
     { id: "xenithium", label: "Other Xenithium" }
   ];
   var pk = { data: null, filter: "all", loading: false };
@@ -1622,7 +2298,11 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
       for (k in speeds) {
         if (!Object.prototype.hasOwnProperty.call(speeds, k) || k === "source" || !speeds[k]) { continue; }
         any = true;
-        sp.appendChild(el("div", null, "measured " + k.replace(/_/g, " ") + ": " + speeds[k]));
+        if (k === "note") {
+          sp.appendChild(el("div", "muted", String(speeds[k])));
+        } else {
+          sp.appendChild(el("div", null, "measured " + k.replace(/_/g, " ") + ": " + speeds[k]));
+        }
       }
       if (speeds.source) { sp.appendChild(el("div", "src", "source: " + speeds.source)); }
       if (any || speeds.source) { card.appendChild(sp); }
@@ -1757,7 +2437,7 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     else if (d.available === false) { msg = "xenithium-bench is not built on this machine (scripts/build-host.sh xenithium-bench)."; kind = "warn"; }
     else if (running) { msg = "Running the " + d.suite + " suite: " + intStr(d.elapsed_s) + " s so far (about 180 s in all)."; }
     else if (d.state === "done") { msg = "Finished in " + intStr(d.elapsed_s) + " s."; kind = "ok"; }
-    else if (d.state === "failed") { msg = "The benchmark ended with exit code " + intStr(d.exit_code) + " - its last lines are above."; kind = "bad"; }
+    else if (d.state === "failed") { msg = "The benchmark ended with exit code " + intStr(d.exit_code) + " - its last lines are below."; kind = "bad"; }
     else if (d.state === "stopped") { msg = "Stopped."; kind = "warn"; }
     setMsg($("bench-msg"), msg, kind);
     var wrap = $("bench-results");
@@ -2753,6 +3433,12 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
       if (!k) { setMsg($("gate-msg"), "Paste the key first.", "warn"); return; }
       verifyAndUnlock(k);
     });
+    if ($("copy-key-cmd")) {
+      $("copy-key-cmd").setAttribute("data-label", "Copy command");
+      $("copy-key-cmd").addEventListener("click", function () {
+        copyText(DEFAULT_KEY_CMD, $("copy-key-cmd"));
+      });
+    }
     $("key-input").addEventListener("keydown", function (ev) {
       if (ev.key === "Enter") { $("connect-btn").click(); }
     });
@@ -2760,11 +3446,61 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     $("theme-toggle").addEventListener("click", toggleTheme);
     $("send-btn").addEventListener("click", sendChat);
     $("stop-btn").addEventListener("click", function () { stopStream(false); });
+    if ($("new-chat-btn")) {
+      $("new-chat-btn").addEventListener("click", newChat);
+    }
+    if ($("clear-history-btn")) {
+      $("clear-history-btn").addEventListener("click", clearChatHistory);
+    }
+    if ($("history-select")) {
+      $("history-select").addEventListener("change", function () {
+        selectSavedChat($("history-select").value);
+      });
+    }
+    if ($("enter-send-chk")) {
+      $("enter-send-chk").addEventListener("change", updateComposerHint);
+    }
+    updateComposerHint();
+    if ($("attach-btn") && $("image-input")) {
+      $("attach-btn").addEventListener("click", function () { $("image-input").click(); });
+      $("image-input").addEventListener("change", function () {
+        var files = $("image-input").files;
+        if (!files || !files.length) { return; }
+        var file = files[0];
+        if (!file.type || file.type.indexOf("image/") !== 0) {
+          setMsg($("chat-msg"), "Pick an image file (PNG, JPEG, WebP, GIF).", "warn");
+          clearPendingImage();
+          return;
+        }
+        if (file.size > MAX_IMAGE_BYTES) {
+          setMsg($("chat-msg"), "Image is larger than 20 MiB.", "warn");
+          clearPendingImage();
+          return;
+        }
+        var reader = new FileReader();
+        reader.addEventListener("load", function () {
+          if (typeof reader.result === "string" && reader.result.indexOf("data:image/") === 0) {
+            setPendingImage(file.name || "image", reader.result);
+            setMsg($("chat-msg"), "", null);
+          }
+        });
+        reader.addEventListener("error", function () {
+          setMsg($("chat-msg"), "Could not read that image file.", "bad");
+          clearPendingImage();
+        });
+        reader.readAsDataURL(file);
+      });
+    }
     $("prompt-input").addEventListener("keydown", function (ev) {
-      if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); sendChat(); }
+      if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); sendChat(); return; }
+      if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && $("enter-send-chk") && $("enter-send-chk").checked) {
+        ev.preventDefault();
+        sendChat();
+      }
     });
     $("model-select").addEventListener("change", function () {
       state.model = $("model-select").value;
+      syncModelControls();
     });
 
     document.addEventListener("visibilitychange", function () {
@@ -2788,6 +3524,12 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     sseDataOf: sseDataOf,
     applySSEPayload: applySSEPayload,
     buildChatBody: buildChatBody,
+    effortsForModel: effortsForModel,
+    modelSupportsVision: modelSupportsVision,
+    renderMarkdown: renderMarkdown,
+    newChat: newChat,
+    clearChatHistory: clearChatHistory,
+    selectSavedChat: selectSavedChat,
     buildSetupSnippets: buildSetupSnippets,
     renderStatus: renderStatus,
     renderDashboard: renderStatus,
