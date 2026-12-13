@@ -23,6 +23,7 @@ ap.add_argument("--slow", type=float, default=1.5)
 ap.add_argument("--served")
 ap.add_argument("--rich-metrics", action="store_true")
 ap.add_argument("--vision", action="store_true")
+ap.add_argument("--script-mode", action="store_true")
 a = ap.parse_args()
 key = open(a.key_file).read().strip() if a.key_file else None
 
@@ -30,6 +31,7 @@ MODEL = a.served or "qwen4-35b-a3b"
 T0 = time.monotonic()
 mlock = threading.Lock()
 mstate = {"gen": 0.0, "scrapes": 0, "last_chat": None}   # tokens streamed by finished chats; /metrics reads; last chat summary
+sstate = {"turns": [], "idx": 0, "requests": []}   # scripted tool-call turns when --script-mode is on
 
 
 # c590: the latency histograms, request-length histograms, prefix-cache, drafter and finish-reason series the Metrics tab's
@@ -157,6 +159,10 @@ class H(BaseHTTPRequestHandler):
             with mlock:
                 last = mstate["last_chat"]
             return self._json({"last_chat": last})
+        if a.script_mode and self.path == "/fake/requests":
+            with mlock:
+                reqs = list(sstate["requests"])
+            return self._json({"requests": reqs})
         if self.path == "/metrics":   # no auth, like the real xenithium-server
             with mlock:
                 mstate["scrapes"] += 1
@@ -183,6 +189,14 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(n)
+        if a.script_mode and self.path == "/fake/script":
+            d = json.loads(body or b"{}")
+            with mlock:
+                sstate["turns"] = list(d.get("turns") or [])
+                sstate["idx"] = 0
+                if d.get("reset_requests", True):
+                    sstate["requests"] = []
+            return self._json({"ok": True, "turns": len(sstate["turns"])})
         if not self._ok(): return
         d = json.loads(body or b"{}")
         if a.served and d.get("model") and d["model"] != a.served:
@@ -241,6 +255,68 @@ class H(BaseHTTPRequestHandler):
                 "image_bytes": image_bytes,
                 "all_data_uri": all(u.startswith("data:image/") for u in image_urls),
             }
+        if a.script_mode:
+            with mlock:
+                sstate["requests"].append(d)
+                turn = sstate["turns"][sstate["idx"]] if sstate["idx"] < len(sstate["turns"]) else {"content": "script-done"}
+                sstate["idx"] += 1
+            if turn.get("status") and int(turn["status"]) != 200:
+                return self._json({"error": {"message": turn.get("error", "scripted error"), "type": "server_error"}}, int(turn["status"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream"); self.send_header("X-Backend", a.name)
+            self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
+            def schunk(s):
+                b = s.encode(); self.wfile.write(b"%x\r\n" % len(b) + b + b"\r\n"); self.wfile.flush()
+            def semit(obj):
+                schunk("data: " + json.dumps(obj) + "\n\n")
+            delay = float(turn.get("delay_s", 0.0))
+            rsn = turn.get("reasoning")
+            if isinstance(rsn, str):
+                rsn = [rsn]
+            for part in (rsn or []):
+                semit({"choices": [{"index": 0, "delta": {"reasoning": part}}], "backend": a.name})
+                if delay > 0:
+                    time.sleep(delay)
+            cnt = turn.get("content")
+            if isinstance(cnt, str):
+                cnt = [cnt]
+            for part in (cnt or []):
+                semit({"choices": [{"index": 0, "delta": {"content": part}}], "backend": a.name})
+                if delay > 0:
+                    time.sleep(delay)
+            if turn.get("echo_last_tool"):
+                last_tool = ""
+                for m in reversed(d.get("messages") or []):
+                    if isinstance(m, dict) and m.get("role") == "tool":
+                        last_tool = str(m.get("content") or "")
+                        break
+                semit({"choices": [{"index": 0, "delta": {"content": "TOOL_SAW:" + last_tool}}], "backend": a.name})
+            tcs = turn.get("tool_calls") or []
+            for idx, tc in enumerate(tcs):
+                cid = str(tc.get("id") or ("chatcmpl-tool-%d-%d" % (sstate["idx"], idx)))
+                name = str(tc.get("name") or "")
+                raw_args = tc.get("arguments", "{}")
+                if not isinstance(raw_args, str):
+                    raw_args = json.dumps(raw_args)
+                semit({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": idx, "id": cid, "type": "function",
+                                                                          "function": {"name": name, "arguments": ""}}]}}], "backend": a.name})
+                if delay > 0:
+                    time.sleep(delay)
+                if tc.get("chunk_args") and len(raw_args) > 2:
+                    mid = len(raw_args) // 2
+                    for seg in (raw_args[:mid], raw_args[mid:]):
+                        semit({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": idx, "function": {"arguments": seg}}]}}], "backend": a.name})
+                        if delay > 0:
+                            time.sleep(delay)
+                else:
+                    semit({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": idx, "function": {"arguments": raw_args}}]}}], "backend": a.name})
+            fin = turn.get("finish_reason") or ("tool_calls" if tcs else "stop")
+            semit({"choices": [{"index": 0, "delta": {}, "finish_reason": fin}], "backend": a.name})
+            usage = turn.get("usage")
+            if usage:
+                semit({"choices": [], "usage": usage, "backend": a.name})
+            schunk("data: [DONE]\n\n"); self.wfile.write(b"0\r\n\r\n"); self.wfile.flush()
+            return
         text = json.dumps(d.get("messages", ""))
         if "DIE" in text: os._exit(1)
         if "SLOW" in text: time.sleep(a.slow)

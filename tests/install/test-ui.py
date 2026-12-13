@@ -44,6 +44,7 @@ INDEX = os.path.join(SCRIPTS, "ui", "index.html")
 UI_DIR = os.path.join(SCRIPTS, "ui")
 THEME_JS = os.path.join(UI_DIR, "theme.js")
 APP_JS = os.path.join(UI_DIR, "app.js")
+AGENT_JS = os.path.join(UI_DIR, "agent.js")
 CHAT_JS = os.path.join(UI_DIR, "chat.js")
 KEY = "bline-testkey-0123456789"          # fake constant, never a real key
 SECTIONS = ["lib", "chat", "router", "single", "backend", "auditor", "bench", "metrics", "latency", "ux"]
@@ -1116,10 +1117,14 @@ def sec_chat(work):
     check(S, "single bline-ui: POST + GET /ui/api/media work identically",
           st_sui == 201 and st_suig == 200 and b_suig == valid_png)
 
-    # Zero agent/tool routes active by default (Task 2 never enables tools)
-    check(S, "sec: agent/tool routes remain disabled (404) in Task 2",
-          req(rp, "GET", "/ui/api/agent/config", key=KEY)[0] == 404
-          and req(rp, "POST", "/ui/api/agent/turn", key=KEY, body=b"{}")[0] == 404)
+    # Agent routes exist but stay OFF by default (no agent.json): no key -> 401, key -> 403 agent_disabled.
+    ag_nokey = req(rp, "GET", "/ui/api/agent/config")
+    ag_key = req(rp, "GET", "/ui/api/agent/config", key=KEY)
+    ag_turn = req(rp, "POST", "/ui/api/agent/turn", key=KEY, body=b"{}")
+    check(S, "sec: agent routes stay disabled by default (401 without key, 403 agent_disabled with key)",
+          ag_nokey[0] == 401 and ag_key[0] == 403 and ag_turn[0] == 403
+          and b"agent_disabled" in ag_key[2] and b"agent_disabled" in ag_turn[2],
+          (ag_nokey[0], ag_key[0], ag_turn[0], ag_key[2][:80]))
 
     # Vision modality detection & data: URI forwarding end-to-end through router to fake-backend.py
     st_mt, _, b_mt = req(rp, "GET", "/v1/models", key=KEY)
@@ -1661,8 +1666,9 @@ def sec_auditor(work):
     html = html_bytes.decode("utf-8")
     theme_js = open(THEME_JS, encoding="utf-8").read()
     app_js = open(APP_JS, encoding="utf-8").read()
+    agent_js = open(AGENT_JS, encoding="utf-8").read()
     chat_js = open(CHAT_JS, encoding="utf-8").read()
-    all_js = theme_js + "\n" + app_js + "\n" + chat_js
+    all_js = theme_js + "\n" + app_js + "\n" + agent_js + "\n" + chat_js
     all_src = html + "\n" + all_js
 
     # the one http string allowed is the SVG namespace NAME the charts pass to createElementNS (an identifier, never fetched)
@@ -1674,9 +1680,9 @@ def sec_auditor(work):
     script_tags = re.findall(r"<script\b([^>]*)>([\s\S]*?)</script>", code_html, flags=re.I)
     script_srcs = [re.search(r'\bsrc="([^"]+)"', attrs).group(1) for attrs, _ in script_tags if re.search(r'\bsrc="([^"]+)"', attrs)]
     check(S, "zero inline <script> tags (strict script-src 'self'); only allow-listed /ui/assets/*.js scripts",
-          len(script_tags) == 3 and len(script_srcs) == 3
+          len(script_tags) == 4 and len(script_srcs) == 4
           and all(body.strip() == "" for _, body in script_tags)
-          and script_srcs == ["/ui/assets/theme.js", "/ui/assets/app.js", "/ui/assets/chat.js"]
+          and script_srcs == ["/ui/assets/theme.js", "/ui/assets/app.js", "/ui/assets/agent.js", "/ui/assets/chat.js"]
           and all(s.split("/")[-1] in LIB.UI_ASSET_ALLOWLIST for s in script_srcs),
           (len(script_tags), script_srcs))
     check(S, "no <link href=...>", not re.search(r"<link[^>]*\bhref\s*=", html))
@@ -1698,20 +1704,29 @@ def sec_auditor(work):
     check(S, "chat.js never touches localStorage or sessionStorage directly",
           "localStorage" not in re.sub(r"/\*.*?\*/", " ", chat_js, flags=re.S)
           and "sessionStorage" not in re.sub(r"/\*.*?\*/", " ", chat_js, flags=re.S))
+    agent_code = re.sub(r"/\*.*?\*/", " ", agent_js, flags=re.S)
+    check(S, "agent.js never touches localStorage or sessionStorage directly",
+          "localStorage" not in agent_code and "sessionStorage" not in agent_code)
+    check(S, "agent.js has zero external URLs, zero eval/Function, zero HTML sinks",
+          not re.search(r"https?://", agent_js)
+          and not re.search(r"\b(eval|Function)\s*\(", agent_code)
+          and not re.search(r"\b(innerHTML|outerHTML|insertAdjacentHTML|DOMParser|srcdoc|document\.write)\b", agent_code))
     m = re.search(r'<meta\s+name="viewport"\s+content="([^"]*)"', html)
     check(S, "viewport meta present with width=device-width", m is not None and "width=device-width" in m.group(1), m)
-    calls = re.findall(r"fetch\(\s*([A-Za-z_][\w.]*)", code_js)
-    check(S, "every fetch() root across app.js + chat.js is an END_* constant",
-          len(calls) >= 9 and all(c.startswith("END_") for c in calls), calls)
-    check(S, "fetch roots are exactly the ten END_* constants",
+    calls = re.findall(r"(?:fetch|fetchFn)\(\s*([A-Za-z_][\w.]*)", code_js)
+    check(S, "every fetch()/fetchFn() root across app.js + agent.js + chat.js is an END_* constant",
+          len(calls) >= 13 and all(c.startswith("END_") for c in calls), calls)
+    check(S, "fetch roots are exactly the fourteen END_* constants",
           set(calls) == {"END_MODELS", "END_CHAT", "END_STATUS", "END_HEALTH", "END_PICKER",
-                         "END_BENCH", "END_METRICS", "END_CHATS", "END_MEDIA", "END_PRESETS"},
+                         "END_BENCH", "END_METRICS", "END_CHATS", "END_MEDIA", "END_PRESETS",
+                         "END_AGENT_CONFIG", "END_AGENT_TURN", "END_AGENT_APPROVE", "END_AGENT_STOP"},
           sorted(set(calls)))
     for const, val in (("END_MODELS", '"/v1/models"'), ("END_CHAT", '"/v1/chat/completions"'),
                        ("END_STATUS", '"/ui/api/status"'), ("END_PICKER", '"/ui/api/models"'),
                        ("END_HEALTH", '"/health"'), ("END_BENCH", '"/ui/api/bench"'),
                        ("END_METRICS", '"/ui/api/metrics"'), ("END_CHATS", '"/ui/api/chats"'),
-                       ("END_MEDIA", '"/ui/api/media"'), ("END_PRESETS", '"/ui/api/presets"')):
+                       ("END_AGENT_CONFIG", '"/ui/api/agent/config"'), ("END_AGENT_TURN", '"/ui/api/agent/turn"'),
+                       ("END_AGENT_APPROVE", '"/ui/api/agent/approve"'), ("END_AGENT_STOP", '"/ui/api/agent/stop"')):
         check(S, "constant %s is root-relative %s" % (const, val),
               ("var %s = %s;" % (const, val)) in all_js)
     check(S, "credit footer present", "B-Line, built on Niluthon's Xenithium" in html)

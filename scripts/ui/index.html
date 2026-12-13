@@ -667,6 +667,60 @@ details.reasoning .reason-body {
 .opts { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: 12.5px; color: var(--dim); }
 .opts select { width: auto; min-height: 32px; padding: 4px 8px; font-size: 13px; }
 .opts .chk { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; }
+.agent-bar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding-bottom: 8px; border-bottom: 1px solid var(--line-soft);
+}
+.ag-modes { display: inline-flex; gap: 4px; }
+.ag-modes button[aria-pressed="true"] {
+  background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600;
+}
+.ag-ws { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--dim); }
+.ag-ws select { width: auto; min-height: 28px; padding: 3px 8px; font-size: 12.5px; }
+.ag-events { display: flex; flex-direction: column; gap: 8px; margin-bottom: 8px; }
+details.ag-tool {
+  border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px;
+  background: color-mix(in srgb, var(--panel-2) 70%, transparent);
+}
+summary.ag-tool-sum {
+  cursor: pointer; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.5px;
+}
+.ag-tag {
+  font-family: var(--mono); font-size: 10.5px; font-weight: 700; letter-spacing: .5px;
+  padding: 1px 6px; border-radius: 5px; background: var(--chip); border: 1px solid var(--line); color: var(--accent);
+}
+.ag-tool-name { font-family: var(--mono); font-weight: 600; color: var(--text); }
+.ag-tool-arg { font-family: var(--mono); color: var(--dim); overflow-wrap: anywhere; flex: 1 1 auto; }
+.ag-tool-st { margin-left: auto; }
+.ag-tool-body { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.ag-sub-k { font-size: 11px; text-transform: uppercase; letter-spacing: .5px; color: var(--faint); }
+pre.ag-pre {
+  margin: 0; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--line-soft);
+  background: var(--bg); font-size: 12px; max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.ag-ask {
+  border: 1px solid color-mix(in srgb, var(--warn) 65%, var(--line)); border-radius: 8px;
+  padding: 10px 12px; background: color-mix(in srgb, var(--warn) 8%, var(--panel));
+  display: flex; flex-direction: column; gap: 8px;
+}
+.ag-ask-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; }
+.ag-diff {
+  border: 1px solid var(--line-soft); border-radius: 6px; background: var(--bg);
+  font-family: var(--mono); font-size: 12px; max-height: 280px; overflow: auto; padding: 6px 0;
+}
+.ag-diff-ln { padding: 0 10px; white-space: pre; }
+.ag-diff-ln.hdr { color: var(--dim); font-weight: 600; }
+.ag-diff-ln.hunk { color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.ag-diff-ln.add { color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
+.ag-diff-ln.del { color: var(--bad); background: color-mix(in srgb, var(--bad) 12%, transparent); }
+.ag-ask-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ag-ask-meta { font-size: 12px; color: var(--dim); font-family: var(--mono); }
+.ag-ask-meta.ok { color: var(--ok); }
+.ag-ask-meta.bad { color: var(--bad); }
+.ag-notice {
+  font-size: 12.5px; color: var(--warn); padding: 6px 10px; border-radius: 6px;
+  border: 1px dashed color-mix(in srgb, var(--warn) 55%, var(--line));
+}
 .caret { display: inline-block; width: 7px; height: 15px; background: var(--accent); vertical-align: -2px; animation: blink 1s steps(2, start) infinite; }
 @keyframes blink { 50% { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .caret { animation: none; } }
@@ -828,6 +882,8 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
   select, input[type="text"], input[type="password"], input[type="search"] { min-height: 44px; }
   .opts select, .settings-row select { min-height: 44px; padding: 8px 10px; }
   .opts .chk, .composer-foot .chk { min-height: 44px; }
+  .ag-ws select { min-height: 44px; padding: 8px 10px; }
+  .ag-ask-actions button { flex: 1 1 120px; }
   .composer-row { flex-direction: column; align-items: stretch; }
   .composer-row textarea { flex: 1 1 auto; }
   .composer-row button { width: 100%; }
@@ -976,7 +1032,20 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
               <input type="file" id="image-input" accept="image/png,image/jpeg,image/webp" multiple hidden>
               <span class="vision-note" id="vision-note">Vision off &mdash; start with <code>XEN_VISION=1</code></span>
             </div>
-            <div id="agent-composer-slot" hidden></div>
+            <div id="agent-composer-slot">
+              <div class="agent-bar" id="agent-bar" hidden>
+                <div class="ag-modes" role="group" aria-label="Chat and agent mode">
+                  <button type="button" class="tiny ghost" id="mode-chat" aria-pressed="true">Chat</button>
+                  <button type="button" class="tiny ghost" id="mode-plan" aria-pressed="false">Plan</button>
+                  <button type="button" class="tiny ghost" id="mode-ask" aria-pressed="false">Ask</button>
+                </div>
+                <span class="ag-ws" id="agent-ws-wrap" hidden>
+                  <label for="agent-ws-select">Workspace</label>
+                  <select id="agent-ws-select" aria-label="Workspace"></select>
+                </span>
+                <span class="badge" id="agent-mode-hint">Plain chat (no tools)</span>
+              </div>
+            </div>
             <div class="attach-preview" id="attach-preview" hidden></div>
             <div class="composer-row">
               <textarea id="prompt-input" rows="3" placeholder="Ask the local model&hellip; (Ctrl+Enter to send)" aria-label="Prompt"></textarea>
@@ -1113,6 +1182,7 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
 <footer class="app-footer">B-Line, built on Niluthon's Xenithium &middot; Local only &middot; No telemetry</footer>
 
 <script src="/ui/assets/app.js"></script>
+<script src="/ui/assets/agent.js"></script>
 <script src="/ui/assets/chat.js"></script>
 </body>
 </html>

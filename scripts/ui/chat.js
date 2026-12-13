@@ -133,6 +133,11 @@
   var activeBlobUrls = [];
   var pendingBlobUrls = [];
   var mediaDataUrlCache = {};
+
+  /* Opt-in agent controller from /ui/assets/agent.js (window.BLineAgent). Null when that asset is
+     absent or the server has agent.json off: every agent path below is then skipped and plain chat runs.
+     Zero storage access: Bearer headers come from bearer() (Core.auth), never from the DOM. */
+  var agentCtrl = null;
   var logRenderGen = 0;
   var dragDepth = 0;
 
@@ -2961,6 +2966,9 @@
   }
 
   function stopStream(silent) {
+    if (agentCtrl && (agentCtrl.state.activeTurnId || agentCtrl.state.controller)) {
+      agentCtrl.stopTurn();
+    }
     if (state.inflight) {
       try { state.inflight.abort(); } catch (err) { /* settled */ }
     }
@@ -2985,6 +2993,47 @@
 
   function streamCompletion(activeDoc, isNew, wireHistory) {
     var turn = beginAssistantTurn();
+
+    /* Agent mode (Plan or Ask): the turn goes to /ui/api/agent/turn, which streams the same SSE
+       events plus tool cards. Chat mode keeps the fast direct /v1/chat/completions path below. */
+    if (agentCtrl && agentCtrl.state.enabled && agentCtrl.state.mode !== "chat") {
+      state.inflight = new AbortController();
+      setBusy(true);
+      var agentPayload = buildChatBody(state.model, buildWireMessages(wireHistory, activeDoc.system_prompt));
+      agentPayload.mode = agentCtrl.state.mode;
+      agentPayload.workspace = agentCtrl.state.workspace || undefined;
+      return agentCtrl.sendTurn(turn, agentPayload, {
+        appendReasoning: appendReasoning,
+        appendContent: appendContent,
+        httpErrorText: httpErrorText,
+        setChatMsg: function (m, cls) { setMsg($("chat-msg"), m, cls); },
+        finishAssistantTurn: function (t, aborted, msg) {
+          finishAssistantTurn(t, aborted, msg);
+          if (t.usage) { chatState.lastUsage = t.usage; }
+        },
+        onAssistantComplete: function (finalText) {
+          var text = (typeof finalText === "string" && finalText) ? finalText : turn.content;
+          state.history.push({ role: "assistant", content: text });
+          activeDoc.messages.push({
+            id: "m-" + String(activeDoc.messages.length + 1),
+            role: "assistant",
+            content: text,
+            reasoning: turn.reasoning || undefined,
+            think_secs: turn.reasoning ? Math.round(turn.thinkSecs * 1000) / 1000 : undefined,
+            stats: turn.stats.textContent,
+            usage: turn.usage || undefined,
+            created_at: Date.now() / 1000
+          });
+          updateContextMeter();
+          return persistChatTurn(activeDoc, isNew);
+        },
+        onDone: function () {
+          state.inflight = null;
+          setBusy(false);
+        }
+      });
+    }
+
     var ctrl = new AbortController();
     state.inflight = ctrl;
     setBusy(true);
@@ -3246,6 +3295,7 @@
     chatState.draft = makeEmptyChat(state.model);
     if ($("chat-search-input")) { $("chat-search-input").value = ""; }
     setHidden($("chat-search-clear"), true);
+    if (agentCtrl) { agentCtrl.fetchConfig(); }
 
     syncModelControls();
     updateHeaderTitle();
@@ -3272,6 +3322,7 @@
     stopStream(true);
     clearPendingAttachments();
     revokeAllBlobUrls();
+    if (agentCtrl) { agentCtrl.reset(); }
     mediaDataUrlCache = {};
     chatState.uploading = false;
     chatState.chats = [];
@@ -3291,6 +3342,15 @@
   function initChat() {
     if (chatInited) { return; }
     chatInited = true;
+
+    agentCtrl = (window.BLineAgent && typeof window.BLineAgent.create === "function")
+      ? window.BLineAgent.create({
+          document: document,
+          fetch: window.fetch.bind(window),
+          getHeaders: bearer
+        })
+      : null;
+    if (agentCtrl) { agentCtrl.wireControls(); }
 
     if ($("send-btn")) { $("send-btn").addEventListener("click", sendChat); }
     if ($("stop-btn")) { $("stop-btn").addEventListener("click", function () { stopStream(false); }); }
@@ -3607,7 +3667,14 @@
     regenerateLast: regenerateLast,
     stopStream: stopStream,
     sendChat: sendChat,
-    chatState: chatState
+    chatState: chatState,
+    agentState: function () { return agentCtrl ? agentCtrl.state : null; },
+    setAgentMode: function (mode) { if (agentCtrl) { agentCtrl.setMode(mode); } },
+    refreshAgentConfig: function () { return agentCtrl ? agentCtrl.fetchConfig() : null; },
+    decideAgentApproval: function (id, decision, done) {
+      return agentCtrl ? agentCtrl.decideApproval(id, decision, done) : null;
+    },
+    stopAgentTurn: function () { if (agentCtrl) { agentCtrl.stopTurn(); } }
   });
 
   if (document.readyState === "loading") {
