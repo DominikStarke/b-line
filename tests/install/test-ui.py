@@ -2744,6 +2744,14 @@ function fireVisibility() { for (const fn of (docListeners.visibilitychange || [
   await flush(4);
   out.chat_tab_status_calls = statusCalls - mark;
 
+  // c643 F4 guard: startPolling() called directly while the Chat tab is active must not even
+  // schedule the 2 s timer (state.pollTimer stays null and no extra /ui/api/status call).
+  B.startPolling();
+  out.chat_startpolling_poll_timer = B.state.pollTimer;
+  mark = statusCalls;
+  await flush(4);
+  out.chat_startpolling_status_calls = statusCalls - mark;
+
   mark = statusCalls;
   B.selectTab("status");
   await flush(4);
@@ -2792,10 +2800,14 @@ function fireVisibility() { for (const fn of (docListeners.visibilitychange || [
     check(S, "c643 F4: the app.js polling harness ran cleanly", r.returncode == 0, r.stderr[-400:])
     if r.returncode == 0:
         d = json.loads(r.stdout)
-        check(S, "F4: unlock still fires the one-shot /ui/api/status and arms the 2 s poll",
-              d["unlock_status_calls"] >= 1 and d["unlock_started_a_poll"] is True, d)
+        check(S, "F4: unlock still fires the one-shot /ui/api/status but arms NO idle 2 s poll "
+              "while the default Chat tab is active (the poll arms when Status becomes active)",
+              d["unlock_status_calls"] >= 1 and d["unlock_started_a_poll"] is False, d)
         check(S, "F4: no /ui/api/status poll runs while the Chat tab is active",
               d["chat_tab_status_calls"] == 0, d)
+        check(S, "F4: startPolling() while the Chat tab is active schedules no timer "
+              "(state.pollTimer stays null, zero extra /ui/api/status calls)",
+              d["chat_startpolling_poll_timer"] is None and d["chat_startpolling_status_calls"] == 0, d)
         check(S, "F4: the 2 s /ui/api/status poll DOES run while the Status tab is active",
               d["status_tab_status_calls"] >= 1, d)
         check(S, "F4: no /ui/api/status poll runs while the Metrics tab is active",
@@ -4073,6 +4085,57 @@ async function run() {
   out.curl_real_clean = snReal[0].text.indexOf("<API_KEY_FROM_FILE>") === -1 && snReal[0].text.indexOf("key_file_path above") >= 0 && snReal[0].text.indexOf("below") === -1;
   out.curl_ph_above = snPh[0].text.indexOf("<API_KEY_FROM_FILE>") >= 0 && snPh[0].text.indexOf("key_file_path above") >= 0;
   out.py_above = snReal[1].text.indexOf("key_file_path above") >= 0 && snReal[1].text.indexOf("below") === -1;
+
+  // c643 F18: 7 cards - the original 3 intact in order, then Codex CLI, OpenCode, Continue, Aider
+  out.setup_snippet_count = snReal.length === 7 && snPh.length === 7;
+  const snTitles = snReal.map(s => s.title);
+  out.setup_order_intact = snTitles[0] === "curl (key read from the file by the shell)"
+    && snTitles[1] === "Python client (key read from the file)"
+    && snTitles[2] === "App settings card (no secret inside)";
+  const codexCard = snReal[3], ocCard = snReal[4], contCard = snReal[5], aiderCard = snReal[6];
+  out.codex_card = codexCard.title.indexOf("Codex CLI") >= 0 && codexCard.text.indexOf("~/.codex/config.toml") >= 0
+    && codexCard.text.indexOf("[model_providers.bline]") >= 0
+    && codexCard.text.indexOf("base_url = \"http://127.0.0.1:8000/v1\"") >= 0
+    && codexCard.text.indexOf("env_key = \"BLINE_API_KEY\"") >= 0
+    && codexCard.text.indexOf("wire_api = \"responses\"") >= 0
+    && codexCard.text.indexOf("[profiles.bline]") >= 0
+    && codexCard.text.indexOf("model = \"qwen4-35b-a3b\"") >= 0
+    && codexCard.text.indexOf("BLINE_API_KEY=\"$(cat '/home/u/.local/share/bline/api-key')\" codex --profile bline") >= 0
+    && codexCard.text.indexOf("Or run: scripts/bline-ctl.sh connect codex --write") >= 0;
+  let ocJson = null;
+  try {
+    ocJson = JSON.parse(ocCard.text.split("\n").filter(l => l.indexOf("//") !== 0).join("\n"));
+  } catch (e) { ocJson = null; }
+  out.opencode_card = ocCard.title.indexOf("OpenCode") >= 0
+    && ocCard.text.indexOf("~/.config/opencode/opencode.json") >= 0
+    && ocCard.text.indexOf("Or run: scripts/bline-ctl.sh connect opencode --write") >= 0
+    && ocJson !== null && ocJson.provider && ocJson.provider.bline
+    && ocJson.provider.bline.npm === "@ai-sdk/openai-compatible"
+    && ocJson.provider.bline.options.baseURL === "http://127.0.0.1:8000/v1"
+    && ocJson.provider.bline.options.apiKey === "{env:BLINE_API_KEY}"
+    && ocJson.provider.bline.models["qwen4-35b-a3b"] !== undefined
+    && ocJson.model === "bline/qwen4-35b-a3b";
+  out.continue_card = contCard.title.indexOf("Continue") >= 0
+    && contCard.text.indexOf("~/.continue/config.yaml") >= 0
+    && contCard.text.indexOf("provider: openai") >= 0
+    && contCard.text.indexOf("model: qwen4-35b-a3b") >= 0
+    && contCard.text.indexOf("apiBase: http://127.0.0.1:8000/v1") >= 0
+    && contCard.text.indexOf("apiKey: ${{ secrets.BLINE_API_KEY }}") >= 0
+    && contCard.text.indexOf("- chat") >= 0 && contCard.text.indexOf("- edit") >= 0 && contCard.text.indexOf("- apply") >= 0
+    && contCard.text.indexOf("Or run: scripts/bline-ctl.sh connect continue --write") >= 0;
+  out.aider_card = aiderCard.title.indexOf("Aider") >= 0
+    && aiderCard.text.indexOf("OPENAI_API_BASE=\"http://127.0.0.1:8000/v1\"") >= 0
+    && aiderCard.text.indexOf("OPENAI_API_KEY=\"$(cat '/home/u/.local/share/bline/api-key')\"") >= 0
+    && aiderCard.text.indexOf("aider --model openai/qwen4-35b-a3b") >= 0
+    && aiderCard.text.indexOf("Or run: scripts/bline-ctl.sh connect aider --check") >= 0;
+  const allCards = snReal.concat(snPh).map(s => s.text).join("\n");
+  const cardsNoBase = allCards.split("http://127.0.0.1:8000/v1").join("");
+  out.cards_no_external_urls = cardsNoBase.indexOf("http://") === -1 && cardsNoBase.indexOf("https://") === -1;
+  out.cards_no_raw_key = allCards.indexOf("fake-key-123") === -1;
+  out.ph_cards = snPh[3].text.indexOf("$(cat '<API_KEY_FROM_FILE>')") >= 0
+    && snPh[4].text.indexOf("$(cat '<API_KEY_FROM_FILE>')") >= 0
+    && snPh[5].text.indexOf("$(cat '<API_KEY_FROM_FILE>')") >= 0
+    && snPh[6].text.indexOf("$(cat '<API_KEY_FROM_FILE>')") >= 0;
   const modelText = elems["model-grid"].textContent;
   out.models_no_measured_note = modelText.indexOf("measured note:") === -1 && modelText.indexOf("No measured speed") >= 0;
   fakeStatusCode = 500;
@@ -4311,6 +4374,26 @@ run().catch(e => { console.error(e); process.exit(1); });
     check(S, "Setup snippets say 'key_file_path above' and drop <API_KEY_FROM_FILE> comment when real path is set",
           d["curl_real_clean"] is True and d["curl_ph_above"] is True and d["py_above"] is True,
           (d["curl_real_clean"], d["curl_ph_above"], d["py_above"]))
+    check(S, "c643 F18: buildSetupSnippets returns all 7 cards with the original 3 intact in order "
+          "(curl, Python, App settings, then Codex CLI, OpenCode, Continue, Aider)",
+          d["setup_snippet_count"] is True and d["setup_order_intact"] is True,
+          (d["setup_snippet_count"], d["setup_order_intact"]))
+    check(S, "c643 F18: Codex card carries [model_providers.bline] (base_url, env_key, wire_api=responses), "
+          "[profiles.bline], the quoted key-path launch line and the bline-ctl.sh connect codex --write note",
+          d["codex_card"] is True, d["codex_card"])
+    check(S, "c643 F18: OpenCode card is parseable JSON with provider.bline (openai-compatible npm, baseURL, "
+          "{env:BLINE_API_KEY}, per-model entry) and the bline-ctl.sh connect opencode --write note",
+          d["opencode_card"] is True, d["opencode_card"])
+    check(S, "c643 F18: Continue card carries provider openai, model, apiBase, ${{ secrets.BLINE_API_KEY }} and "
+          "chat/edit/apply roles with the bline-ctl.sh connect continue --write note",
+          d["continue_card"] is True, d["continue_card"])
+    check(S, "c643 F18: Aider card launches via OPENAI_API_BASE + quoted key-file OPENAI_API_KEY with "
+          "aider --model openai/<model> and the bline-ctl.sh connect aider --check note",
+          d["aider_card"] is True, d["aider_card"])
+    check(S, "c643 F18: all cards (real + placeholder paths) carry zero external http(s) URLs beyond the injected "
+          "loopback base, zero raw key, and the placeholder cards shell-quote <API_KEY_FROM_FILE>",
+          d["cards_no_external_urls"] is True and d["cards_no_raw_key"] is True and d["ph_cards"] is True,
+          (d["cards_no_external_urls"], d["cards_no_raw_key"], d["ph_cards"]))
     check(S, "Models tab renders unmeasured note without 'measured note:' prefix",
           d["models_no_measured_note"] is True)
     check(S, "Status error banner has no dev TODO text; Benchmark failure says 'below'",

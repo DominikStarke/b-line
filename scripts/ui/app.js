@@ -416,6 +416,11 @@
     return !!(tab && tab.getAttribute("aria-selected") === "true");
   }
   function startPolling() {
+    /* c643 F4: the 2 s poll reads every GPU's hwmon registers, so it is armed ONLY while the
+       Status tab is the active tab. Unlock and visibilitychange on Chat / Metrics / Setup /
+       Models / Benchmark never even schedule the idle timer; selectTab("status") and the
+       visibilitychange re-arm (below) cover the moments the poll must run. */
+    if (!statusTabActive()) { return; }
     if (state.pollTimer) { return; }
     state.pollTimer = setTimeout(pollTick, POLL_MS);
   }
@@ -634,11 +639,98 @@
       "  \"note\": \"loopback endpoint; this card contains no secret\"\n" +
       "}\n";
   }
+  /* c643 F18: one card per coding tool, matching scripts/bline-connect.py and docs/connect.md.
+     The base URL is injected at runtime from the live payload (never hard-coded here), the key
+     only ever appears as the FILE PATH (shell-quoted) or as an env/secret reference, and every
+     card ends with the bline-ctl.sh connect one-liner that writes or checks the same setup. */
+  function snippetCodex(base, keyPath, model) {
+    return "# Codex CLI - ~/.codex/config.toml. The file stores the key VARIABLE NAME\n" +
+      "# (env_key), never the key itself; same block as scripts/bline-connect.py codex.\n" +
+      "[model_providers.bline]\n" +
+      "name = \"B-Line (local)\"\n" +
+      "base_url = \"" + base + "\"\n" +
+      "env_key = \"BLINE_API_KEY\"\n" +
+      "wire_api = \"responses\"\n" +
+      "\n" +
+      "[profiles.bline]\n" +
+      "model_provider = \"bline\"\n" +
+      "model = \"" + model + "\"\n" +
+      "\n" +
+      "# Launch with the key read from the file at launch time (nothing here prints it):\n" +
+      "BLINE_API_KEY=\"$(cat " + shQuote(keyPath) + ")\" codex --profile bline\n" +
+      "\n" +
+      "# Or run: scripts/bline-ctl.sh connect codex --write\n";
+  }
+  function snippetOpenCode(base, keyPath, model) {
+    /* No "$schema" URL line on purpose: the /ui assets must carry zero external http(s) URLs. */
+    return "// OpenCode - ~/.config/opencode/opencode.json. Merge provider.bline into the\n" +
+      "// existing file, keeping every other provider (scripts/bline-connect.py opencode does\n" +
+      "// the merge and never clobbers a corrupt file). The apiKey placeholder reads the key\n" +
+      "// from the environment, so no secret sits in JSON.\n" +
+      "{\n" +
+      "  \"provider\": {\n" +
+      "    \"bline\": {\n" +
+      "      \"npm\": \"@ai-sdk/openai-compatible\",\n" +
+      "      \"name\": \"B-Line (local)\",\n" +
+      "      \"options\": {\n" +
+      "        \"baseURL\": \"" + base + "\",\n" +
+      "        \"apiKey\": \"{env:BLINE_API_KEY}\"\n" +
+      "      },\n" +
+      "      \"models\": {\n" +
+      "        \"" + model + "\": {\n" +
+      "          \"name\": \"B-Line (" + model + ")\"\n" +
+      "        }\n" +
+      "      }\n" +
+      "    }\n" +
+      "  },\n" +
+      "  \"model\": \"bline/" + model + "\"\n" +
+      "}\n" +
+      "\n" +
+      "// Launch: BLINE_API_KEY=\"$(cat " + shQuote(keyPath) + ")\" opencode\n" +
+      "// Or run: scripts/bline-ctl.sh connect opencode --write\n";
+  }
+  function snippetContinue(base, keyPath, model) {
+    return "# Continue - ~/.continue/config.yaml (scripts/bline-connect.py continue inserts\n" +
+      "# this entry under the top-level models: key and backs the old file up first). The\n" +
+      "# apiKey reads Continue's secret store, never a raw key in a committed file.\n" +
+      "name: B-Line Local\n" +
+      "version: 1.0.0\n" +
+      "schema: v1\n" +
+      "models:\n" +
+      "  - name: B-Line " + model + "\n" +
+      "    provider: openai\n" +
+      "    model: " + model + "\n" +
+      "    apiBase: " + base + "\n" +
+      "    apiKey: ${{ secrets.BLINE_API_KEY }}\n" +
+      "    roles:\n" +
+      "      - chat\n" +
+      "      - edit\n" +
+      "      - apply\n" +
+      "\n" +
+      "# Then put the key into Continue's secret store: BLINE_API_KEY = the contents of\n" +
+      "# " + keyPath + " (or export BLINE_API_KEY=\"$(cat " + shQuote(keyPath) + ")\" in the\n" +
+      "# shell that starts Continue), then reload Continue.\n" +
+      "# Or run: scripts/bline-ctl.sh connect continue --write\n";
+  }
+  function snippetAider(base, keyPath, model) {
+    return "# Aider - no config file needed: launch it with the key read from the file at\n" +
+      "# launch time (same launch line as scripts/bline-connect.py aider; no key in a URL\n" +
+      "# or a log).\n" +
+      "OPENAI_API_BASE=\"" + base + "\" \\\n" +
+      "OPENAI_API_KEY=\"$(cat " + shQuote(keyPath) + ")\" \\\n" +
+      "  aider --model openai/" + model + "\n" +
+      "\n" +
+      "# Or run: scripts/bline-ctl.sh connect aider --check\n";
+  }
   function buildSetupSnippets(base, keyPath, model) {
     return [
       { title: "curl (key read from the file by the shell)", lang: "bash", text: snippetCurl(base, keyPath, model) },
       { title: "Python client (key read from the file)", lang: "python", text: snippetPython(base, keyPath, model) },
-      { title: "App settings card (no secret inside)", lang: "json", text: snippetSettings(base, keyPath, model) }
+      { title: "App settings card (no secret inside)", lang: "json", text: snippetSettings(base, keyPath, model) },
+      { title: "Codex CLI (~/.codex/config.toml)", lang: "toml", text: snippetCodex(base, keyPath, model) },
+      { title: "OpenCode (~/.config/opencode/opencode.json)", lang: "json", text: snippetOpenCode(base, keyPath, model) },
+      { title: "Continue (~/.continue/config.yaml)", lang: "yaml", text: snippetContinue(base, keyPath, model) },
+      { title: "Aider (env launch, no config file)", lang: "bash", text: snippetAider(base, keyPath, model) }
     ];
   }
   function metaField(k, v) {
@@ -1952,7 +2044,13 @@
     }
 
     document.addEventListener("visibilitychange", function () {
-      if (document.hidden) { stopPolling(); mxStop(); } else if (state.authed) { startPolling(); checkStatusOnce(); mxStart(); }
+      /* c643 F4: re-arm the 2 s poll only from the Status tab; the one-shot status check and
+         the metrics start stay clean on every visible tab. */
+      if (document.hidden) { stopPolling(); mxStop(); } else if (state.authed) {
+        if (statusTabActive()) { startPolling(); }
+        checkStatusOnce();
+        mxStart();
+      }
     });
 
     checkHealth();
