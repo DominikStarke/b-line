@@ -337,6 +337,24 @@ def main(argv):
         if constants["one_card_w8_gib"] not in values:
             fail("<catalog>", "no catalog ram_gib_by_tp value equals the %d GiB one-card 8-bit rule"
                  % constants["one_card_w8_gib"])
+        # Qwen3.8 RAM and size drift against scripts/install.sh
+        install_text = open(install_path, encoding="utf-8").read()
+        q38_entry = next((e for e in models if isinstance(e, dict) and e.get("id") == "qwen38-flash-next-w4a16"), None)
+        if q38_entry is not None:
+            for key, var in (("4", "Q38_RAM_TP4_GIB"), ("2", "Q38_RAM_TP2_GIB"), ("1", "Q38_RAM_TP1_GIB")):
+                m = re.search(r"\b%s=(\d+)" % var, install_text)
+                if m:
+                    checks += 1
+                    if q38_entry["ram_gib_by_tp"].get(key) != int(m.group(1)):
+                        fail("qwen38-flash-next-w4a16", "ram_gib_by_tp[%r] is %r but %s=%s in %s"
+                             % (key, q38_entry["ram_gib_by_tp"].get(key), var, m.group(1), INSTALL_SH))
+            for field, var in (("download_gib", "Q38_DL_GIB"), ("disk_need_gib", "Q38_NEED_GIB")):
+                m = re.search(r"\b%s=(\d+)" % var, install_text)
+                if m:
+                    checks += 1
+                    if q38_entry.get(field) != int(m.group(1)):
+                        fail("qwen38-flash-next-w4a16", "%s is %r but %s=%s in %s"
+                             % (field, q38_entry.get(field), var, m.group(1), INSTALL_SH))
 
     if failures:
         for line in failures:
