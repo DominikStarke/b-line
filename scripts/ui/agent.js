@@ -50,8 +50,10 @@
   /* c643 F20: the mode badge used to talk about workspace files whatever the deployment actually
      enabled. GET /ui/api/agent/config exposes the real tool set under `tools` (bline_agent_lib
      .public_config(), extended with bline_agent_web.public_capabilities() by the router), so the badge
-     is built from that. Pure string building for textContent -- no HTML sink, no eval, no on*=. */
-  function capabilityLabels(cfg) {
+     is built from that. Pure string building for textContent -- no HTML sink, no eval, no on*=.
+     c649 N8.2b: MCP tools are Ask-only (read_only=False), so the Plan badge must never list MCP --
+     "Read-only tools: ... MCP (cannot edit files)" would promise an editing path that does not exist. */
+  function capabilityLabels(cfg, mode) {
     var tools = (cfg && cfg.tools && typeof cfg.tools === "object") ? cfg.tools : null;
     if (!tools) { return ""; }
     var out = [];
@@ -61,7 +63,7 @@
       || (typeof search === "string" && search !== "" && search !== "off");
     if (webOn) { out.push("web"); }
     if (tools.skills === true) { out.push("skills"); }
-    if (tools.mcp === true) { out.push("MCP"); }
+    if (tools.mcp === true && mode !== "plan") { out.push("MCP"); }
     return out.join(", ");
   }
 
@@ -311,7 +313,7 @@
         }
       }
       if (hint) {
-        var caps = capabilityLabels(st.config);
+        var caps = capabilityLabels(st.config, st.mode);
         if (st.mode === "plan") {
           hint.textContent = caps
             ? ("Read-only tools: " + caps + " (cannot edit files)")

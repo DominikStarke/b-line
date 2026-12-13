@@ -3271,6 +3271,11 @@
     var doc = isNew ? Object.assign({}, chatState.draft) : chatState.activeChat;
     var firstTitle = text || (pendingImgs.length ? pendingImgs[0].name : (pendingFiles.length ? pendingFiles[0].name : "New chat"));
     if (isNew) {
+      /* c649 N4: the id must exist BEFORE the first turn so startStream() sends this exact chat_id
+         in the /ui/api/agent/turn payload and persistChatTurn() saves the chat under it -- Turn 2
+         (and any chat-keyed web approval) then hits the same key instead of re-prompting. The draft
+         keeps id "" (doc is a copy), so the next brand-new chat still gets its own unique id. */
+      if (!doc.id) { doc.id = makeSafeId("c"); }
       doc.title = String(firstTitle).replace(/\s+/g, " ").trim().slice(0, 64) || "New chat";
       doc.messages = [];
     }

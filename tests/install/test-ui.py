@@ -2829,7 +2829,8 @@ function fireVisibility() { for (const fn of (docListeners.visibilitychange || [
           "setInterval(function () { if (!document.hidden) { checkHealth(); } }, 10000)" in app_src
           and app_src.count("checkStatusOnce();") >= 2)
 
-    # (2) chat.js + agent.js + agent-web.js: F11a JS, F12b chat_id, F13b skills_used, F20 badge.
+    # (2) chat.js + agent.js + agent-web.js: F11a JS, c649 N4 chat_id (F12b successor), F13b
+    #     skills_used, F20 badge + c649 N8.2b Plan-mode MCP omission.
     ui_harness = r"""
 const fs = require("fs");
 const realSetTimeout = setTimeout;
@@ -3092,27 +3093,37 @@ function pillsIn(root) {
   out.badge_ask_full = String(elems["agent-mode-hint"].textContent);
   B.setAgentMode("plan");
 
-  /* ---- F13b: the agent turn persists the skills it loaded mid-stream ---- */
+  /* ---- c649 N4 (F12b successor): from a BRAND-NEW empty chat (activeChat null, draft.id ""),
+     Turn 1 must send a valid chat_id, persistChatTurn must save under that exact id, and Turn 2
+     must reuse it -- chat-keyed approvals (WebApprovalGate) then never re-prompt. ---- */
+  out.n4_start_no_active = !B.chatState.activeChat;
+  out.n4_start_draft_empty = B.chatState.draft.id === "";
+  /* F13b: the agent turn persists the skills it loaded mid-stream */
   elems["prompt-input"].value = "use the demo skill";
   await B.sendChat();
   await settle(60);
   const turn1 = agentTurnBodies.length ? agentTurnBodies[0] : null;
   out.agent_turn_count = agentTurnBodies.length;
   out.agent_turn_mode = turn1 ? turn1.mode : null;
-  /* the first turn creates the chat, so it has no id yet and chat_id must be omitted, not null */
-  out.first_turn_has_chat_id = !!(turn1 && Object.prototype.hasOwnProperty.call(turn1, "chat_id"));
+  out.turn1_chat_id = (turn1 && typeof turn1.chat_id === "string") ? turn1.chat_id : null;
+  out.turn1_chat_id_valid = /^c-[0-9]+-[0-9a-f]{8,}$/.test(String(out.turn1_chat_id));
+  out.draft_id_after_turn1 = B.chatState.draft.id;
   const activeId = B.chatState.activeChat ? B.chatState.activeChat.id : null;
   const w1 = lastWrite();
+  out.saved_chat_id = w1 ? w1.id : null;
+  out.saved_id_equals_turn1 = !!(out.turn1_chat_id && w1 && w1.id === out.turn1_chat_id);
   const m1 = w1 && w1.body.messages && w1.body.messages[w1.body.messages.length - 1];
   out.agent_msg_skills_used = m1 && Array.isArray(m1.skills_used) ? m1.skills_used : null;
   out.agent_msg_role = m1 ? m1.role : null;
 
-  /* ---- F12b: the next turn of that same saved chat must carry its id ---- */
+  /* ---- F12b: the next turn of that same saved chat must carry the very same id ---- */
   elems["prompt-input"].value = "again";
   await B.sendChat();
   await settle(60);
   const turn = agentTurnBodies.length > 1 ? agentTurnBodies[1] : null;
   out.agent_turn_count = agentTurnBodies.length;
+  out.turn2_chat_id = (turn && typeof turn.chat_id === "string") ? turn.chat_id : null;
+  out.turn2_matches_turn1 = !!(turn && out.turn1_chat_id && turn.chat_id === out.turn1_chat_id);
   out.agent_turn_chat_id = turn ? (typeof turn.chat_id) : "no-turn";
   out.chat_id_matches_active = !!(turn && activeId && turn.chat_id === activeId);
 
@@ -3164,19 +3175,30 @@ function pillsIn(root) {
               "workspace files only",
               "workspace" in d["badge_plan"] and "web" in d["badge_plan"] and "skills" in d["badge_plan"]
               and d["badge_plan"] != "Read-only workspace tools (cannot edit files)", d["badge_plan"])
-        check(S, "F20: the badge adds MCP only when the server says MCP is on, and drops every capability "
-              "when none is enabled",
-              "MCP" not in d["badge_plan"] and "MCP" in d["badge_plan_full"]
+        check(S, "c649 N8.2b: the Plan badge omits MCP even when the server says MCP is on (MCP tools are "
+              "Ask-only) while still listing workspace, web and skills, and drops every capability when "
+              "none is enabled",
+              "workspace" in d["badge_plan_full"] and "web" in d["badge_plan_full"]
+              and "skills" in d["badge_plan_full"] and "MCP" not in d["badge_plan_full"]
               and "web" not in d["badge_plan_bare"] and "skills" not in d["badge_plan_bare"],
-              (d["badge_plan_bare"], d["badge_plan_full"]))
-        check(S, "F20: the Ask badge also lists capabilities and keeps its approve-before-write wording",
-              "Approve diff" in d["badge_ask_full"] and "skills" in d["badge_ask_full"], d["badge_ask_full"])
+              (d["badge_plan_full"], d["badge_plan_bare"]))
+        check(S, "c649 N8.2b: the Ask badge still lists MCP when the server says it is on, and keeps its "
+              "approve-before-write wording",
+              "Approve diff" in d["badge_ask_full"] and "skills" in d["badge_ask_full"]
+              and "MCP" in d["badge_ask_full"], d["badge_ask_full"])
         check(S, "F20: Chat mode still says it has no tools", d["badge_chat"] == "Plain chat (no tools)",
               d["badge_chat"])
-        check(S, "F12b: POST /ui/api/agent/turn carries chat_id equal to the active chat's id",
-              d["agent_turn_count"] == 2 and d["first_turn_has_chat_id"] is False
-              and d["agent_turn_chat_id"] == "string"
-              and d["chat_id_matches_active"] is True, d)
+        check(S, "c649 N4: a brand-new chat's Turn 1 sends a valid chat_id (c-<ms>-<hex8>), the draft "
+              "keeps id '' for the next new chat, and persistChatTurn saves under that exact id",
+              d["n4_start_no_active"] is True and d["n4_start_draft_empty"] is True
+              and d["agent_turn_count"] == 2
+              and d["turn1_chat_id_valid"] is True
+              and d["draft_id_after_turn1"] == ""
+              and d["saved_id_equals_turn1"] is True, d)
+        check(S, "c649 N4: Turn 2 of the same chat reuses Turn 1's exact chat_id (F12b: the agent turn "
+              "carries the active chat's id, so chat-keyed approvals never re-prompt)",
+              d["turn2_matches_turn1"] is True and d["chat_id_matches_active"] is True
+              and d["agent_turn_chat_id"] == "string", d)
         check(S, "F13b: the agent-mode assistant message is saved with skills_used (the load_skill slug)",
               d["agent_msg_role"] == "assistant" and d["agent_msg_skills_used"] == ["demo-skill"],
               d["agent_msg_skills_used"])
