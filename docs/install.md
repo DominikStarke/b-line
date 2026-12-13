@@ -12,8 +12,8 @@ installer downloads it from their page to your disk and never re-hosts it. Qwen4
 **Status:** tested on fake machines (fake PCI tree, fake downloads, fake build and servers: `tests/install/`), and run
 once for real (5 Dec 2026) on two Arc Pro B70 cards of our 12-card box, which serves other models on its other cards
 (`--pci` two cards, `--share-host`, existing model files with `--model-dir`). Steps 1-5 with `--no-serve`: checks 3 s,
-driver download and unpack 4 s, build with the host tests 9 min 21 s (16 jobs; 30 of 31 host tests passed, the one
-failure is the known thinking-budget-host), model and drafter found and checked in 1 s. Steps 6-7 then ran on the same
+driver download and unpack 4 s, build with the host tests 9 min 21 s (16 jobs; on that 5 Dec build 30 of 31 host tests
+passed before `thinking-budget-host` was fixed — all host gates pass in the current build), model and drafter found and checked in 1 s. Steps 6-7 then ran on the same
 two cards. Every number below was measured on our box, with the same bench and settings (xenithium-bench, concurrency,
 thinking off) as our hand-started server on those two cards:
 - One 2-card copy answered `/health` 26 s after its start. The smoke test passed, and requests without the key or with
@@ -190,10 +190,11 @@ before anything is downloaded:
   against (26.44), and the oneAPI release is the one it was built with (2026.2): an unknown or different version means
   "compile";
 - the CPU architecture, the kernel (7.0 or newer), glibc (2.39 or newer) and the GPU device ids match;
-- the pin is a real release. rc8 ships the pin as `PLACEHOLDER`: rc8 changes the engine (the prefill crash fix), so the
-  published rc7 engine would be the wrong one, and until an engine built from rc8 is published every install and every
-  `bline-ctl.sh update` compiles. (rc7.1 pinned the engine built from the tag `bline-rc7`, release asset
-  `bline-engine-v0.7.0-rc7-linux-x86_64-bmg-neo26.44.tar.gz`, NEO 26.44.40734.8, oneAPI 2026.2.)
+- the pin is a real release. While `scripts/data/engine-release.json` carries `PLACEHOLDER` (no prebuilt engine tarball
+  is pinned for the current engine build yet), every install and every `bline-ctl.sh update` compiles from source. Once a
+  release publishes a matching engine tarball and pins its sha256, step 3 and `bline-ctl.sh update` download it instead
+  (for example, rc7.1 pinned the engine built from tag `bline-rc7`, release asset
+  `bline-engine-v0.7.0-rc7-linux-x86_64-bmg-neo26.44.tar.gz`, NEO 26.44.40734.8, oneAPI 2026.2).
 
 If any of it fails the installer says why in one line (`engine: no usable prebuilt engine (...): compiling from source`)
 and compiles. Step 2 still wants oneAPI 2026.2: the prebuilt path saves the compile, not the toolchain check.
@@ -504,7 +505,9 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Hello"}],"max_tokens":64}'
 ```
 
-With `--bits 8` the model name is `qwen4-35b-a3b-w8`.
+With `--bits 8` the model name is `qwen4-35b-a3b-w8`. For copy-paste setups for coding tools and clients (Codex CLI,
+OpenCode, Cline, Continue, Open WebUI, Claude Code via a local proxy, Python, and `curl`), see
+[Connect your tools](connect.md).
 
 ## Reach the API from another computer
 

@@ -10,7 +10,7 @@ will run, launch it, and watch the server load and serve.
     scripts/launch.sh                         # opens ./server.env: the model it names, with that model's own settings
     scripts/launch.sh --env profiles/long.env # another settings file
     scripts/launch.sh --check                 # no screen: catalog and the file's invalid settings
-    XEN_COMPOSE_DEV=1 scripts/docker.sh run --rm launch   # DEV ONLY (compose.dev.yaml: docker socket, host pid/network, $HOME); the same launcher in the Docker image (README.md, "Run with Docker Compose")
+    XEN_COMPOSE_DEV=1 scripts/docker.sh run --rm launch   # DEV ONLY (compose.dev.yaml: docker socket, host pid/network, $HOME); the same launcher in the Docker image (README.md, "Deployment & Execution")
 
 It needs a terminal of at least 64 x 18 (100 columns or more puts the help beside the list), and
 uses truecolor when `COLORTERM` says so, else 256 colours; `NO_COLOR` turns colours off. The theme is royal blue (frames, tabs, the chosen option, panels); orange, green, yellow and red keep their meaning (changed, ok, warning, error). The mouse
@@ -18,7 +18,7 @@ works (click a setting, click it again to edit, wheel to scroll, click a tab).
 
 ## Screens
 
-Four tabs, `1`-`4` or `Tab`; the Chat tab is hidden for now, so the header shows Settings `1`, Logs `2`, Benchmark `3`. The top bar shows the server state, whether the cards are free and the GPUs' power.
+Three visible tabs, `1`-`3` or `Tab` (Settings `1`, Logs `2`, Benchmark `3`; the fourth Chat tab is hidden for now). The top bar shows the server state, whether the cards are free and the GPUs' power.
 
 **Settings** (`1`)
 
@@ -186,7 +186,7 @@ A first start without a settings file opens a short welcome: pick a model, check
 | `s` / `S` | save to the open file (the model's own file, and `server.env` then names it) / save as (the model's file, a profile, a new profile) |
 | `r` (F5) | launch, after the checks |
 | `x` | stop the server (SIGTERM; after 5 s of stopping, `x` offers SIGKILL) |
-| `Tab`, `1`-`4` | switch screens (the only keys besides `?` and `q` that act on every tab; every other key acts on the tab whose bottom line shows it) |
+| `Tab`, `1`-`3` | switch screens (Settings `1`, Logs `2`, Benchmark `3`; `1`-`4` when the hidden Chat tab is enabled; the only keys besides `?` and `q` that act on every tab; every other key acts on the tab whose bottom line shows it) |
 | `?` | keys |
 | `q` | quit; with unsaved changes it asks first. A running server or ranking run keeps running |
 

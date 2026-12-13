@@ -1771,6 +1771,8 @@ def sec_auditor(work):
           )) and "Ctrl+Enter to send" in html and "XEN_VISION=1" in html
           and 'accept="image/png,image/jpeg,image/webp"' in html and "image/gif" not in html
           and 'id="thinking-chk"' not in html and '<option value="minimal">' not in html)
+    check(S, "Setup tab: points to Connect your tools (docs/connect.md) with key-file guidance and no external URLs",
+          'id="setup-connect-note"' in html and "docs/connect.md" in html and "Connect your tools" in html)
 
 
 FAKE_BENCH = r"""#!/usr/bin/env python3
