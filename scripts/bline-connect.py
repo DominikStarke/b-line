@@ -195,7 +195,8 @@ def opencode_merge(existing_text, cfg):
     else:
         data = {}
         prov = {}
-    merged = dict(prov)
+    # A file with no "provider" key at all (e.g. {"theme": "dark"}) leaves prov as None: start from an empty dict.
+    merged = dict(prov or {})
     merged["bline"] = opencode_block(cfg)
     data["provider"] = merged
     if not str(data.get("model") or "").strip():
@@ -608,6 +609,13 @@ def cmd_write(tool, cfg, target, as_json):
         emit(msg, False, None)
         return 2
     target = os.path.abspath(os.path.expanduser(target))
+    # Refuse a symlink or a directory BEFORE reading anything: existing_content() would otherwise read straight
+    # through the link (write_target() keeps its own check as defense in depth).
+    if os.path.islink(target):
+        raise Refused("%s is a symlink: bline-connect refuses to write through it (point --target at a real file)"
+                      % target)
+    if os.path.isdir(target):
+        raise Refused("%s is a directory: bline-connect needs a file" % target)
     content = existing_content(tool, target, cfg)
     backup = write_target(target, content)
     payload = {"command": "connect", "tool": tool, "action": "write", "ok": True, "target": target,

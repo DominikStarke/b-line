@@ -427,6 +427,28 @@ try:
     check("opencode --write refuses a corrupt opencode.json (rc 2, file untouched, no backup)",
           rc == 2 and open(corrupt_t, encoding="utf-8").read() == "{ this is not json "
           and not glob.glob(corrupt_t + ".bak-*") and "refuses" in (out + err), (rc, out, err))
+    # Regression (c643 audit F18 #1): an existing opencode.json with NO "provider" key used to crash with
+    # TypeError: 'NoneType' object is not iterable on dict(prov) when prov was None.
+    for label, seed in (("theme-only", '{"theme": "dark"}\n'), ("empty-object", "{}\n")):
+        nop_t = target_of(wh, "opencode-noprovider-%s/opencode.json" % label)
+        with open(nop_t, "w", encoding="utf-8") as fh:
+            fh.write(seed)
+        rc, out, err = connect(["opencode", "--write", "--target", nop_t], wh)
+        nop_after = json.loads(open(nop_t, encoding="utf-8").read()) if rc == 0 else {}
+        nop_baks = glob.glob(nop_t + ".bak-*")
+        check("opencode --write on an existing %s opencode.json with no \"provider\" key succeeds (rc 0, no TypeError)"
+              % label,
+              rc == 0 and "Traceback" not in err and "TypeError" not in (out + err), (rc, out, err))
+        check("opencode --write on a \"provider\"-less opencode.json keeps every key the user already had",
+              (nop_after.get("theme") == "dark" and set(nop_after) == {"theme", "provider", "model"})
+              if label == "theme-only" else set(nop_after) == {"provider", "model"}, nop_after)
+        check("opencode --write on a \"provider\"-less opencode.json adds exactly the bline provider and the bline model",
+              set(nop_after.get("provider", {})) == {"bline"}
+              and nop_after.get("model") == "bline/qwen4-35b-a3b"
+              and nop_after.get("provider", {}).get("bline", {}).get("options", {}).get("baseURL")
+              == "http://127.0.0.1:8123/v1", nop_after)
+        check("opencode --write on a \"provider\"-less opencode.json still backs up the pre-existing file",
+              len(nop_baks) == 1 and open(nop_baks[0], encoding="utf-8").read() == seed, nop_baks)
     cont_t = target_of(wh, "continue/config.yaml")
     rc, out, err = connect(["continue", "--write", "--target", cont_t], wh)
     fresh_yaml = open(cont_t, encoding="utf-8").read() if rc == 0 else ""
@@ -461,6 +483,27 @@ try:
           (rc, out, err))
     rc, out, err = connect(["codex", "--write", "--target", os.path.join(wh, "sym")], wh)
     check("codex --write refuses a directory target", rc == 2 and "directory" in (out + err), (rc, out, err))
+    # Regression (c643 audit F18 #2): cmd_write() must refuse a symlink/directory BEFORE existing_content() reads
+    # through the link, so a link to a non-JSON file gets the symlink refusal, not a JSON parse error.
+    host_t = target_of(wh, "sym/not-json.txt")
+    with open(host_t, "w", encoding="utf-8") as fh:
+        fh.write("hostname=printer-box\nthis is not json\n")
+    oc_link = os.path.join(wh, "sym", "oc-link.json")
+    os.symlink(host_t, oc_link)
+    rc, out, err = connect(["opencode", "--write", "--target", oc_link], wh)
+    check("opencode --write on a symlink to a non-JSON file is refused as a symlink (rc 2), not as bad JSON",
+          rc == 2 and "symlink" in (out + err) and "not valid JSON" not in (out + err) and "Traceback" not in err,
+          (rc, out, err))
+    check("the symlink refusal happens before any read: the linked file is byte-identical and nothing was backed up",
+          open(host_t, encoding="utf-8").read() == "hostname=printer-box\nthis is not json\n"
+          and not glob.glob(host_t + ".bak-*") and not glob.glob(oc_link + ".bak-*")
+          and os.path.islink(oc_link), (open(host_t, encoding="utf-8").read(), glob.glob(host_t + ".bak-*")))
+    rc, out, err = connect(["opencode", "--write", "--target", os.path.join(wh, "sym")], wh)
+    check("opencode --write refuses a directory target with the write-path message (not a read error)",
+          rc == 2 and "is a directory: bline-connect needs a file" in (out + err), (rc, out, err))
+    rc, out, err = connect(["opencode", "--write", "--target", oc_link, "--json"], wh)
+    check("the symlink refusal is reported on stderr with rc 2 in --json mode too (no partial JSON, no key)",
+          rc == 2 and "symlink" in err and SENTINEL not in out + err, (rc, out, err))
 
     # ------------------------------------------------------------ 6. --check against a live fake
     FakeBLine.served = "qwen4-35b-a3b"
