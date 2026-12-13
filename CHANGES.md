@@ -18,66 +18,107 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
-## 1.0 candidate (rc12 / in progress): built-in chat core, persistent conversations, presets, export/import, and split-asset CSP
+## 1.0 (Dec 2026, Eastern, dev)
 
-- **Web page & server: built-in Chat Core (`scripts/bline_chat_store.py`, `scripts/ui/{index.html,theme.js,app.js,chat.js}`).**
-  Upgrades `/ui` into a daily-driver local chat app with Python 3 stdlib only, zero Node/Tauri runtime dependencies, and zero idle threads, shared by both `scripts/bline-router.py` (multi-copy) and `scripts/bline-ui.py` (single-copy). `--no-ui` skips importing `bline_chat_store.py` completely and returns `404` on all `/ui*` routes.
-  - **Conversation sidebar & persistence:** collapsible conversation sidebar with New Chat, inline rename, two-click inline delete, Clear all, and instant search across titles, system prompts, and message content (`GET/POST/DELETE /ui/api/chats`, `GET/PUT/DELETE /ui/api/chats/<id>`). On loopback binds (`127.0.0.1` / `localhost` / `::1`), chats persist atomically on disk under `$BLINE_HOME/chats/` (`0700` dirs, `0600` files, temp-file `fsync` + `os.replace` + dir `fsync`, revision conflict backups under `chats/conflicts/`, fail-closed `dir_fd` + `O_NOFOLLOW` + `O_NONBLOCK` + `S_ISREG` symlink/traversal/FIFO jail). On non-loopback shared-key team binds, server disk storage defaults OFF (`403` on writes) and the UI automatically stores chats in browser-local IndexedDB (`bline_chats_v1`) so teammates never share or mix private chats.
-  - **System prompts, presets, sampling & context meter:** per-chat system prompt, 4 built-in presets (`Default`, `Concise`, `Coding`, `Reviewer`), custom saved presets (`GET/PUT /ui/api/presets` -> `$BLINE_HOME/presets.json` `0600` on loopback, IndexedDB on non-loopback), collapsible sampling controls (`temperature`, `top_p`, `max_tokens`), Regenerate button, safe Markdown pipe tables and `http(s)`-only `noopener noreferrer` links, and a live context-window meter reading `max_model_len` from `/v1/models`. Keeps `system + first user` pinned so `bline-router.py`'s `sticky_key` reuses KV prefix cache.
-  - **Client-side Export/Import:** one-click Markdown (`.md`) and JSON (`.json`) export via client-side `Blob` (zero network) scrubbing local paths, Bearer tokens, `sk_`/`bline_` keys, and the active session key; prototype-pollution-safe JSON import with strict size/field bounds.
-  - **Split-asset CSP tightening:** moved all inline JS out of `scripts/ui/index.html` into allow-listed `GET /ui/assets/<name>.js` (`theme.js`, `app.js`, `chat.js`, plus `agent.js` hook), dropping `'unsafe-inline'` from `script-src` and adding `blob:` image support + `form-action 'none'` (`default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`). API key remains strictly in `sessionStorage("bline_api_key")` only (never in `localStorage`, IndexedDB, URLs, logs, chat files, or exports).
-  - **Vision & UTF-8 file attachments (`scripts/bline_chat_store.py`, `scripts/bline_ui_lib.py`, `scripts/bline-router.py`, `scripts/ui/{chat.js,index.html}`):**
-    - **Modality-aware image attach:** paste, drag-and-drop, or pick PNG, JPEG, or WebP images (magic-byte checked client- and server-side, ≤6 MiB each, max 4 per message) when `/v1/models` lists `"image"` in `architecture.input_modalities`; otherwise the Attach image button stays disabled with a plain `XEN_VISION=1` hint. SVG, HTML, GIF, BMP, and oversized payloads are rejected (`415`/`413`).
-    - **UTF-8 text/code file attachments:** paste, drop, or pick UTF-8 text/code files (≤512 KiB each, max 4 per message; rejects NUL bytes and invalid UTF-8 binary files) on any model, rendered as collapsible zero-HTML-sink code cards with Copy button and scrubbed in Markdown/JSON exports.
-    - **SHA-256 auth-gated media cache:** `POST /ui/api/media` and `GET/HEAD /ui/api/media/<sha256>.<ext>` check Bearer `_authorized()` before reading bodies or touching disk, store deduplicated images atomically under `$BLINE_HOME/chats/media/` (`0700`/`0600`) with `dir_fd` + `O_NOFOLLOW` + `O_NONBLOCK` + `S_ISREG`, and re-verify magic bytes + SHA-256 on every read so chat JSON stays small (zero raw base64 stored on disk). On non-loopback shared-key binds, server disk media writes are refused (`403`) and browser-local IndexedDB (`bline_chats_v1` `media` store) keeps images private per user. Previews fetch via Bearer into in-memory `URL.createObjectURL(blob)` (revoked on Lock, New Chat, and chat switch) with a click-to-zoom lightbox; `/v1/chat/completions` forwards standard OpenAI `data:` URIs with zero API keys in URLs or logs.
-  - **Credits:** atomic file-per-chat persistence with revision conflict backups (`chat-store.mjs`) and the SHA-256 auth-gated media cache (`chat-uploads.mjs`, `MCP_IMAGES.md`) adapt ideas from Niko1221's Strata (`github.com/Niko1221/Strata`, MIT). Strata's Tauri/Node desktop stack and non-local integrations are deliberately not copied.
-  - **Tests:** extended `tests/install/test-ui.py` (`lib`, `chat`, `auditor`, `ux` sections) and `tests/install/fake-backend.py` (`--vision`) covering path traversal, symlink escapes, FIFOs, tampered disk media, magic-byte PNG/JPEG/WebP accept vs SVG/HTML/GIF reject, size/count limits, auth-first before body read, loopback disk vs non-loopback IndexedDB media isolation, `data:` URI forwarding, zero keys/base64 in URLs/logs, Bearer-fetched blob previews + revocation on Lock, tighter CSP, and zero HTML sinks.
-## 1.0 candidate (rc12 / in progress): opt-in built-in agent loop & jailed workspace tools
+B-Line is our modified fork of Niluthon's Xenithium (Apache-2.0). 1.0 brings the web chat page, opt-in
+agent tools, a one-command installer with its own downloader, a host doctor, new docs, and two community
+contributions together. Everything marked opt-in is off by default, and the default path behaves as rc11
+did.
 
-- **Web page & server, opt-in: built-in agent loop + jailed workspace tools (`scripts/bline_agent_lib.py`, `scripts/ui/agent.js`, `docs/agent.md`, OFF by default).**
-  Zero tools register and every `/ui/api/agent/*` route returns `403` unless the host admin explicitly enables `$BLINE_HOME/agent.json` (`0600`) via `scripts/bline-ctl.sh agent enable <dir>` or `--agent-config`. Works identically on both `scripts/bline-router.py` (multi-copy) and `scripts/bline-ui.py` (single-copy), with `--no-ui` skipping the module completely (`404`) and zero idle threads when off or between turns.
-  - **Modes & UX:** **Chat** (default, direct `/v1/chat/completions`, zero overhead), **Plan** (read-only: `list_dir`, `read_file`, `grep_text`, `find_files`; blocks all writes), and **Ask** (adds `write_file`, `patch_file`, pausing before every write on an inline color-coded unified-diff card with Approve/Deny buttons, live timeout countdown, `: keepalive` every 15 s, and automatic deny on timeout). Stable `system + first user` keeps `bline-router.py`'s `sticky_key` hitting the same copy's KV prefix cache across tool rounds.
-  - **Fail-closed workspace jail:** canonical path check + Linux `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)` with step-by-step `O_NOFOLLOW` fallback; `O_NONBLOCK` + `fstat` regular-file check; atomic `dir_fd` writes with SHA-256 pre-image TOCTOU conflict guard; hard-deny list covering `$BLINE_HOME`, key file, `agent.json`, `~/.ssh`, `~/.gnupg`, `.git/hooks`, `/proc`, `/sys`, and `/dev`; zero shell/subprocess tool (fail-closed even if requested in config); active API key redacted from tool outputs/errors; same CSP and security headers. Also adds fixed-allow-list `GET /ui/assets/<name>.js` for split UI modules (`agent.js`).
-  - **Credits:** Plan/Ask pre-execute approval gate (`strata-gate.mjs`), 2-retry malformed-tool nudge and 3-identical-failure loop stop / wrap-up guards (`tool-fix.mjs`, `turn-guard.mjs`), and subprocess environment secret scrubbing (`SAFETY.md`) adapt ideas from Niko1221's Strata (MIT). Strata's unconfined Manual/Bypass modes and shell/admin execution tools are deliberately not copied.
-  - **Tests:** `tests/install/test-agent.py` (jail traversal/symlink/FIFO/hard-deny/size limits on both `openat2` and `O_NOFOLLOW` fallback, disabled-tool and default-OFF refusals, prompt-injected out-of-jail tool calls, Plan write block, Ask approve/deny/timeout/keepalive/TOCTOU, Stop abort, malformed-tool retry, 3-failure loop stop, max-rounds wrap-up, key redaction, zero idle threads, `bline-ctl.sh agent` CLI, `agent.js` Node/auditor checks).
+### Web UI and chat (on by default)
 
-- **Built-in agent, opt-in (Task 4): safe web fetch/search, read-only `SKILL.md` loader, and stdlib MCP client** (`scripts/bline_agent_web.py`, `scripts/bline_mcp_lib.py`, `scripts/ui/agent-web.js`, `scripts/bline-router.py`, `scripts/bline-ui.py`, `scripts/ui/index.html`; docs: [docs/agent-web.md](docs/agent-web.md)). Everything is **OFF by default** unless `$BLINE_HOME/agent.json` (mode `0600`, or `--agent-config`) explicitly enables it; `--no-ui` skips loading it completely, the `/ui` CSP is unchanged, and zero background threads or MCP processes run when unused or idle.
-  - **SSRF-safe `web_fetch` & polite `web_search`:** Mirrors C++ `src/util/fetch.cpp` (blocks loopback, private RFC 1918, link-local, CGNAT, unique-local, multicast, reserved, cloud metadata, and IPv4-in-IPv6 ranges; pins resolved IP per hop to defeat DNS rebinding; re-checks every redirect hop; optional `web_allowed_domains`; byte/timeout caps; clean HTML text extraction). `web_search` supports zero-key DuckDuckGo HTML (with pacing, TTL cache, per-turn/repeat loop guard, and immediate cooldown on 429/CAPTCHA with zero bypass attempts) plus admin-configured SearXNG or custom JSON endpoints (header-only auth from a mode-`0600` file, never in URLs or logs). First web call per chat asks approval in Ask mode; invalid/SSRF URLs are rejected before any prompt.
-  - **Read-only `SKILL.md` loader (`$BLINE_HOME/skills/<slug>/SKILL.md`):** Strict slug validation + `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)` with `O_NOFOLLOW` fallback, size/binary caps, zero code execution, Bearer-gated `GET /ui/api/skills[/<slug>]` (`403` when off), toggleable composer chips, and `"Used skill: ..."` badges under replies.
-  - **Stdlib MCP client (`scripts/bline_mcp_lib.py`):** JSON-RPC 2.0 client over stdio (own process group, scrubbed parent env stripping `*KEY*`/`*TOKEN*`/`*SECRET*`/`*PASSWORD*`/`*CREDENTIAL*`/`*AUTH*`/`BLINE_TAG`, never `shell=True`) and Streamable HTTP (`application/json` + `text/event-stream`, session/protocol headers, `DELETE` on close, byte cap) reading Claude Desktop's `mcpServers` JSON format. Starts lazily on first use, reaps idle stdio servers after 5 min (exiting the reaper thread), exposes `mcp__<server>__<tool>` behind per-call Ask approval, and truncates/redacts outputs.
-  - **Strata credits:** Ideas adapted from Niko1221's [Strata](https://github.com/Niko1221/Strata) (MIT): once-per-chat web approval (`strata-gate.mjs`), polite DDG pacing/cooldown & loop guards (`web-search-ddg.mjs`, `turn-guard.mjs`), stdlib stdio + Streamable HTTP MCP client (`terminal/serve/mcp.py`), `"Used skill"` reply badges (`skills-used.mjs`), and subprocess env secret scrubbing (`SAFETY.md`). Host tests: `tests/install/test-agent-web.py` + `tests/install/fake-mcp.py`.
-## Unreleased
+- **One port for everything:** `scripts/install.sh` runs the web UI and the API on one port by default:
+  `http://<host>:<port>/ui` is the dashboard, `http://<host>:<port>/v1` is the API, and `/` redirects to
+  `/ui`. `--ui-port` still splits the two and `--no-ui` starts neither. `bline-ctl.sh ui` prints the URL
+  and the key file path (never the key).
+- **Per-model reasoning effort:** `/v1/models` lists each model's `reasoning_efforts` and
+  `default_reasoning_effort`, and the chat page offers them per model in its dropdown.
+- **Conversations that stay on your machine:** a sidebar with history, search, rename and delete;
+  per-chat system prompt; presets; sampling controls (temperature, top-p, max tokens); a context-window
+  meter read from `max_model_len`; one-click Markdown and JSON export; and scrubbed import. On loopback
+  binds chats are stored atomically on disk under `$BLINE_HOME/chats/`; on shared non-loopback binds they
+  stay in browser-local IndexedDB, so teammates never see each other's chats.
+- **Vision and file attachments:** paste, drag or pick PNG/JPEG/WebP images (only when the model reports
+  `image` in `architecture.input_modalities`) and UTF-8 text/code files. Images go through a SHA-256
+  media cache that checks the Bearer key before any read or write; exports are scrubbed of keys and
+  local paths.
+- **Strict CSP:** all JavaScript is served from the five allow-listed `/ui/assets/*.js` files
+  (theme, app, chat, agent, agent-web) under `script-src 'self'` — zero inline scripts, zero external
+  URLs, no `'unsafe-inline'` for scripts.
 
-- The opt-in `XEN_MAX_OUTPUT_TOKENS` / `--max-output-tokens` setting caps generated tokens, including reasoning, for Chat Completions, Responses and Completions. The launcher exposes it as **Max output**. `0` disables the cap. (PR #19, TanWeiXuan)
-- Docker: `docker/Dockerfile` exposes the `XEN_DEPS_DEBS` build-arg in `deps` and `runtime` for pre-fetched locked PPA `.deb` files (covers only the locked PPA `.deb` files; the Ubuntu and Intel apt packages still need network access or a local apt mirror, and `--volume` is Podman-only). (PR #24, nilo85)
-## Unreleased: rows by the drafts' confidence at 9-16 streams, logit(q) bins (both opt-in, environment only)
+### Opt-in agent tools, web, skills and MCP (off by default)
 
-Off unless set; with both unset the engine behaves as rc10 (same decisions, same tokens). Answers are the same either
-way: the target sampler still decides every token, only how many guesses each stream checks per step changes.
+- **Jailed workspace tools:** `bline-ctl.sh agent enable DIR...` allow-lists folders for an agent loop
+  in the web page. Plan mode is read-only; Ask mode shows every write as a unified diff and waits for
+  Approve/Deny. Every open runs inside a kernel-enforced jail (`openat2` with a fail-closed `O_NOFOLLOW`
+  fallback) that hard-denies `$BLINE_HOME`, the key file, `~/.ssh` and friends. Zero tools register and
+  every `/ui/api/agent/*` route returns 403 unless the admin enables it in `$BLINE_HOME/agent.json`.
+- **Safe web fetch and search:** `web_fetch` and `web_search` block loopback, private, link-local and
+  cloud-metadata ranges, pin the resolved IP per hop and re-check every redirect (the same rules as the
+  C++ fetch). Search works key-less through DuckDuckGo's HTML endpoint or an admin-configured SearXNG.
+- **Read-only skills:** `$BLINE_HOME/skills/<slug>/SKILL.md` files are validated, loaded and shown as
+  toggleable chips; they are never executed as code.
+- **MCP client:** a Python-stdlib JSON-RPC 2.0 client for stdio and Streamable HTTP servers that reads
+  Claude Desktop's `mcpServers` format; secret-looking environment variables are scrubbed from child
+  processes and every tool call goes through Ask approval in Ask mode.
+- Docs: `docs/agent.md` and `docs/agent-web.md`.
 
-- **`XEN_CONF_ROWS_WIDE=1`** (with `--conf-rows` on, DFlash drafter alone, `--step-rows 32`): at 9-16 streams every
-  stream drafts 3 and the step's 32 rows go to the guesses most likely accepted, as k streams on 3 or 4 rows and the rest
-  on 1 or 2 (today: 1 guess each from 11 streams). The layouts are fixed per stream count (`core/conf_rows.hpp`
-  `wide_layouts`: today's n x 2 and {3, 4} / {1, 2} rows with k near the budget; 7-13 per count (90 in all), step graphs recorded at
-  warm-up after the default ones, only recorded layouts are taken). The pick is the existing one (most expected tokens
-  per ms of the update, `conf::pick`); `XEN_CONF_EXTRA_MS` (default 0.5) is the estimate of the second drafter pass these
-  steps run. Replay: +4 to +10 % tokens per second at 9-16 streams; unmeasured on cards.
-- **`XEN_CONF_LOGIT_BINS=1`**: the per-position acceptance table is binned on logit(q) (16 bins over [-4, 9]) instead
-  of q (10 bins). Also applies to the 7-8 stream layouts.
-- Host tests: new gate `conf-rows-host` (bins vs the simulator's table, layout tables and 80 picks vs the simulator,
-  row-budget invariants, the default path against the old loop on 4,000 random cases) and `test-server` cases at 16 slots
-  (off / wide / wide + logit bins == each request alone, token for token).
+### Installer, CLI, updater and doctor
 
-## Unreleased (c587): opt-in test-time MoE top-k with per-token norm calibration (qwen38)
+- **Native downloader (default):** models and drafters are fetched by `scripts/bline-fetch.py` — Python
+  standard library only, no `pipx` or `hf` install required — with progress and ETA, resume, mirror
+  fallback and a sha256 check of every file. `--downloader hf` keeps the old route.
+- **`bline-ctl.sh doctor [--live|--json]`:** read-only host and server diagnostics (driver, cards, VRAM,
+  ports, key file, `/health`, common fixes); works with or without a layout. `bline-ctl.sh -h`, `--help`
+  and `help` print the full usage.
+- **Update with live progress:** `bline-ctl.sh update` streams the build output and keeps the layout's
+  environment (`XEN_ONEAPI`, `XEN_DNNL_ROOT`, …) across the upgrade.
+- **Fits more machines:** per-TP VRAM fit in the model picker, small-card support (`--small-cards` for
+  Arc B580 12 GB, B570 10 GB and B50 16 GB), low-RAM 32 GB desktops, Qwen3.8-Flash-Next wired into the
+  catalog at pinned revisions, and the DFlash2 drafter licence note updated (RadixArk, Apache-2.0).
+- **`xenithium-launch`** is built by `scripts/b70/build.sh`, and the Docker image runs the full host
+  test gate (`ctest -L host`, no exclusions).
 
-Off by default; unset, the route and every output are as before. `XEN_MOE_TOPK` / `--moe-topk N` (1..16) runs the router
-with N routed experts per token instead of the checkpoint's, and `XEN_MOE_TOPK_NORM` / `--moe-topk-norm token_alpha`
-rescales the renormalised weights per token by `sum(p of the top-r) / sum(p of the top-k_train)` (Ebing and Glavas,
-arXiv 2612.13386, Eq. 4; reported on Qwen4-35B-A3B in sgl-project/sglang#57122). `k_train` comes from the checkpoint. Works in
-decode, prompt reading, the drafter verify steps and on one and two cards. See `docs/server-env.md`. Host tests:
-`moe-topk-host` (the routing math against a full-softmax double-precision Eq. 4 reference on random logits, the lane
-algorithm, default-path bit identity, bounds and refusals) and `moe-topk-env-host` (flags and environment). The GPU gate
-`test-moe` runs the route and prompt path at 4 / 12 / 16 experts with and without calibration. No card result yet.
+### Documentation and Connect your tools
+
+- The README opens with a 3-step Quick Start on the first screen, the reunited Qwen4 results table and
+  the Documentation Index.
+- New `docs/connect.md`: copy-paste setups for Codex CLI, OpenCode, Cline, Continue, Open WebUI, Aider,
+  Claude Code (through a local Anthropic-to-OpenAI proxy), Python and `curl` — the key stays in the key
+  file, never in URLs or logs. The `/ui` Setup tab points at it.
+- Broken internal links and stale references (rc8/rc9 wording, dead anchors) are fixed;
+  `tests/install/test-docs.py` checks them all.
+
+### Community contributions
+
+- **Opt-in API output token cap** (`XEN_MAX_OUTPUT_TOKENS` / `--max-output-tokens`, "Max output" in the
+  launcher): caps generated tokens, reasoning included, for Chat Completions, Responses and Completions;
+  `0` disables the cap; `/v1/models` reports it when enabled. PR #19 by **TanWeiXuan**.
+- **`XEN_DEPS_DEBS` Docker build-arg:** reuse pre-fetched locked PPA `.deb` files in container builds
+  (Podman only — `docker build` has no `--volume`); it covers the locked PPA `.deb` files only. PR #24
+  by **nilo85**.
+
+### Opt-in high-throughput engine modes
+
+Building on rc11's 32-user `XEN_SLOTS_WIDE=1` mode, all off by default:
+
+- **Test-time MoE top-k** (`XEN_MOE_TOPK` / `--moe-topk N`, qwen38): route with N (1..16) experts per
+  token instead of the checkpoint's own count, and `XEN_MOE_TOPK_NORM=token_alpha` rescales the routed
+  weights per token (arXiv 2612.13386, Eq. 4).
+- **Confidence rows and wide layouts** (the `XEN_CONF_ROWS` family): `XEN_CONF_LOGIT_BINS=1` bins the
+  acceptance table on logit(q) instead of q; `XEN_CONF_ROWS_WIDE=1` lets 9-16 streams draft 3 rows each
+  on 32-row steps and spends the step's rows on the drafter's surest guesses.
+
+### Credits
+
+- **TanWeiXuan** (PR #19): the opt-in API output token cap.
+- **nilo85** (PR #24): the `XEN_DEPS_DEBS` Docker/Podman build-arg.
+- **Strata / Niko1221** (MIT, `github.com/Niko1221/Strata`): ideas adapted for the chat core (atomic
+  file-per-chat persistence with revision-conflict backups), the SHA-256 auth-gated media cache, and the
+  opt-in agent and skills UX (pre-execute approval gate, loop guards, polite-search pacing, "Used skill"
+  badges, secret scrubbing). Strata's own stack is deliberately not copied.
+- B-Line is **our modified fork of Niluthon's Xenithium**; upstream and Niluthon have not contributed to
+  or endorsed any of it.
 
 ## 1.0 candidate (rc11) (Dec 2026, Eastern, unreleased): no more pauses while the spill index is written, Windows 11 + WSL2 mode, a model table with measured speeds in the installer, Benchmark and Metrics tabs in the web page, a 24 GB card preset, the optional DBlaze-FT drafter
 

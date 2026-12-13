@@ -591,6 +591,8 @@ curl -s http://localhost:8000/v1/chat/completions \
 | :--- | :--- |
 | 🔌 [Connect Your Tools](docs/connect.md) | Connect Codex CLI, OpenCode, Cline, Continue, Open WebUI, Claude Code (via proxy), Python, and `curl` |
 | 🚀 [One-Command Installer](docs/install.md) | `scripts/install.sh` steps, flags, Web UI, day-2 updates, and LAN access |
+| 🤖 [Opt-In Agent & Workspace Tools](docs/agent.md) | Jailed workspace file tools with Plan (read-only) and Ask (approve diffs) modes; off by default |
+| 🌐 [Agent Web, Skills & MCP](docs/agent-web.md) | SSRF-safe web fetch/search, read-only `SKILL.md` skills, stdlib MCP client; off by default |
 | 🩺 [Troubleshooting](docs/troubleshooting.md) | Slow speeds, PCIe link widths, kernel 7.0 `xe` resets, containers, RAM, and WSL2 |
 | 📖 [Model Setup Guide](docs/models.md) | Checkpoint layouts, directory structures, and downloading steps |
 | ⚙️ [Server Environment & Flags](docs/server-env.md) | Complete reference of environment variables, CLI flags, and tuning parameters |
