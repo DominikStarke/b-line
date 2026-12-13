@@ -154,7 +154,7 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision cb9d9b21871526620506c9a6fb
 
 The drafter's page lists Apache-2.0 (checked 8 Dec 2026; none on 4 Dec); read [drafting.md](drafting.md) before you share it.
 
-**Optional, for agent and tool work:** our retrain of that drafter, `nxtlvltech/DBlaze-FT-Qwen4-35B-A3B` (same size, same `config.json`; faster on agent transcripts and tool calls, neutral on chat, code and maths; results in [drafting.md](drafting.md#dblaze-ft-a-drafter-tuned-for-agent-and-tool-work-optional)):
+**Optional, for agent and tool work:** our retrain of RadixArk's Apache-2.0 base drafter, `nxtlvltech/DBlaze-FT-Qwen4-35B-A3B`, trained on answers from the Qwen team's Qwen4-35B-A3B models to NVIDIA's public datasets (Nemotron-Agentic-v1 and Nemotron-Post-Training-Dataset-v2, CC BY 4.0) and measured on BottleCap's ThinkingCap checkpoint as well as stock Qwen4 and Swift (same size, same `config.json`; faster on agent transcripts and tool calls, neutral on chat, code and maths; results in [drafting.md](drafting.md#dblaze-ft-a-drafter-tuned-for-agent-and-tool-work-optional)):
 
 ```bash
 hf download nxtlvltech/DBlaze-FT-Qwen4-35B-A3B --revision e51eddfdceab82247fa024e14487ce8f47d159cf \
@@ -536,7 +536,9 @@ repository. In this image, "16 users at once" counts every row the same way: tot
 
 ### Drafter comparison: RadixArk vs DBlaze-FT (our own measurement)
 
-Not a community result. 2 x Arc Pro B70, B-Line rc8 plus the spill fix, ThinkingCap int4, same cards, run order RadixArk,
+**Credit:** RadixArk (`Qwen4-35B-A3B-Dflash2` base drafter, Apache-2.0), NVIDIA public datasets (Nemotron-Agentic-v1 and Nemotron-Post-Training-Dataset-v2, CC BY 4.0), BottleCap (ThinkingCap checkpoint), and the Qwen team (Qwen4-35B-A3B).
+
+Not a community result. 2 x Arc Pro B70, B-Line rc8 plus the spill fix, BottleCap's ThinkingCap int4, same cards, run order RadixArk,
 DBlaze-FT, an earlier version of it, RadixArk again. Method: one server per drafter, same flags (`--drafter-feat-tap 1`),
 the same recorded requests replayed, decode tok/s from the server's own per-request log, reply text compared with
 RadixArk's. All 112 greedy and fixed-seed replies were identical. RadixArk's figure is the mean of its two runs, which
@@ -788,8 +790,8 @@ Quality and stability:
 
 ## Credit and licence
 
-Xenithium is Niluthon's engine (Apache-2.0); this is our Qwen4 port and patches on it. DFlash2 drafter by RadixArk; the optional DBlaze-FT drafter is our retrain of it on NVIDIA's public prompts (CC-BY-4.0).
-Qwen4 by Qwen.
+Xenithium is Niluthon's engine (Apache-2.0); B-Line is our modified fork with Qwen4 support and patches on it. DFlash2 base drafter by RadixArk (Apache-2.0); the optional DBlaze-FT drafter is our retrain of RadixArk's drafter on NVIDIA's public datasets (Nemotron-Agentic-v1 and Nemotron-Post-Training-Dataset-v2, CC BY 4.0), measured on BottleCap's ThinkingCap checkpoint as well as stock Qwen4 and Swift.
+Qwen4-35B-A3B by the Qwen team.
 
 - **Engine:** Apache-2.0, Copyright 2026 Niluthon. The port's `NOTICE` keeps Niluthon's notices and states what we
   changed; `CHANGES.md` lists the changes.

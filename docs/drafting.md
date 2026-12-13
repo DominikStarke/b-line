@@ -32,12 +32,13 @@ Then pass the folder to the server as `XEN_DRAFTER_MODEL` (the serve scripts tak
 
 ## DBlaze-FT: a drafter tuned for agent and tool work (optional)
 
-**Credit:** DBlaze-FT-Qwen4-35B-A3B is a retrain of RadixArk's Qwen4-35B-A3B-Dflash2 (Apache-2.0): the architecture and
-the starting weights are RadixArk's. The training prompts are NVIDIA's public datasets (Nemotron-Agentic-v1 and
-Nemotron-Post-Training-Dataset-v2; CC BY 4.0 on every row we trained on); every answer it learned from was written by a
-Qwen4 model. The target is Qwen's Qwen4-35B-A3B, measured as BottleCap's ThinkingCap checkpoint, stock Qwen4 and Swift
-(all 4-bit). The engine is B-Line, our modified fork of Niluthon's Xenithium. The weights are on Hugging Face, **not in
-this repository**; the model page has the full method, the data and the licence.
+**Credit:** DBlaze-FT-Qwen4-35B-A3B is a retrain of RadixArk's `Qwen4-35B-A3B-Dflash2` base drafter (Apache-2.0): the
+architecture and the starting weights are RadixArk's. The training prompts are NVIDIA's public datasets
+(Nemotron-Agentic-v1 and Nemotron-Post-Training-Dataset-v2; CC BY 4.0 on every row we trained on); every answer it
+learned from was written by a Qwen4 model. The target is the Qwen team's Qwen4-35B-A3B, measured as BottleCap's
+ThinkingCap checkpoint, stock Qwen4 and Swift (all 4-bit). The engine is B-Line, our modified fork of Niluthon's
+Xenithium. The weights are on Hugging Face, **not in this repository**; the model page has the full method, the data
+and the licence.
 
 | | |
 |---|---|

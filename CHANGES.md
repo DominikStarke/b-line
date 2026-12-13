@@ -142,7 +142,12 @@ Building on rc11's 32-user `XEN_SLOTS_WIDE=1` mode, all off by default:
 ### Credits
 
 - **TanWeiXuan** (PR #19): the opt-in API output token cap.
+- **Derik Nel (`deriknel`)** (PR #23): `--default-thinking` / `XEN_DEFAULT_THINKING`.
 - **nilo85** (PR #24): the `XEN_DEPS_DEBS` Docker/Podman build-arg.
+- **RadixArk** (Apache-2.0): `Qwen4-35B-A3B-Dflash2` base drafter; **NVIDIA** (CC BY 4.0): public datasets
+  (`Nemotron-Agentic-v1`, `Nemotron-Post-Training-Dataset-v2`) used for the optional DBlaze-FT drafter;
+  **BottleCap**: ThinkingCap checkpoint used in drafter measurements; **the Qwen team**: Qwen4-35B-A3B and
+  Qwen3.8-Flash-Next models.
 - **Strata / Niko1221** (MIT, `github.com/Niko1221/Strata`): ideas adapted for the chat core (atomic
   file-per-chat persistence with revision-conflict backups), the SHA-256 auth-gated media cache, and the
   opt-in agent and skills UX (pre-execute approval gate, loop guards, polite-search pacing, "Used skill"
@@ -259,11 +264,12 @@ only by name.
   (`XEN_PRESET_EXPLICIT`): `PRESET=qwen4-35b-a3b-24gb scripts/b70/serve-1card.sh` (new `PRESET` there: the preset's slots,
   pool, vision and reserve become that script's defaults). The B65 is a 32 GB card and keeps the normal settings.
 - **Docs: the optional DBlaze-FT drafter** (no engine, script or preset change). DBlaze-FT-Qwen4-35B-A3B is our retrain
-  of RadixArk's Qwen4-35B-A3B-Dflash2 on Qwen4 models' answers to NVIDIA's public prompts (Nemotron-Agentic-v1,
-  Nemotron-Post-Training-Dataset-v2; CC BY 4.0 on every row). Weights on Hugging Face
-  (nxtlvltech/DBlaze-FT-Qwen4-35B-A3B, revision `e51eddfd`), none here. A drop-in drafter folder (`DRAFTER=` /
-  `XEN_DRAFTER_MODEL`, with `--drafter-feat-tap 1`, which the serve scripts already pass); RadixArk's drafter stays the
-  default. On 2 x Arc Pro B70 with ThinkingCap int4 (rc8 plus the Tier-2 reload fix), one user: agent conversations
+  of RadixArk's `Qwen4-35B-A3B-Dflash2` base drafter (Apache-2.0) on answers from the Qwen team's Qwen4-35B-A3B models
+  to NVIDIA's public datasets (Nemotron-Agentic-v1, Nemotron-Post-Training-Dataset-v2; CC BY 4.0 on every row).
+  Weights on Hugging Face (nxtlvltech/DBlaze-FT-Qwen4-35B-A3B, revision `e51eddfd`), none here. A drop-in drafter
+  folder (`DRAFTER=` / `XEN_DRAFTER_MODEL`, with `--drafter-feat-tap 1`, which the serve scripts already pass);
+  RadixArk's drafter stays the default. On 2 x Arc Pro B70 with BottleCap's ThinkingCap int4 (rc8 plus the Tier-2
+  reload fix), one user: agent conversations
   314.5 to 360.7 tok/s (+14.7 %), tool calls 335 to 392 (+17.0 %), short thinking-off replies +6.1 %, mixed thinking-on
   +3.9 %, thinking-off code and maths +1.4 %; chat, code, maths and prose with thinking on and the temperature-1.0 bench
   flat; on stock Qwen4 and Swift agent work +11.3 % and +8.2 %. Re-measured on rc9 with the speed charts' method (1 and
