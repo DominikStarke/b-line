@@ -146,8 +146,11 @@ check("workflow: zero hardcoded secrets (no literal value behind a secret-like n
 # ---- the rendered compose config: no /dev/dri on the ui service, WSL2 route included (compose plugin, no daemon) ----
 def compose_render():
     """The `ui:` block of `docker compose -f compose.yaml -f compose.wsl.yaml --profile ui config` (no daemon needed)."""
-    r = subprocess.run(["docker", "compose", "-f", "compose.yaml", "-f", "compose.wsl.yaml",
-                        "--profile", "ui", "config"], cwd=REPO, capture_output=True, text=True, timeout=120)
+    try:
+        r = subprocess.run(["docker", "compose", "-f", "compose.yaml", "-f", "compose.wsl.yaml",
+                            "--profile", "ui", "config"], cwd=REPO, capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, str(e)
     if r.returncode != 0:
         return None, (r.stderr or r.stdout).strip()
     lines = r.stdout.splitlines()
