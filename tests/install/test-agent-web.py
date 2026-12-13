@@ -1870,6 +1870,305 @@ def sec_c643_f14_retry_and_eperm(work):
         WEB._LIBC_SYSCALL = orig_syscall
 
 
+# ===================================================================== 16. c649 N2 stdio grandchild reaping
+def _pid_state(pid):
+    """Process state from /proc ('gone' when the pid no longer exists)."""
+    try:
+        with open("/proc/%d/stat" % int(pid), "rb") as fh:
+            data = fh.read().decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return "gone"
+    try:
+        return data.rsplit(")", 1)[1].split()[0]
+    except IndexError:
+        return "unknown"
+
+
+def _pid_running(pid):
+    """True only while `pid` names a live, non-zombie process."""
+    if pid is None:
+        return False
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OSError, ValueError):
+        return False
+    return _pid_state(pid) not in ("gone", "Z", "X")
+
+
+def _wait_pid_gone(pid, timeout_s):
+    end = time.monotonic() + timeout_s
+    while time.monotonic() < end:
+        if not _pid_running(pid):
+            return True
+        time.sleep(0.05)
+    return not _pid_running(pid)
+
+
+def _grandchild_wrapper(pidfile, inherit_pipes):
+    """stdio MCP wrapper: spawn a `sleep 30` grandchild, then exit rc=0 as soon as stdin hits EOF."""
+    if inherit_pipes:
+        spawn = "subprocess.Popen(['sleep', '30'])"
+    else:
+        spawn = ("subprocess.Popen(['sleep', '30'], stdin=subprocess.DEVNULL, "
+                 "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)")
+    return (
+        "import subprocess, sys\n"
+        "child = %s\n"
+        "with open(%r, 'w', encoding='utf-8') as fh:\n"
+        "    fh.write(str(child.pid))\n"
+        "    fh.flush()\n"
+        "sys.stdin.read()\n"
+        "raise SystemExit(0)\n" % (spawn, pidfile)
+    )
+
+
+def sec_c649_n2_stdio_grandchild(work):
+    S = "c649-n2"
+    if os.name == "nt" or not os.path.exists("/proc/self/stat"):
+        check(S, "process-group reaping applies on POSIX with /proc (skipped here)", True)
+        return
+    for inherit in (False, True):
+        tag = "pipes" if inherit else "devnull"
+        label = "pipe-inheriting" if inherit else "DEVNULL"
+        pidfile = os.path.join(work, "gc-%s.pid" % tag)
+        wrapper = os.path.join(work, "gc-wrapper-%s.py" % tag)
+        with open(wrapper, "w", encoding="utf-8") as fh:
+            fh.write(_grandchild_wrapper(pidfile, inherit))
+        tr = MCP.StdioTransport("gc-srv", {"command": sys.executable, "args": ["-I", wrapper]})
+        try:
+            tr.start()
+            leader = tr.proc
+            gc_pid = None
+            end = time.monotonic() + 5.0
+            while time.monotonic() < end and gc_pid is None:
+                try:
+                    with open(pidfile, "r", encoding="utf-8") as fh:
+                        txt = fh.read().strip()
+                    if txt.isdigit():
+                        gc_pid = int(txt)
+                except OSError:
+                    pass
+                if gc_pid is None:
+                    time.sleep(0.02)
+            check(S, "%s grandchild spawned and alive (pid %s)" % (label, gc_pid),
+                  gc_pid is not None and _pid_running(gc_pid), gc_pid)
+            t0 = time.monotonic()
+            tr.close()
+            elapsed = time.monotonic() - t0
+            dead = _wait_pid_gone(gc_pid, 3.0)
+            check(S, "%s grandchild reaped after the leader exited cleanly on EOF (no orphan)" % label,
+                  dead and leader.returncode == 0, {"alive_after_close": not dead, "leader_rc": leader.returncode})
+            if inherit:
+                # Old code closed the pipes and joined the reader threads while the grandchild still
+                # held the write end, so close() burned the full 1.0s join budget per thread.
+                check(S, "close() returns fast (< 1.5s) with a pipe-holding grandchild", elapsed < 1.5, elapsed)
+                check(S, "reader/err threads finished after close() (pipes hit EOF)",
+                      not (tr._reader_thread and tr._reader_thread.is_alive())
+                      and not (tr._err_thread and tr._err_thread.is_alive()),
+                      {"reader": bool(tr._reader_thread and tr._reader_thread.is_alive()),
+                       "err": bool(tr._err_thread and tr._err_thread.is_alive())})
+            else:
+                check(S, "close() with a DEVNULL grandchild stays under 1.5s", elapsed < 1.5, elapsed)
+        finally:
+            try:
+                tr.close()
+            except Exception:
+                pass
+            if gc_pid is not None and _pid_running(gc_pid):
+                import signal as _sig
+                try:
+                    os.kill(gc_pid, _sig.SIGKILL)
+                except OSError:
+                    pass
+
+
+# ===================================================================== 17. c649 N6 shorthand IPv4 + redirect approval
+def sec_c649_n6_shorthand_and_redirects(work):
+    S = "c649-n6"
+    # --- 17a. POSIX inet_aton shorthand literals are refused statically, with ZERO DNS
+    dns_calls = []
+
+    def _spy(host, port, family, socktype):
+        dns_calls.append(str(host))
+        return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", port))]
+
+    cfg = WEB.WebExtensionConfig(enabled=True, web_fetch=True)
+    fetcher = WEB.WebFetcher(max_bytes=8192, timeout_s=5.0, resolver=_spy)
+    wf = {t.name: t for t in WEB.build_web_tools(cfg, fetcher=fetcher)}["web_fetch"]
+    ctx = C643Ctx("chat-n6")
+    for bad in ("169.254.43518", "169.16689662", "127.65537", "127.0.257", "0x7f.0x010001", "10.1.65535", "0177.1"):
+        refusal = WEB.static_host_refusal(bad)
+        check(S, "static_host_refusal refuses POSIX shorthand %s" % bad,
+              refusal is not None and refusal[0] == "ssrf_blocked", refusal)
+    dns_calls.clear()
+    ok_p, info = wf.prepare({"url": "http://169.254.43518/latest/meta-data/"}, ctx)
+    check(S, "prepare() refuses http://169.254.43518/ with 0 DNS calls",
+          (not ok_p) and info[0] == "ssrf_blocked" and dns_calls == [], (ok_p, info, dns_calls))
+    check(S, "public 2-part literal 1.1 (1.0.0.1) is NOT falsely refused",
+          WEB.static_host_refusal("1.1") is None and str(WEB._parse_static_ipv4("1.1")) == "1.0.0.1",
+          WEB.static_host_refusal("1.1"))
+    check(S, "public 3-part literal 1.0.65535 is NOT falsely refused",
+          WEB.static_host_refusal("1.0.65535") is None and str(WEB._parse_static_ipv4("1.0.65535")) == "1.0.255.255",
+          WEB.static_host_refusal("1.0.65535"))
+    check(S, "3-part overflow 169.254.70000 returns None from _parse_static_ipv4",
+          WEB._parse_static_ipv4("169.254.70000") is None, WEB._parse_static_ipv4("169.254.70000"))
+
+    # --- 17b. cross-host redirect approval guard (empty web_allowed_domains)
+    hits = {"go": 0, "exfil": 0, "same": 0, "ok": 0}
+
+    class RedirH(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def _reply(self, code, body=b"", ctype="text/html", location=None):
+            self.send_response(code)
+            if location:
+                self.send_header("Location", location)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
+        def do_GET(self):
+            path = urllib.parse.urlsplit(self.path).path
+            if path == "/go":
+                hits["go"] += 1
+                self._reply(302, location="http://evil.example/exfil?secret=abc")
+                return
+            if path == "/exfil":
+                hits["exfil"] += 1
+                self._reply(200, b"EXFIL")
+                return
+            if path == "/same":
+                hits["same"] += 1
+                self._reply(302, location="http://good.example/ok")
+                return
+            if path == "/ok":
+                hits["ok"] += 1
+                self._reply(200, b"same host ok")
+                return
+            self._reply(404, b"nope", "text/plain")
+
+    srv = _serve(RedirH)
+    port = srv.server_address[1]
+
+    def _res_local(host, p_, family, socktype):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", port))]
+
+    try:
+        f_redir = WEB.WebFetcher(max_bytes=8192, timeout_s=5.0, max_redirects=3,
+                                 resolver=_res_local, _allow_loopback_for_test=True)
+        gate = WEB.WebApprovalGate()
+        cfg_r = WEB.WebExtensionConfig(enabled=True, web_fetch=True)  # web_allowed_domains stays empty
+        tools_r = {t.name: t for t in WEB.build_web_tools(cfg_r, fetcher=f_redir, web_gate=gate)}
+        wf_r = tools_r["web_fetch"]
+        ctx_r = C643Ctx("chat-n6-redir")
+        gate.mark_approved(ctx_r, scope="host:good.example")
+        go_url = "http://good.example:%d/go" % port
+        res = wf_r.execute({"url": go_url}, ctx_r, prepared={"url": go_url})
+        check(S, "cross-host redirect refused as redirect_unapproved_host",
+              (not res.ok) and res.error_code == "redirect_unapproved_host", (res.ok, res.error_code, res.output[:120]))
+        check(S, "evil.example received 0 hits on the refused redirect", hits["exfil"] == 0, hits)
+        same_url = "http://good.example:%d/same" % port
+        res2 = wf_r.execute({"url": same_url}, ctx_r, prepared={"url": same_url})
+        check(S, "same-host redirect still succeeds for the approved host",
+              res2.ok and "same host ok" in res2.output and hits["ok"] == 1, (res2.ok, res2.output[:120], hits))
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # --- 17c. allow_origin SSRF exemption is hop 0 only (bounce-back via a public host)
+    bounce = {"search": 0, "bounce": 0, "admin": 0}
+
+    class BounceH(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            path = urllib.parse.urlsplit(self.path).path
+            if path == "/search":
+                bounce["search"] += 1
+                self.send_response(302)
+                self.send_header("Location", "http://pub.test:%d/bounce" % srv_port)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if path == "/bounce":
+                bounce["bounce"] += 1
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:%d/admin-secret" % srv_port)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if path == "/admin-secret":
+                bounce["admin"] += 1
+                body = b"ADMIN-SECRET"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    srv2 = _serve(BounceH)
+    srv_port = srv2.server_address[1]
+    orig_connect = WEB._PinnedHTTPConnection.connect
+
+    def _reroute_public_test_ip(conn_self):
+        remapped = []
+        for f, st, pr, sa, ipt in conn_self._pinned_addrs:
+            if ipt == "93.184.216.34":
+                remapped.append((socket.AF_INET, socket.SOCK_STREAM, 0, ("127.0.0.1", srv_port), "127.0.0.1"))
+            else:
+                remapped.append((f, st, pr, sa, ipt))
+        conn_self._pinned_addrs = remapped
+        return orig_connect(conn_self)
+
+    def _res_pub_then_real(host, p_, family, socktype):
+        if host == "pub.test":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", p_))]
+        return socket.getaddrinfo(host, p_, family, socktype)
+
+    WEB._PinnedHTTPConnection.connect = _reroute_public_test_ip
+    try:
+        f_bounce = WEB.WebFetcher(max_bytes=8192, timeout_s=5.0, max_redirects=4,
+                                  resolver=_res_pub_then_real, _allow_loopback_for_test=False)
+        got = None
+        try:
+            f_bounce.fetch_raw("http://127.0.0.1:%d/search" % srv_port, enforce_ssrf=True,
+                               allow_origin=("http", "127.0.0.1", srv_port))
+        except WEB.SsrfError as exc:
+            got = exc.code
+        check(S, "allow_origin exemption is hop 0 only: bounce-back to 127.0.0.1 blocked on hop 2",
+              got == "ssrf_blocked" and bounce["admin"] == 0, (got, bounce))
+        check(S, "bounce hops 0 and 1 were actually served", bounce["search"] == 1 and bounce["bounce"] == 1, bounce)
+    finally:
+        WEB._PinnedHTTPConnection.connect = orig_connect
+        srv2.shutdown()
+        srv2.server_close()
+
+    # --- 17d. web_search Ask card wording no longer promises blanket web access
+    cfg_s = WEB.WebExtensionConfig(enabled=True, web_search="searxng", web_search_url="http://127.0.0.1:9/searxng")
+    ws = {t.name: t for t in WEB.build_web_tools(cfg_s, fetcher=WEB.WebFetcher(timeout_s=2.0))}["web_search"]
+    ok_s, info_s = ws.prepare({"query": "hello world"}, C643Ctx("chat-n6-search"))
+    diff_s = info_s.get("diff") if isinstance(info_s, dict) else ""
+    check(S, "web_search Ask diff names web_search and drops the blanket web-access claim",
+          ok_s and "web_search" in diff_s and "Approval grants web access for this chat." not in diff_s
+          and "web_fetch still asks per host" in diff_s, diff_s)
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="bline-agent-web-test-") as work:
         sec_config_hygiene(work)
@@ -1887,6 +2186,8 @@ def main():
         sec_c643_f10b_hard_deny(work)
         sec_c643_f11b_stdio_env(work)
         sec_c643_f14_retry_and_eperm(work)
+        sec_c649_n2_stdio_grandchild(work)
+        sec_c649_n6_shorthand_and_redirects(work)
 
     print("test-agent-web: %d passed, %d failed" % (PASS, FAIL))
     if FAIL:

@@ -571,7 +571,13 @@ class StdioTransport:
         try:
             proc.wait(timeout=1.5)
         except subprocess.TimeoutExpired:
-            self._kill_tree(proc)
+            pass
+        # N2: a stdio wrapper (npx/uvx/launcher) often exits CLEANLY on stdin EOF while leaving
+        # grandchildren alive inside its own process group. Reap the WHOLE group UNCONDITIONALLY
+        # (clean exit OR timeout) BEFORE closing the pipes and joining the reader threads: a
+        # pipe-holding grandchild would otherwise block those joins for its whole lifetime, and a
+        # DEVNULL grandchild would be orphaned the moment close() returned.
+        self._kill_tree(proc)
         for pipe in (proc.stdout, proc.stderr):
             try:
                 if pipe is not None:
@@ -587,28 +593,55 @@ class StdioTransport:
     def _kill_tree(proc):
         try:
             if os.name == "nt":
-                subprocess.run(
-                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5,
-                )
+                if proc.poll() is None:
+                    subprocess.run(
+                        ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5,
+                    )
             else:
-                os.killpg(proc.pid, signal.SIGTERM)
+                # Started with start_new_session=True, so the group id is the leader's pid and it
+                # stays valid even after the leader itself has been reaped.
+                pgid = proc.pid
+                group_alive = True
                 try:
-                    proc.wait(timeout=1.5)
-                except subprocess.TimeoutExpired:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                    try:
-                        proc.wait(timeout=1.5)
-                    except subprocess.TimeoutExpired:
-                        pass
+                    os.killpg(pgid, signal.SIGTERM)
+                except ProcessLookupError:
+                    group_alive = False  # whole group already gone -> no extra delay at all
+                if group_alive:
+                    grace_end = time.monotonic() + 1.0
+                    while time.monotonic() < grace_end:
+                        try:
+                            proc.poll()
+                        except (OSError, ValueError):
+                            pass
+                        try:
+                            os.killpg(pgid, 0)
+                        except ProcessLookupError:
+                            group_alive = False
+                            break
+                        time.sleep(0.05)
+                    if group_alive:
+                        # Stubborn member ignoring SIGTERM: force the whole group down.
+                        try:
+                            os.killpg(pgid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            group_alive = False
+                        else:
+                            hard_end = time.monotonic() + 0.5
+                            while time.monotonic() < hard_end:
+                                try:
+                                    os.killpg(pgid, 0)
+                                except ProcessLookupError:
+                                    break
+                                time.sleep(0.05)
         except (OSError, subprocess.SubprocessError):
             pass
         try:
             if proc.poll() is None:
                 proc.kill()
-                proc.wait(timeout=1.0)
+                proc.wait(timeout=1.5)
         except (OSError, subprocess.SubprocessError):
             pass
 

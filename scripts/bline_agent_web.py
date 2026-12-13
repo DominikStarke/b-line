@@ -665,7 +665,14 @@ def domain_allowed(host, allowed_domains):
 
 
 def _parse_static_ipv4(text):
-    """Parse IPv4 in every shorthand form (1.2.3.4, 127.1, 0x7f.0.0.1, 0177.0.0.1, 2130706433) with ZERO DNS."""
+    """Parse IPv4 in every POSIX/glibc `inet_aton` shorthand form with ZERO DNS.
+
+    Handles the 1-part 32-bit form (`2130706433`), the 2-part form (`a.b` -> 24-bit `b`, e.g.
+    `127.65537`), the 3-part form (`a.b.c` -> 16-bit `c`, e.g. `169.254.43518`), the full 4-part
+    form, and per-component hex (`0x7f`) / octal (`0177`) notation. Returns None when any component
+    exceeds the range inet_aton allows for its position (e.g. `169.254.70000`), so callers can tell
+    "not a literal IP" from "private literal IP".
+    """
     s = str(text or "").strip()
     if not s or not re.fullmatch(r"[0-9a-fA-FxX.]+", s):
         return None
@@ -686,12 +693,18 @@ def _parse_static_ipv4(text):
         if v < 0 or v > 0xFFFFFFFF:
             return None
         vals.append(v)
+    # inet_aton packing: the LAST component owns the remaining bytes (32 / 24 / 16 / 8 bits).
     if len(vals) == 1:
         vals = [(vals[0] >> 24) & 0xFF, (vals[0] >> 16) & 0xFF, (vals[0] >> 8) & 0xFF, vals[0] & 0xFF]
-    else:
-        while len(vals) < 4:
-            vals.insert(-1, 0)
-    if any(v > 0xFF for v in vals):
+    elif len(vals) == 2:
+        if vals[0] > 0xFF or vals[1] > 0xFFFFFF:
+            return None
+        vals = [vals[0], (vals[1] >> 16) & 0xFF, (vals[1] >> 8) & 0xFF, vals[1] & 0xFF]
+    elif len(vals) == 3:
+        if vals[0] > 0xFF or vals[1] > 0xFF or vals[2] > 0xFFFF:
+            return None
+        vals = [vals[0], vals[1], (vals[2] >> 8) & 0xFF, vals[2] & 0xFF]
+    elif any(v > 0xFF for v in vals):
         return None
     try:
         return ipaddress.IPv4Address(bytes(vals))
@@ -944,12 +957,17 @@ class WebFetcher:
         max_bytes=None,
         timeout_s=None,
         cancel=None,
+        redirect_host_check=None,
     ):
         """Fetch raw HTTP(S) bytes safely. Returns dict {status, final_url, content_type, body, headers}.
 
         `allow_origin` (an `(scheme, host, port)` tuple) exempts ONLY hop 0 on that exact admin-configured
         origin from the loopback-blocking SSRF gate (local SearXNG). Every other hop — including ANY
         cross-origin redirect — still runs the full `resolve_allowed()` gate with IP pinning.
+
+        `redirect_host_check` (an optional `host -> bool` callable) vetoes ANY redirect hop whose host
+        is not approved, checked right after URL validation and BEFORE DNS resolution, so an unapproved
+        host gets zero DNS lookups and zero HTTP requests.
         """
         domains = self.allowed_domains if allowed_domains is None else tuple(allowed_domains)
         cap = self.max_bytes if max_bytes is None else int(max_bytes)
@@ -975,8 +993,21 @@ class WebFetcher:
             if orig_origin is None:
                 orig_origin = cur_origin
 
-            # Hop 0 on the admin-configured origin may be loopback; every other hop is fully gated.
-            exempt_origin = allow_origin is not None and cur_origin == allow_origin
+            # Only hop 0 on the admin-configured origin may be loopback; every later hop is fully
+            # gated, so a bounce-back redirect (public host -> 127.0.0.1 again) cannot reuse the
+            # exemption even when its origin tuple matches the admin origin.
+            exempt_origin = hop == 0 and allow_origin is not None and cur_origin == allow_origin
+            # Cross-host redirect approval: refuse BEFORE any DNS lookup or connection to the host.
+            if hop > 0 and redirect_host_check is not None:
+                try:
+                    host_ok = bool(redirect_host_check(u["host"]))
+                except Exception:
+                    host_ok = False
+                if not host_ok:
+                    raise SsrfError(
+                        "redirect_unapproved_host",
+                        "refused cross-host redirect to unapproved host %s" % u["host"],
+                    )
             if enforce_ssrf and not exempt_origin:
                 pinned = resolve_allowed(
                     u["host"],
@@ -1078,9 +1109,10 @@ class WebFetcher:
                     pass
         raise SsrfError("too_many_redirects", "exceeded redirect limit (%d)" % self.max_redirects)
 
-    def fetch_text(self, url, max_output_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS, api_key=None, cancel=None):
+    def fetch_text(self, url, max_output_chars=DEFAULT_MAX_TOOL_OUTPUT_CHARS, api_key=None, cancel=None,
+                   redirect_host_check=None):
         """Fetch an http(s) URL through the SSRF gate and return clean extracted text."""
-        res = self.fetch_raw(url, enforce_ssrf=True, cancel=cancel)
+        res = self.fetch_raw(url, enforce_ssrf=True, cancel=cancel, redirect_host_check=redirect_host_check)
         status = res["status"]
         if status < 200 or status >= 300:
             raise SsrfError("http_error", "HTTP %d fetching %s" % (status, res["final_url"][:200]))
@@ -1828,12 +1860,31 @@ def build_web_tools(
             gate.mark_approved(ctx, scope=gate.scope_for_call("web_fetch", {"url": eff_url}))
             url = eff_url
             cancel = getattr(ctx, "stop_event", None)
+            # Cross-host redirect approval: with no admin allow-list the Ask card promises "THIS host
+            # only in THIS chat", so every redirect hop must be re-checked against the per-host scope
+            # BEFORE any DNS lookup or connection. `mark_approved()` above already covers the initial
+            # host, so same-host redirects and any host approved earlier in this chat still pass.
+            redirect_host_check = None
+            if not config.web_allowed_domains:
+                try:
+                    initial_host = split_and_validate_url(
+                        url if isinstance(url, str) else "", allowed_domains=()
+                    )["host"]
+                except SsrfError:
+                    initial_host = ""
+                if ctx is not None:
+                    def redirect_host_check(host, _gate=gate, _ctx=ctx):
+                        return _gate.is_approved(_ctx, "host:" + str(host or "").strip().lower())
+                else:
+                    def redirect_host_check(host, _initial=initial_host):
+                        return str(host or "").strip().lower() == _initial
             try:
                 res = eff_fetcher.fetch_text(
                     url,
                     max_output_chars=config.max_tool_output_chars,
                     api_key=api_key,
                     cancel=cancel,
+                    redirect_host_check=redirect_host_check,
                 )
             except SsrfError as exc:
                 return tool_result_cls(False, "Error: %s" % exc.message, error_code=exc.code)
@@ -1891,7 +1942,7 @@ def build_web_tools(
                 "workspace": "web",
                 "path": eff_searcher.mode,
                 "summary": "Allow web search for this chat? Query: %s" % q[:160],
-                "diff": "Web search (%s): %s\n(Approval grants web access for this chat.)" % (eff_searcher.mode, q[:260]),
+                "diff": "Web search (%s): %s\n(Approval grants web_search only for this chat; web_fetch still asks per host.)" % (eff_searcher.mode, q[:260]),
                 "_prepared": {"query": q, "max_results": max_r},
             }
 
