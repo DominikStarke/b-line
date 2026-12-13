@@ -1907,6 +1907,27 @@ void test_bline_unify(const std::string &root) {
          "bline: the copy, keyfile, model and comment lines stay byte for byte");
   expect(!is_file(lay + ".tmp"), "bline: the layout is replaced atomically (no .tmp file left behind)");
 
+  // ---- the port-field updater: the router's line, or the one copy's, in the same single atomic write
+  {
+    const std::string pl = home + "/layout-port";
+    write(pl, "# ports\nrouter 8237\nport=8234\ncopy copy1 0 8235 -\ncopy copy2 1 8236 -\n");
+    expect(update_bline_layout_port(pl, {{"port", "8240"}}, true, 8237, 8240), "bline: update_bline_layout_port writes the layout");
+    std::string p1;
+    read_text(pl, p1);
+    expect(has(p1, "router 8240\n") && has(p1, "port=8240\n") && has(p1, "copy copy1 0 8235 -\n") &&
+               has(p1, "copy copy2 1 8236 -\n") && has(p1, "# ports\n") && !has(p1, "router 8237\n"),
+           "bline: with a router only the `router` line moves; every `copy` line stays byte for byte");
+    expect(!is_file(pl + ".tmp"), "bline: the port update is one atomic write (no .tmp file left behind)");
+    expect(update_bline_layout_port(pl, {}, false, 8235, 8250) && read_text(pl, p1) && has(p1, "copy copy1 0 8250 -\n") &&
+               has(p1, "copy copy2 1 8236 -\n") && has(p1, "router 8240\n"),
+           "bline: with one copy the third field of that `copy` line moves and the other copy's does not");
+    expect(update_bline_layout_port(pl, {{"slots", "9"}}, false, 9999, 8260) && read_text(pl, p1) && !has(p1, "8260") &&
+               has(p1, "slots=9\n"),
+           "bline: a port that is not the line's own leaves it alone (a hand-edited layout is never guessed at)");
+    expect(update_bline_layout_port(pl, {}, false, 8250, 0) && read_text(pl, p1) && has(p1, "copy copy1 0 8250 -\n"),
+           "bline: a new port of 0 (cleared) leaves the line as it is");
+  }
+
   // ---- the App in the unified mode: two copies behind a router
   const std::string multi =
       "# a layout with two copies behind a router\n"
@@ -1954,7 +1975,7 @@ void test_bline_unify(const std::string &root) {
          "bline: the Settings title names copies.env and the router (the copy count and port too)");
   expect(!app.dirty(), "bline: nothing is unsaved right after the open");
 
-  // ---- s writes copies.env AND syncs the layout, atomically, with the copy / router / keyfile lines intact
+  // ---- s writes copies.env AND syncs the layout, atomically, with the copy / keyfile lines intact
   app.set_value("XEN_SLOTS", "5");
   app.set_value("XEN_PORT", "8240");
   app.set_value("XEN_PREFILL_CHUNK", "512");
@@ -1963,23 +1984,111 @@ void test_bline_unify(const std::string &root) {
   std::string ce, ly2;
   read_text(home + "/copies.env", ce);
   read_text(home + "/layout", ly2);
-  expect(has(ce, "XEN_SLOTS=5\n") && has(ce, "XEN_PORT=8240\n") && has(ce, "XEN_PREFILL_CHUNK=512\n"),
-         "bline: s writes the changed settings to $BLINE_HOME/copies.env");
+  expect(has(ce, "XEN_SLOTS=5\n") && has(ce, "XEN_PREFILL_CHUNK=512\n") && has(ce, "XEN_SERVED_NAME=bline-multi\n"),
+         "bline: s writes the changed settings to $BLINE_HOME/copies.env (the slots, the prefill chunk, the served name)");
+  expect(!has(ce, "XEN_PORT=") && !has(ce, "XEN_HOST=") && !has(ce, "XEN_MODEL=") && !has(ce, "XEN_DRAFTER_MODEL=") &&
+             !has(ce, "XEN_MODELS_DIR="),
+         "bline: the five layout-owned keys never reach copies.env (start-server.sh sources it over each copy's PORT= / HOST=)");
   expect(has(ce, "# the copies' settings, read by scripts/bline-ctl.sh as SERVE_ENV\n") && has(ce, "XEN_CONTEXT=65536\n") &&
              has(ce, "XEN_NOT_A_SETTING=keep\n"),
          "bline: copies.env keeps its comment, the setting it already had and a line the catalog does not know");
   expect(has(ly2, "slots=5\n") && has(ly2, "port=8240\n") && has(ly2, "served_name=bline-multi\n") && has(ly2, "host=127.0.0.1\n"),
          "bline: s syncs slots, port, served_name and host back to $BLINE_HOME/layout");
-  expect(has(ly2, "copy copy1 0 8235 -\n") && has(ly2, "copy copy2 1 8236 -\n") && has(ly2, "router 8237\n") &&
-             has(ly2, "keyfile=" + keyfile + "\n") && has(ly2, "# a layout with two copies behind a router\n"),
-         "bline: the layout's copy, router, keyfile and comment lines survive the save byte for byte");
+  expect(has(ly2, "router 8240\n") && !has(ly2, "router 8237\n") && has(ly2, "copy copy1 0 8235 -\n") &&
+             has(ly2, "copy copy2 1 8236 -\n") && has(ly2, "keyfile=" + keyfile + "\n") &&
+             has(ly2, "# a layout with two copies behind a router\n"),
+         "bline: s moves the router's own line to the new port and leaves every copy, the keyfile and the comments byte for byte");
   expect(!is_file(home + "/copies.env.tmp") && !is_file(lay + ".tmp") && !app.dirty(),
          "bline: both files are replaced atomically and nothing is left unsaved");
-  {  // the next open reads what was just written
+  {  // the title and the next open both read the new port, straight from the layout
+    app.draw(c);
+    expect(has(screen(c), "router :8240"), "bline: the Settings title follows the new router port");
     App again(cfg);
     expect(again.values().at("XEN_SLOTS") == "5" && again.values().at("XEN_PORT") == "8240" &&
                again.values().at("XEN_PREFILL_CHUNK") == "512",
-           "bline: a second open reads the saved copies.env (its XEN_PORT overrides the layout's, as it does for the copies)");
+           "bline: re-opening reads XEN_PORT=8240 from the layout's `router` line and the rest from copies.env");
+  }
+
+  // ---- a one-copy install, and a copies.env saved before the fix: the port lands on `port=` AND on that one
+  // `copy` line, and the five layout-owned keys are erased from the file that already had them
+  {
+    const std::string sh = t + "/bline-one";
+    mkdir(sh.c_str(), 0755);
+    write(sh + "/layout", "# a one-copy install, as scripts/install.sh writes it\n"
+                          "repo=" + root + "\n"
+                          "scripts=" + root + "/scripts\n"
+                          "model_kind=qwen38\n"
+                          "model=" + model + "\n"
+                          "served_name=bline-one\n"
+                          "keyfile=" + keyfile + "\n"
+                          "host=127.0.0.1\n"
+                          "port=8234\n"
+                          "slots=6\n"
+                          "copy copy1 0 8235 -\n");
+    write(sh + "/copies.env", "# stale: saved before the layout-owned keys were kept out of this file\n"
+                              "XEN_CONTEXT=65536\n"
+                              "XEN_NOT_A_SETTING=keep\n"
+                              "XEN_PORT=9999\n"
+                              "XEN_HOST=0.0.0.0\n"
+                              "XEN_MODEL=/stale/no-such-model\n"
+                              "XEN_DRAFTER_MODEL=/stale/no-such-drafter\n"
+                              "XEN_MODELS_DIR=/stale/models\n");
+    AppConfig scfg = cfg;
+    scfg.bline_home = sh;
+    App one(scfg);
+    expect(one.values().at("XEN_PORT") == "9999" && one.values().at("XEN_HOST") == "0.0.0.0",
+           "bline: a stale copies.env does override the layout today - which is exactly what erasing them on save stops");
+    one.set_value("XEN_PORT", "8250");
+    one.set_value("XEN_MODEL", model);      // the layout's model, back from the stale line
+    one.set_value("XEN_HOST", "127.0.0.1");  // and its listen address
+    one.set_value("XEN_SLOTS", "7");
+    one.handle(ch('s'));
+    std::string sce, sly;
+    read_text(sh + "/copies.env", sce);
+    read_text(sh + "/layout", sly);
+    expect(!has(sce, "XEN_PORT=") && !has(sce, "XEN_HOST=") && !has(sce, "XEN_MODEL=") && !has(sce, "XEN_DRAFTER_MODEL=") &&
+               !has(sce, "XEN_MODELS_DIR="),
+           "bline: the next save erases all five layout-owned keys from a copies.env that already had them");
+    expect(has(sce, "XEN_CONTEXT=65536\n") && has(sce, "XEN_NOT_A_SETTING=keep\n") &&
+               has(sce, "# stale: saved before the layout-owned keys were kept out of this file\n"),
+           "bline: erasing them leaves the file's own comment and settings alone");
+    expect(has(sly, "port=8250\n") && has(sly, "copy copy1 0 8250 -\n") && !has(sly, "copy copy1 0 8235 -\n") &&
+               has(sly, "slots=7\n") && has(sly, "model=" + model + "\n") && has(sly, "host=127.0.0.1\n"),
+           "bline: with one copy and no router, s updates port= and that copy's port field together");
+    App one2(scfg);
+    expect(one2.values().at("XEN_PORT") == "8250", "bline: re-opening the one-copy install reads 8250 from the layout alone");
+  }
+
+  // ---- the first-run popup: a B-Line install already has a layout and a model (copies.env only appears on the
+  // first `bline-ctl.sh start`), so it gets no welcome; the hint stays for a repo mode with no settings file yet
+  {
+    const std::string wh = t + "/bline-fresh";
+    mkdir(wh.c_str(), 0755);
+    write(wh + "/layout", "# a fresh install: install.sh wrote this; copies.env comes with the first start\n"
+                          "repo=" + root + "\n"
+                          "scripts=" + root + "/scripts\n"
+                          "model_kind=qwen38\n"
+                          "model=" + model + "\n"
+                          "host=127.0.0.1\n"
+                          "port=8234\n"
+                          "copy copy1 0 8235 -\n");
+    Canvas wc;
+    wc.resize(120, 36);
+    AppConfig wcfg = cfg;
+    wcfg.live = true;  // the hint is a live-mode thing: it is the first-run popup of a real launch
+    wcfg.bline_home = wh;
+    App wfresh(wcfg);
+    wfresh.draw(wc);
+    expect(!wfresh.popup_open() && !has(screen(wc), "Welcome to xenithium launch"),
+           "bline: a fresh install (a layout, no copies.env yet) gets no first-run popup");
+    AppConfig wcfg2 = cfg;
+    wcfg2.live = true;
+    wcfg2.standalone = true;  // the repo mode, with no server.env of its own: the hint is for exactly that
+    wcfg2.env_path = t + "/no-such-server.env";
+    App wrepo(wcfg2);
+    wrepo.draw(wc);
+    expect(wrepo.popup_open() && has(screen(wc), "Welcome to xenithium launch"),
+           "a repo mode with no settings file still gets the first-run popup (the fix is B-Line only)");
   }
 
   // ---- the Chat tab authenticates with the layout's keyfile, and the key never reaches the screen

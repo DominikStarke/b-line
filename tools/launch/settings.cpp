@@ -4445,18 +4445,20 @@ std::string bline_home_for(const std::string &bline_home, bool live) {
   return join_path(home_dir(), ".local/share/bline");
 }
 
-bool update_bline_layout(const std::string &layout_path, const std::map<std::string, std::string> &updates, std::string *err) {
-  std::string out;
-  read_text(layout_path, out);
+namespace {
+// The `key=value` lines replaced in place in `text` (a line counts when it starts with the key and an `=`),
+// appended when the key is not there yet. Every other line - `copy ...`, `router ...`, `keyfile=`, comments, blank
+// lines - stays byte for byte.
+void apply_layout_keys(std::string &text, const std::map<std::string, std::string> &updates) {
   for (const auto &[k, v] : updates) {
     const std::string line = k + "=" + v;
     bool found = false;
     size_t pos = 0;
-    while (pos <= out.size()) {
-      const size_t nl = out.find('\n', pos);
-      const size_t end = nl == std::string::npos ? out.size() : nl;
-      if (end > pos + k.size() && out.compare(pos, k.size(), k) == 0 && out[pos + k.size()] == '=') {
-        out.replace(pos, end - pos, line);  // the line's own text is replaced, the rest of the file is untouched
+    while (pos <= text.size()) {
+      const size_t nl = text.find('\n', pos);
+      const size_t end = nl == std::string::npos ? text.size() : nl;
+      if (end > pos + k.size() && text.compare(pos, k.size(), k) == 0 && text[pos + k.size()] == '=') {
+        text.replace(pos, end - pos, line);  // the line's own text is replaced, the rest of the file is untouched
         found = true;
         break;
       }
@@ -4464,10 +4466,62 @@ bool update_bline_layout(const std::string &layout_path, const std::map<std::str
       pos = nl + 1;
     }
     if (!found) {
-      if (!out.empty() && out.back() != '\n') out += "\n";
-      out += line + "\n";
+      if (!text.empty() && text.back() != '\n') text += "\n";
+      text += line + "\n";
     }
   }
+}
+// One line's port field rewritten: `router <old>` -> `router <new>`, or the third field of `copy NAME CARDS <old>
+// [RENDER_NODES]` -> `<new>`. The fields are runs of spaces (scripts/bline-ctl.sh reads them with `read -r a b c
+// d`), so only the digits themselves are replaced: the name, the cards, the render nodes, the spacing and the rest
+// of the line stay byte for byte. The line is returned unchanged when it is not one of those, when it has no such
+// field, or when its port is not `want`.
+std::string rewrite_layout_port(const std::string &line, bool router, const std::string &want, const std::string &got) {
+  const std::string head = router ? "router " : "copy ";
+  if (line.size() < head.size() || line.compare(0, head.size(), head) != 0) return line;
+  const int fields = router ? 1 : 3;  // the port is the field after the head: the router's first, the copy's third
+  size_t p = head.size();
+  for (int f = 0; f < fields; ++f) {
+    while (p < line.size() && (line[p] == ' ' || line[p] == '\t')) ++p;
+    const size_t a = p;
+    while (p < line.size() && line[p] != ' ' && line[p] != '\t') ++p;
+    if (p == a) return line;
+    if (f + 1 == fields) return line.compare(a, p - a, want) == 0 ? line.substr(0, a) + got + line.substr(p) : line;
+  }
+  return line;
+}
+// Every line of `text` through rewrite_layout_port, the line endings and the final (missing) newline kept.
+void rewrite_layout_ports(std::string &text, bool router, int old_port, int new_port) {
+  if (old_port <= 0 || new_port <= 0) return;
+  const std::string want = std::to_string(old_port), got = std::to_string(new_port);
+  std::string out, line;
+  size_t pos = 0;
+  while (true) {
+    const size_t nl = text.find('\n', pos);
+    const bool last = nl == std::string::npos;
+    line = text.substr(pos, (last ? text.size() : nl) - pos);
+    out += rewrite_layout_port(line, router, want, got);
+    if (last) break;
+    out += "\n";
+    pos = nl + 1;
+  }
+  text = out;
+}
+}  // namespace
+
+bool update_bline_layout(const std::string &layout_path, const std::map<std::string, std::string> &updates, std::string *err) {
+  std::string out;
+  read_text(layout_path, out);
+  apply_layout_keys(out, updates);
+  return write_text_atomic(layout_path, out, err);
+}
+
+bool update_bline_layout_port(const std::string &layout_path, const std::map<std::string, std::string> &updates, bool router, int old_port,
+                              int new_port, std::string *err) {
+  std::string out;
+  read_text(layout_path, out);
+  apply_layout_keys(out, updates);
+  rewrite_layout_ports(out, router, old_port, new_port);  // the same pass: the file is still written once, atomically
   return write_text_atomic(layout_path, out, err);
 }
 

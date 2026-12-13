@@ -328,6 +328,14 @@ std::string bline_home_for(const std::string &bline_home, bool live);
 // appended when the key is not there yet. Every other line - `copy ...`, `router ...`, `keyfile=`, comments,
 // blank lines - stays byte for byte as it was, and the file is replaced atomically. false + *err on failure.
 bool update_bline_layout(const std::string &layout_path, const std::map<std::string, std::string> &updates, std::string *err = nullptr);
+// The same single read + atomic write as update_bline_layout, plus the port field of the layout's own line, so a
+// saved XEN_PORT never leaves `scripts/bline-ctl.sh` reading a stale one: `router <old>` -> `router <new>` when
+// `router` is true (a multi-copy install: every `copy ...` line is then left byte for byte, each copy has its own
+// port), else the third field of the single `copy NAME CARDS <old> [RENDER_NODES]` line -> `<new>`, with the name,
+// the cards and the render nodes kept. Nothing is touched when old_port or new_port is <= 0, when no line matches,
+// or when the line's port is not `old_port` (a hand-edited layout is never guessed at).
+bool update_bline_layout_port(const std::string &layout_path, const std::map<std::string, std::string> &updates, bool router,
+                              int old_port, int new_port, std::string *err = nullptr);
 // The values a save syncs back to the layout (the keys the layout owns): model, drafter, served_name, host, port,
 // slots, from the launcher's current settings.
 std::map<std::string, std::string> bline_layout_updates(const Values &vals);

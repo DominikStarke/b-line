@@ -3,7 +3,8 @@
 # Copyright 2026 nxtlvltech. B-Line, built on Niluthon's Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 # Host test for the TUI-unify shell side: bline-ctl.sh launch --dry-run, bline-ctl.sh status --watch (bounded by
 # BLINE_WATCH_COUNT), the usage line, and scripts/launch.sh appending --bline-home for a B-Line install (suppressed
-# by --env and --standalone). Everything runs inside one mktemp folder, removed on exit; the real
+# by --env, --standalone and a --bline-home of the caller's own). Everything runs inside one mktemp folder, removed
+# on exit; the real
 # ~/.local/share/bline is never touched. No build (the launcher is a stub that prints its arguments), no GPU, no
 # network, no sudo.   tests/install/test-tui-unify.sh
 set -euo pipefail
@@ -64,6 +65,17 @@ chk "launch.sh with --env does not append --bline-home" test "$OUT" = "$EXP"
 OUT=$(BLINE_HOME="$W/lhome" "$W/lrepo/scripts/launch.sh" --standalone --check 2>&1) && rc=0 || rc=$?
 EXP=$(printf '%s\n' --standalone --check)
 chk "launch.sh with --standalone does not append --bline-home" test "$OUT" = "$EXP"
+# 5. a --bline-home of the caller's own is never followed by a second one (the launcher takes the first it sees)
+OUT=$(BLINE_HOME="$W/lhome" "$W/lrepo/scripts/launch.sh" --bline-home "$W/myhome" --check 2>&1) && rc=0 || rc=$?
+EXP=$(printf '%s\n' --bline-home "$W/myhome" --check)
+chk "launch.sh with the caller's --bline-home DIR does not append a second --bline-home" test "$OUT" = "$EXP"
+OUT=$(BLINE_HOME="$W/lhome" "$W/lrepo/scripts/launch.sh" --bline-home="$W/myhome2" --check 2>&1) && rc=0 || rc=$?
+EXP=$(printf '%s\n' --bline-home="$W/myhome2" --check)
+chk "launch.sh with the caller's --bline-home=DIR does not append a second --bline-home" test "$OUT" = "$EXP"
+OUT=$(BLINE_HOME="$W/lhome" "$W/lrepo/scripts/launch.sh" --env "$W/lhome/server.env" --bline-home "$W/myhome3" --check 2>&1) && rc=0 || rc=$?
+EXP=$(printf '%s\n' --env "$W/lhome/server.env" --bline-home "$W/myhome3" --check)
+chk "launch.sh with --env and the caller's --bline-home appends nothing" test "$OUT" = "$EXP"
+chk "the caller's --bline-home appears exactly once" bash -c 'test "$(grep -c -e "^--bline-home$" -e "^--bline-home=" <<<"$1")" = 1' _ "$OUT"
 
 echo
 if [ "$fail" = 0 ]; then echo "test-tui-unify: all $pass checks passed"; exit 0; fi

@@ -779,7 +779,10 @@ struct App::Impl {
     if (cfg.experts_dir.empty()) cfg.experts_dir = join_path(cfg.root, ".cache/experts");
     if (cfg.model_envs_dir.empty()) cfg.model_envs_dir = join_path(cfg.root, "models");
     resolve_bline_mode();
-    welcome = cfg.live && !is_file(bline_mode ? bline.copies_env_path : cfg.env_path);
+    // The first-run hint is about a settings file the user has never saved: server.env / the model's own file. A
+    // B-Line install already has one (install.sh wrote the layout and the model, and copies.env only appears on the
+    // first `bline-ctl.sh start`), so the popup would fire on every fresh B-Line install and say nothing true.
+    welcome = !bline_mode && cfg.live && !is_file(cfg.env_path);
     cat = load_catalog(cfg.root);
     defs = defaults_of(cat);
     if (bline_mode) open_bline();
@@ -1877,7 +1880,8 @@ struct App::Impl {
   // The unified mode's save: copies.env (comments, blank lines and unknown lines stay as written; a setting at its
   // default is dropped, as in every other settings file here) and then $BLINE_HOME/layout, whose `model=`,
   // `drafter=`, `served_name=`, `host=`, `port=` and `slots=` lines scripts/bline-ctl.sh reads. Its `copy ...`,
-  // `router ...`, `keyfile=` lines and every comment stay byte for byte (update_bline_layout).
+  // `router ...`, `keyfile=` lines and every comment stay byte for byte (update_bline_layout_port), except the port
+  // field of the one line that owns the API port: `router <port>` with a router, the single copy's otherwise.
   bool save_bline() {
     std::string text;
     read_text(bline.copies_env_path, text);
@@ -1887,9 +1891,20 @@ struct App::Impl {
                                       "# the defaults are listed. The model, the drafter, the served name, the listen address,\n"
                                       "# the port and the slots live in $BLINE_HOME/layout, which the launcher syncs on save.\n"
                                     : text);
+    // The five keys that belong to the layout and nowhere else. scripts/bline-ctl.sh runs each copy with
+    // PORT=<the copy's port> HOST=<copy_host> in its environment and SERVE_ENV=<home>/copies.env, and
+    // scripts/start-server.sh *sources* that file, so an XEN_PORT / XEN_HOST line here would overwrite both for
+    // every copy: a multi-copy install would collapse onto the router's port and a loopback-only backend would be
+    // published on the router's address, and XEN_MODEL / XEN_DRAFTER_MODEL would shadow the layout's model= and
+    // drafter=. Erased from the values that are applied AND from the file's own lines, so a copies.env saved
+    // before this fix loses them on the next save. XEN_SLOTS and XEN_SERVED_NAME stay (serve-1card.sh,
+    // serve-2card.sh and bline-ctl.sh all read them) and are synced to the layout as well.
+    static const char *const k_layout_owned[] = {"XEN_MODEL", "XEN_DRAFTER_MODEL", "XEN_HOST", "XEN_PORT", "XEN_MODELS_DIR"};
     Values part = vals;
-    part.erase("XEN_MODEL");     // the layout's model= line owns it (bline-ctl.sh passes it as MODEL=)
-    part.erase("XEN_MODELS_DIR");  // the launcher's own setting: the server never reads it
+    for (const char *k : k_layout_owned) {
+      part.erase(k);
+      f.erase(k);
+    }
     f.apply(part, defs, cat, false);
     std::string err;
     if (!write_text_atomic(bline.copies_env_path, f.text(), &err)) {
@@ -1916,7 +1931,14 @@ struct App::Impl {
       if (it->second.empty() && !has_key(lt, it->first)) it = up.erase(it);
       else ++it;
     }
-    if (!update_bline_layout(bline.layout_path, up, &err)) {
+    // The port field of the layout's own line, in that same single atomic write: `router <old>` -> `router <new>`
+    // with a router (bline-ctl.sh binds the router on it and bline_api_port() reads it first), else the one copy's
+    // port field, so start_copy binds what the TUI shows. A multi-copy install keeps one port per copy: its
+    // `copy ...` lines are then left byte for byte.
+    const int new_port = std::atoi(val("XEN_PORT").c_str());
+    const bool router_line = bline.router_port > 0;
+    const int old_port = router_line ? bline.router_port : (bline.copies.size() == 1 ? bline.copies[0].port : 0);
+    if (!update_bline_layout_port(bline.layout_path, up, router_line, old_port, new_port, &err)) {
       say(err, th::err, 6);
       return false;
     }
@@ -1924,8 +1946,12 @@ struct App::Impl {
     bline.drafter = val("XEN_DRAFTER_MODEL");
     bline.served_name = val("XEN_SERVED_NAME");
     bline.host = val("XEN_HOST");
-    bline.port = std::atoi(val("XEN_PORT").c_str());
+    bline.port = new_port;
     bline.slots = std::atoi(val("XEN_SLOTS").c_str());
+    if (new_port > 0) {  // what bline-ctl.sh binds on its next start: the router's line, or the one copy's
+      if (router_line) bline.router_port = new_port;
+      else if (bline.copies.size() == 1) bline.copies[0].port = new_port;
+    }
     const int n = dirty_count();
     saved = vals;
     say("saved to " + tilde(bline.copies_env_path) + "; layout synced" + (n ? " (" + std::to_string(n) + " changed)" : ""), th::ok);

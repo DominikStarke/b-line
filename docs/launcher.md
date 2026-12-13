@@ -283,7 +283,8 @@ files, so the TUI and the supervisor never disagree about the model, the port or
 
     scripts/bline-ctl.sh launch              # the launcher against this install (passes --root and --bline-home)
     scripts/bline-ctl.sh launch --dry-run    # the command it would run, printed; works without a build
-    scripts/launch.sh                        # adds --bline-home "$BLINE_HOME" by itself when the layout is there
+    scripts/launch.sh                        # adds --bline-home "$BLINE_HOME" when the layout is there and the
+                                             # caller passed no --env, --standalone or --bline-home of its own
     xenithium-launch --bline-home DIR        # any other B-Line home
     xenithium-launch --standalone            # never the unified mode: always server.env / profiles
 
@@ -296,12 +297,30 @@ It is off with `--standalone`, with an explicit `--env`, and in a test that name
   `XEN_PORT` = the router's port when there is one, else `port=`, else the first copy's, else 8000, and
   `XEN_SLOTS=slots`), then `$BLINE_HOME/copies.env` over that. The Settings frame's title names the file and
   the install (`bline copies.env (router :8237)`, or `(2 copies, :8235)`).
+- **The layout's own five keys never live in `copies.env`**: `XEN_MODEL`, `XEN_DRAFTER_MODEL`, `XEN_HOST`,
+  `XEN_PORT` and `XEN_MODELS_DIR` belong to `$BLINE_HOME/layout` alone. `scripts/bline-ctl.sh` starts every copy
+  with `PORT=<that copy's port>` and `HOST=<copy_host>` in its environment and `SERVE_ENV=<home>/copies.env`, and
+  `scripts/start-server.sh` *sources* that file - so an `XEN_PORT` / `XEN_HOST` line there would overwrite both for
+  every copy (a multi-copy install collapsing onto the router's port, a loopback-only backend published on the
+  router's address), and `XEN_MODEL` / `XEN_DRAFTER_MODEL` would shadow the layout's `model=` / `drafter=`. A save
+  drops all five from the values it writes **and** erases them from a `copies.env` that already has them, so one
+  written before this fix is corrected on its next save. `XEN_SLOTS` and `XEN_SERVED_NAME` do stay in `copies.env`
+  (`serve-1card.sh`, `serve-2card.sh` and `bline-ctl.sh` all read them) and are synced to the layout too.
 - `s` writes `$BLINE_HOME/copies.env` atomically - its comments, blank lines and lines the catalog does not
   know stay as written, and a setting at its default is dropped, as in every other settings file here - and then
   syncs the layout's own keys (`model`, `drafter`, `served_name`, `host`, `port`, `slots`) back to
-  `$BLINE_HOME/layout`. The layout's `copy ...`, `router ...`, `keyfile=` lines and every comment stay byte for
-  byte, so `scripts/bline-ctl.sh` keeps reading the same install it was given. A key the layout does not have
-  and an empty value is left out (writing `host=` would blank the script's own fallback).
+  `$BLINE_HOME/layout`, in that same single atomic write. With `port=` it also moves the port field of the one
+  line that owns the API port, so the TUI and `scripts/bline-ctl.sh` cannot disagree about it: with a router,
+  `router <old>` becomes `router <new>` and every `copy ...` line is left byte for byte (each copy keeps its own
+  port); with one copy and no router, that single `copy NAME CARDS <port> [RENDER_NODES]` line takes the new port
+  with its name, cards and render nodes kept. Every other line - the other `copy ...` lines, `router ...`,
+  `keyfile=`, comments - stays byte for byte, so `scripts/bline-ctl.sh` keeps reading the same install it was
+  given. A port field that is not the line's own number is never rewritten (a hand-edited layout is not guessed
+  at). A key the layout does not have and an empty value is left out (writing `host=` would blank the script's own
+  fallback).
+- the first-run hint stays out of this mode: `install.sh` has already written the layout and picked the model,
+  and `copies.env` only appears on the first `scripts/bline-ctl.sh start`, so a "no settings file yet" popup
+  would fire on every fresh B-Line install and say nothing true.
 - `r` runs `scripts/bline-ctl.sh start` with `BLINE_HOME` set, and `x` runs `scripts/bline-ctl.sh stop`: the
   supervisor owns the copies and restarts any that dies, so the launcher never spawns a server behind its back.
   The pre-launch check lists the supervisor script, the layout, the API key file and the API port instead of the
