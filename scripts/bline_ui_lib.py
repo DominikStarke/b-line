@@ -704,7 +704,11 @@ def build_status_payload(mode, api_base, key_file_path, copies, waiting,
             "generation_tokens_total": _as_int(m.get(GENERATION_METRIC)),
             "rss_gib": rss / (1024.0 ** 3) if rss is not None else None,
         })
-    gpus = read_gpu_hwmon(sysfs_root, tracker=tracker) if sysfs_root else []
+    # c643 F4: GET /ui/api/status is polled every 2 s by the Status tab, so it must not wake a card that
+    # is asleep in PCIe D3. skip_suspended=True decides from power/runtime_status alone (zero-wake) and
+    # reports the suspended card with the same seven keys, temp/power/fan None -- exactly what the
+    # Metrics tab's GpuLive reader has done since c636. An active card's readings are unchanged.
+    gpus = read_gpu_hwmon(sysfs_root, tracker=tracker, skip_suspended=True) if sysfs_root else []
     return {
         "schema_version": 1,
         "mode": mode,

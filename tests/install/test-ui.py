@@ -52,7 +52,7 @@ AGENT_JS = os.path.join(UI_DIR, "agent.js")
 AGENT_WEB_JS = os.path.join(UI_DIR, "agent-web.js")
 CHAT_JS = os.path.join(UI_DIR, "chat.js")
 KEY = "bline-testkey-0123456789"          # fake constant, never a real key
-SECTIONS = ["lib", "chat", "router", "single", "backend", "auditor", "bench", "metrics", "latency", "ux", "itlres"]
+SECTIONS = ["lib", "chat", "router", "single", "backend", "auditor", "bench", "metrics", "latency", "ux", "itlres", "c643"]
 
 _spec = importlib.util.spec_from_file_location("bline_ui_lib", os.path.join(SCRIPTS, "bline_ui_lib.py"))
 LIB = importlib.util.module_from_spec(_spec)
@@ -2510,6 +2510,696 @@ def sec_c636(work):
           dv2.read(10.0) == base and dv2.read(31.0).get("0000:af:00.0") == 1024 ** 3, dv2.read(31.0))
 
 
+C643_TOKENS_HYPHEN = ["bline-0123456789abcdef0123456789abcdef", "sk-proj-abcdef1234567890",
+                      "sk-ant-api03-abcdef1234567890"]
+C643_TOKENS_ALL = C643_TOKENS_HYPHEN + ["bline_abcdef1234567890", "sk_abcdef1234567890",
+                                        "ghp_abcdef1234567890", "hf_abcdef1234567890"]
+
+
+def c643_paths_under(opens, root, devs, n, rel, waking_only=False):
+    """Opened paths that live under card n's <rel>/ (the lib may reach the card through the class/drm
+    symlink or through the pci target -- both are the same card). waking_only keeps just the D3-waking
+    registers (power1_cap, fan1_input, temp*_input, energy*_input)."""
+    bases = (os.path.join(root, "class", "drm", "card%d" % n, "device"), devs[n])
+    out = []
+    for p in opens:
+        if not any(str(p).startswith(os.path.join(b, rel, "")) for b in bases):
+            continue
+        if not waking_only:
+            out.append(p)
+        elif (str(p).endswith("power1_cap") or str(p).endswith("fan1_input")
+              or re.search(r"/temp\d+_input$", str(p)) or re.search(r"/energy\d+_input$", str(p))):
+            out.append(p)
+    return out
+
+
+def sec_c643(work):
+    """c643-t5-ui-chat: F4 (GET /ui/api/status must not wake a PCIe D3 card), F11a (hyphenated bline-/sk-
+    export redaction), F12b (chat_id on the agent turn), F13b (skills_used persisted and re-rendered),
+    F20 (dynamic composer capability badge). Python half here; the JS half runs in node below."""
+    S = "c643"
+    HW = "hwmon/hwmon0"
+
+    # ---------------- F4 (Python): build_status_payload must not wake a D3-suspended card ----------
+    root = os.path.join(work, "c643-f4")
+    devs = c636_tree(root, [(0, "0000:03:00.0"), (1, "0000:83:00.0")], suspended=(1,))
+    tr = LIB.MetricsTracker()
+
+    # poll 1 builds the static layout, poll 2 feeds the power tracker, poll 3 is the steady-state 2 s
+    # poll that the Status tab actually repeats -- and the one that is spied.
+    LIB.build_status_payload("single", "http://x/v1", None, [], 0, tracker=tr, sysfs_root=root)
+    put(os.path.join(devs[0], HW, "energy1_input"), 1000000 + 400_000_000)
+    p2 = LIB.build_status_payload("single", "http://x/v1", None, [], 0, tracker=tr, sysfs_root=root)
+    g2 = {g["card"]: g for g in p2["gpus"]}
+    check(S, "F4: the active card's power_w becomes a live number once the tracker has two samples "
+          "(the tracker path is not skipped for active cards)",
+          isinstance(g2[0]["power_w"], (int, float)) and g2[0]["power_w"] is not None, g2[0])
+
+    payload, opens = open_spy(LIB.build_status_payload, "single", "http://x/v1", None, [], 0,
+                              tracker=tr, sysfs_root=root)
+    g = {x["card"]: x for x in payload["gpus"]}
+    suspended_hw = c643_paths_under(opens, root, devs, 1, "hwmon")
+    check(S, "F4: on the steady-state /ui/api/status poll ZERO files under the suspended card's hwmon/ are opened",
+          not suspended_hw, suspended_hw[:6])
+    check(S, "F4: the suspended card still reports the same 7 keys with temp_pkg_c / power_w / fan_rpm None",
+          sorted(g[1]) == sorted(KEYS7) and g[1]["temp_pkg_c"] is None and g[1]["power_w"] is None
+          and g[1]["fan_rpm"] is None and g[1]["cap_w"] is None, g[1])
+    check(S, "F4: cap_w is None too -- the power1_cap register of a card asleep since boot is never read "
+          "(c636 keeps the last known cap only once one has been seen)", g[1]["cap_w"] is None, g[1])
+    check(S, "F4: the active card keeps its real readings on that same poll (60.001 C, 60.002 C, 275 W, fan 1234)",
+          g[0]["temp_pkg_c"] == 60.001 and g[0]["temp_vram_c"] == 60.002
+          and g[0]["cap_w"] == 275.0 and g[0]["fan_rpm"] == 1234, g[0])
+    check(S, "F4: the spy is not blind -- the active card's hwmon/ files ARE opened on that same poll",
+          bool(c643_paths_under(opens, root, devs, 0, "hwmon")), c643_paths_under(opens, root, devs, 0, "hwmon")[:6])
+
+    root_cold = os.path.join(work, "c643-f4-cold")
+    devs_c = c636_tree(root_cold, [(0, "0000:03:00.0"), (1, "0000:83:00.0")], suspended=(1,))
+    _, opens_c = open_spy(LIB.build_status_payload, "single", "http://x/v1", None, [], 0,
+                          tracker=LIB.MetricsTracker(), sysfs_root=root_cold)
+    cold_wake = c643_paths_under(opens_c, root_cold, devs_c, 1, "hwmon", waking_only=True)
+    check(S, "F4: not even the plan-building poll opens a D3-waking register (power1_cap, fan1_input, "
+          "temp*_input, energy*_input) of the suspended card", not cold_wake, cold_wake[:6])
+    check(S, "F4: build_status_payload source really passes skip_suspended=True to read_gpu_hwmon",
+          "read_gpu_hwmon(sysfs_root, tracker=tracker, skip_suspended=True)" in open(
+              os.path.join(SCRIPTS, "bline_ui_lib.py"), encoding="utf-8").read())
+
+    # ---------------- F11a (Python): hyphenated bline- / sk- tokens are scrubbed -------------------
+    leaked = [t for t in C643_TOKENS_ALL if t in CHAT_STORE.redact_text("key = " + t + " end", strip_paths=True)]
+    check(S, "F11a: bline_chat_store.redact_text(strip_paths=True) scrubs hyphenated AND underscored "
+          "bline-/sk-/ghp_/gho_/hf_ tokens", not leaked, leaked)
+    doc = {"messages": [{"role": "assistant", "content": " ".join(C643_TOKENS_ALL), "created_at": 1.0}]}
+    exp = CHAT_STORE.sanitize_chat_for_export(doc, api_key=KEY)
+    leaked_exp = [t for t in C643_TOKENS_ALL if t in exp["messages"][0]["content"]]
+    check(S, "F11a: sanitize_chat_for_export() scrubs every one of those tokens out of the exported content",
+          not leaked_exp and "(redacted)" in exp["messages"][0]["content"], leaked_exp)
+    untouched = "the token bline and the word sk- alone are not secrets"
+    check(S, "F11a: bare prefixes with no separator are left alone (no over-redaction)",
+          CHAT_STORE.redact_text(untouched, strip_paths=True) == untouched,
+          CHAT_STORE.redact_text(untouched, strip_paths=True))
+
+    # ---------------- F13b (Python): the store already round-trips skills_used ---------------------
+    store = CHAT_STORE.ChatStore(os.path.join(work, "c643-home"), api_key=KEY)
+    made = store.create_chat({"id": "c643-1", "title": "skills", "messages": [
+        {"role": "user", "content": "run the demo skill", "created_at": 1.0},
+        {"role": "assistant", "content": "done", "created_at": 2.0, "skills_used": ["demo-skill", "other"]}
+    ]})
+    back = store.get_chat("c643-1")
+    check(S, "F13b: bline_chat_store round-trips skills_used on an assistant message (slugs preserved, in order)",
+          back["messages"][1].get("skills_used") == ["demo-skill", "other"], back["messages"][1])
+    user_back = store.get_chat("c643-1")["messages"][0]
+    check(S, "F13b: skills_used is an assistant-only field (a user message never grows one)",
+          "skills_used" not in user_back, user_back)
+
+    # ---------------- the JS half ------------------------------------------------------------------
+    import shutil
+    if shutil.which("node") is None:
+        print("SKIP  c643  JS checks in node (node is not installed here)")
+        return
+    for asset in (APP_JS, CHAT_JS, AGENT_JS):
+        r = subprocess.run(["node", "--check", asset], capture_output=True, text=True, timeout=10)
+        check(S, "node --check %s" % os.path.basename(asset), r.returncode == 0, r.stderr[-200:])
+
+    # (1) app.js: the 2 s /ui/api/status poll only runs while the Status tab is the active tab.
+    poll_harness = r"""
+const fs = require("fs");
+const realSetTimeout = setTimeout;
+const appCode = fs.readFileSync(process.argv[2], "utf8");
+
+class N {
+  constructor(tag) {
+    this.tagName = String(tag || "").toUpperCase();
+    this.children = []; this.attrs = {}; this.listeners = {}; this.style = {};
+    this.className = ""; this.value = ""; this.checked = false; this.disabled = false;
+    this.parentNode = null; this._text = "";
+  }
+  get firstChild() { return this.children[0] || null; }
+  get textContent() { return this.children.length ? this.children.map(c => c.textContent).join("") : this._text; }
+  set textContent(v) { this.children = []; this._text = String(v == null ? "" : v); }
+  appendChild(c) { if (c.parentNode) c.parentNode.removeChild(c); c.parentNode = this; this.children.push(c); return c; }
+  removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) { this.children.splice(i, 1); c.parentNode = null; } return c; }
+  setAttribute(k, v) { this.attrs[k] = String(v); if (k === "value") this.value = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  removeAttribute(k) { delete this.attrs[k]; }
+  hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }
+  addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
+  dispatch(ev, obj) { for (const fn of (this.listeners[ev] || [])) fn(Object.assign({ currentTarget: this, target: this, preventDefault() {}, stopPropagation() {} }, obj)); }
+  click() { this.dispatch("click", {}); }
+}
+
+const IDS = ["health-dot", "health-text", "theme-toggle", "lock-btn", "auth-gate", "key-input", "connect-btn",
+  "gate-msg", "copy-key-cmd", "app", "tab-chat", "tab-status", "tab-metrics", "tab-setup", "tab-models", "tab-bench",
+  "panel-chat", "panel-status", "panel-metrics", "panel-setup", "panel-models", "panel-bench", "summary-cards",
+  "status-msg", "copy-cards", "gpu-cards", "setup-meta", "setup-snippets", "hw-banner", "model-pills", "models-msg",
+  "model-grid", "models-refresh", "models-stamp", "model-list-wrap", "bench-start", "bench-stop", "bench-refresh",
+  "bench-msg", "bench-log", "bench-results", "mx-view-live", "mx-view-hour", "mx-dl-csv", "mx-dl-json", "mx-tiles",
+  "mx-msg", "mx-charts", "mx-cards", "chat-log", "prompt-input", "send-btn", "stop-btn", "model-select",
+  "effort-select", "chat-msg", "enter-send-chk", "composer-hint", "attach-preview", "img-lightbox", "lightbox-img",
+  "lightbox-caption", "lightbox-close", "agent-composer-slot"];
+const elems = {};
+for (const id of IDS) {
+  const tag = id.endsWith("-select") ? "SELECT" : (id.endsWith("-chk") || id.endsWith("-input") ? "INPUT" : "DIV");
+  elems[id] = new N(tag);
+  elems[id].id = id;
+}
+
+function makeStorage() {
+  const map = new Map();
+  return { getItem(k) { return map.has(k) ? map.get(k) : null; }, setItem(k, v) { map.set(String(k), String(v)); },
+           removeItem(k) { map.delete(String(k)); } };
+}
+
+let statusCalls = 0;
+let healthCalls = 0;
+function fetch(url, opts) {
+  if (url === "/ui/api/status") {
+    statusCalls += 1;
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({
+      schema_version: 1, mode: "single", credit: "B-Line", api_base_url: "http://127.0.0.1:8000/v1",
+      key_file_path: "/home/u/.local/share/bline/api-key", waiting: 0, total_decode_tps: 0, copies: [], gpus: [] }) });
+  }
+  if (url === "/health") { healthCalls += 1; return Promise.resolve({ ok: true, status: 200 }); }
+  if (url === "/v1/models") {
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ data: [
+      { id: "qwen4-35b-a3b", owned_by: "xenithium", max_model_len: 262144,
+        architecture: { input_modalities: ["text"] } }] }) });
+  }
+  if (url === "/ui/api/models") {
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({
+      hardware: { cards: [], ram_available_gib: 64, ram_total_gib: 64, disk_free_gib: 200 }, models: [] }) });
+  }
+  return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+}
+
+const docListeners = {};
+const winListeners = {};
+const document = {
+  readyState: "complete", hidden: false,
+  documentElement: new N("HTML"), body: new N("BODY"),
+  getElementById: (id) => elems[id] || null,
+  createElement: (t) => new N(t), createElementNS: (ns, t) => new N(t),
+  createTextNode: (t) => { const n = new N("#TEXT"); n._text = String(t); return n; },
+  createDocumentFragment: () => new N("#FRAG"),
+  addEventListener: (ev, fn) => { (docListeners[ev] = docListeners[ev] || []).push(fn); }
+};
+const window = { document, addEventListener: (ev, fn) => { (winListeners[ev] = winListeners[ev] || []).push(fn); },
+  matchMedia: () => ({ matches: false }), fetch: (u, o) => fetch(u, o), BLine: null, BLineCore: null };
+global.window = window; global.document = document;
+global.localStorage = makeStorage(); global.sessionStorage = makeStorage();
+global.performance = { now: () => 1000 };
+global.fetch = fetch; global.navigator = {};
+global.AbortController = class { constructor() { this.signal = {}; } abort() {} };
+global.Blob = class { constructor(p, o) { this.parts = p; this.type = (o && o.type) || ""; } };
+global.URL = { createObjectURL: () => "blob:fake", revokeObjectURL: () => {} };
+
+let tSeq = 0;
+const pending = new Map();
+const timerErrs = [];
+global.setTimeout = (fn, ms) => { const id = ++tSeq; pending.set(id, { fn, ms: Number(ms) || 0 }); return id; };
+global.clearTimeout = (id) => { pending.delete(id); };
+global.setInterval = () => 0;
+
+eval(appCode);
+
+const settle = (ms) => new Promise(r => realSetTimeout(r, ms));
+async function flush(rounds) {
+  for (let i = 0; i < rounds; i++) {
+    const due = Array.from(pending.entries());
+    pending.clear();
+    for (const [, t] of due) { try { t.fn(); } catch (e) { timerErrs.push(String(e)); } }
+    await settle(5);
+  }
+}
+function fireVisibility() { for (const fn of (docListeners.visibilitychange || [])) fn({}); }
+
+(async function run() {
+  const out = { pendingTimers: pending.size };
+  const B = window.BLine;
+  await B.verifyAndUnlock("fake-key-123");
+  await settle(30);
+  out.unlock_status_calls = statusCalls;
+  out.unlock_started_a_poll = pending.size > 0;
+
+  let mark = statusCalls;
+  B.selectTab("chat");
+  await flush(4);
+  out.chat_tab_status_calls = statusCalls - mark;
+
+  mark = statusCalls;
+  B.selectTab("status");
+  await flush(4);
+  out.status_tab_status_calls = statusCalls - mark;
+
+  mark = statusCalls;
+  B.selectTab("metrics");
+  await flush(4);
+  out.metrics_tab_status_calls = statusCalls - mark;
+
+  document.hidden = true; fireVisibility();
+  mark = statusCalls;
+  await flush(4);
+  out.hidden_status_calls = statusCalls - mark;
+
+  document.hidden = false; fireVisibility();
+  mark = statusCalls;
+  await flush(4);
+  out.return_while_on_metrics_status_calls = statusCalls - mark;
+
+  mark = statusCalls;
+  B.selectTab("setup");
+  await flush(4);
+  out.setup_tab_status_calls = statusCalls - mark;
+
+  mark = statusCalls;
+  B.selectTab("status");
+  await flush(4);
+  out.status_again_status_calls = statusCalls - mark;
+
+  document.hidden = true; fireVisibility();
+  document.hidden = false; fireVisibility();
+  mark = statusCalls;
+  await flush(4);
+  out.visible_while_on_status_status_calls = statusCalls - mark;
+  out.pending_after = pending.size;
+
+  out.timer_errs = timerErrs;
+  out.health_calls = healthCalls;
+  console.log(JSON.stringify(out));
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+    ph = os.path.join(work, "c643_poll_harness.js")
+    open(ph, "w", encoding="utf-8").write(poll_harness)
+    r = subprocess.run(["node", ph, APP_JS], capture_output=True, text=True, timeout=40)
+    check(S, "c643 F4: the app.js polling harness ran cleanly", r.returncode == 0, r.stderr[-400:])
+    if r.returncode == 0:
+        d = json.loads(r.stdout)
+        check(S, "F4: unlock still fires the one-shot /ui/api/status and arms the 2 s poll",
+              d["unlock_status_calls"] >= 1 and d["unlock_started_a_poll"] is True, d)
+        check(S, "F4: no /ui/api/status poll runs while the Chat tab is active",
+              d["chat_tab_status_calls"] == 0, d)
+        check(S, "F4: the 2 s /ui/api/status poll DOES run while the Status tab is active",
+              d["status_tab_status_calls"] >= 1, d)
+        check(S, "F4: no /ui/api/status poll runs while the Metrics tab is active",
+              d["metrics_tab_status_calls"] == 0, d)
+        check(S, "F4: a hidden page runs no /ui/api/status poll",
+              d["hidden_status_calls"] == 0, d)
+        check(S, "F4: returning to the browser restarts status polling ONLY when Status is the active tab "
+              "(here Metrics is active, so zero)", d["return_while_on_metrics_status_calls"] == 0, d)
+        check(S, "F4: switching to Setup keeps its one-shot /ui/api/status and starts no 2 s poll "
+              "(exactly one more call)", d["setup_tab_status_calls"] == 1, d)
+        check(S, "F4: switching back to Status polls again", d["status_again_status_calls"] >= 1, d)
+        check(S, "F4: unhiding while Status is active restarts the poll",
+              d["visible_while_on_status_status_calls"] >= 1, d)
+        check(S, "F4: the 10 s /health header check is untouched by the tab gating",
+              d["health_calls"] >= 1 and not d["timer_errs"], (d["health_calls"], d["timer_errs"]))
+
+    app_src = open(APP_JS, encoding="utf-8").read()
+    check(S, "F4: app.js still keeps the 10 s /health interval and the one-shot checkStatusOnce on unlock",
+          "setInterval(function () { if (!document.hidden) { checkHealth(); } }, 10000)" in app_src
+          and app_src.count("checkStatusOnce();") >= 2)
+
+    # (2) chat.js + agent.js + agent-web.js: F11a JS, F12b chat_id, F13b skills_used, F20 badge.
+    ui_harness = r"""
+const fs = require("fs");
+const realSetTimeout = setTimeout;
+const appCode = fs.readFileSync(process.argv[2], "utf8");
+const chatCode = fs.readFileSync(process.argv[3], "utf8");
+const agentCode = fs.readFileSync(process.argv[4], "utf8");
+const agentWebCode = fs.readFileSync(process.argv[5], "utf8");
+
+class N {
+  constructor(tag) {
+    this.tagName = String(tag || "").toUpperCase();
+    this.children = []; this.attrs = {}; this.listeners = {}; this.style = {};
+    this.className = ""; this.value = ""; this.checked = false; this.disabled = false;
+    this.parentNode = null; this._text = ""; this.id = "";
+  }
+  get firstChild() { return this.children[0] || null; }
+  get nextSibling() {
+    if (!this.parentNode) return null;
+    const i = this.parentNode.children.indexOf(this);
+    return i >= 0 && i + 1 < this.parentNode.children.length ? this.parentNode.children[i + 1] : null;
+  }
+  get textContent() { return this.children.length ? this.children.map(c => c.textContent).join("") : this._text; }
+  set textContent(v) { this.children = []; this._text = String(v == null ? "" : v); }
+  appendChild(c) {
+    if (c.tagName === "#FRAG") { for (const ch of c.children.slice()) this.appendChild(ch); c.children = []; return c; }
+    if (c.parentNode) c.parentNode.removeChild(c);
+    c.parentNode = this; this.children.push(c);
+    if (this.tagName === "SELECT" && c.tagName === "OPTION" && !this.value) this.value = c.value || c.textContent;
+    return c;
+  }
+  insertBefore(c, ref) {
+    if (!ref) return this.appendChild(c);
+    const i = this.children.indexOf(ref);
+    if (i < 0) return this.appendChild(c);
+    if (c.parentNode) c.parentNode.removeChild(c);
+    c.parentNode = this; this.children.splice(i, 0, c); return c;
+  }
+  removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) { this.children.splice(i, 1); c.parentNode = null; } return c; }
+  setAttribute(k, v) { this.attrs[k] = String(v); if (k === "value") this.value = String(v); }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  removeAttribute(k) { delete this.attrs[k]; }
+  hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }
+  addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
+  dispatch(ev, obj) { for (const fn of (this.listeners[ev] || [])) fn(Object.assign({ currentTarget: this, target: this, preventDefault() {}, stopPropagation() {} }, obj)); }
+  click() { this.dispatch("click", {}); }
+  focus() {}
+  findAll(pred, out) { out = out || []; if (pred(this)) out.push(this); for (const c of this.children) c.findAll(pred, out); return out; }
+  querySelector(sel) {
+    if (sel.charAt(0) !== ".") return null;
+    const cls = sel.slice(1);
+    return this.findAll(n => String(n.className || "").split(/\s+/).indexOf(cls) >= 0)[0] || null;
+  }
+}
+
+const IDS = ["health-dot", "health-text", "theme-toggle", "lock-btn", "auth-gate", "key-input", "connect-btn",
+  "gate-msg", "copy-key-cmd", "app", "tab-chat", "tab-status", "tab-metrics", "tab-setup", "tab-models", "tab-bench",
+  "panel-chat", "panel-status", "panel-metrics", "panel-setup", "panel-models", "panel-bench", "chat-shell",
+  "chat-sidebar", "new-chat-btn", "chat-storage-badge", "chat-search-input", "chat-search-clear", "chat-list",
+  "import-chat-btn", "import-chat-input", "export-all-btn", "clear-history-btn", "sidebar-toggle-btn",
+  "chat-title-text", "ctx-meter", "ctx-meter-label", "ctx-meter-bar", "ctx-meter-fill", "chat-settings-btn",
+  "export-md-btn", "export-json-btn", "chat-settings-panel", "preset-select", "save-preset-btn", "reset-preset-btn",
+  "delete-preset-btn", "preset-save-row", "preset-name-input", "preset-save-confirm", "preset-save-cancel",
+  "system-prompt-input", "param-temperature", "param-top-p", "param-max-tokens", "chat-log", "chat-composer",
+  "composer-drop-hint", "model-select", "effort-select", "attach-file-btn", "file-input", "attach-btn",
+  "image-input", "vision-note", "attach-preview", "agent-composer-slot", "prompt-input", "send-btn", "stop-btn",
+  "composer-hint", "enter-send-chk", "chat-msg", "img-lightbox", "lightbox-img", "lightbox-caption",
+  "lightbox-close", "summary-cards", "status-msg", "copy-cards", "gpu-cards", "mx-view-live", "mx-view-hour",
+  "mx-dl-csv", "mx-dl-json", "mx-tiles", "mx-msg", "mx-charts", "mx-cards", "setup-meta", "setup-snippets",
+  "hw-banner", "model-pills", "models-msg", "model-grid", "models-refresh", "models-stamp", "model-list-wrap",
+  "bench-start", "bench-stop", "bench-refresh", "bench-msg", "bench-log", "bench-results",
+  "agent-bar", "agent-mode-hint", "agent-ws-wrap", "agent-ws-select", "mode-chat", "mode-plan", "mode-ask",
+  "skills-bar", "skills-chips"];
+const elems = {};
+for (const id of IDS) {
+  const tag = id.endsWith("-select") ? "SELECT" : (id.endsWith("-chk") || id.endsWith("-input") ? "INPUT"
+    : (id.indexOf("mode-") === 0 || id.endsWith("-btn") ? "BUTTON" : "DIV"));
+  elems[id] = new N(tag);
+  elems[id].id = id;
+}
+
+function makeStorage() {
+  const map = new Map();
+  return { getItem(k) { return map.has(k) ? map.get(k) : null; }, setItem(k, v) { map.set(String(k), String(v)); },
+           removeItem(k) { map.delete(String(k)); } };
+}
+
+let fakeChatStream = [];
+const agentTurnBodies = [];
+const chatWrites = [];
+const serverChats = new Map();
+const AGENT_CONFIG = {
+  schema_version: 1, enabled: true, modes: ["chat", "plan", "ask"], default_mode: "chat",
+  workspaces: [{ id: "ws1", name: "WS1" }],
+  tools: { workspace: ["list_dir", "read_file"], read_only: ["list_dir", "read_file"], write: [],
+           web_fetch: true, web_search: "off", mcp: false, skills: true, run_code: false },
+  limits: { max_rounds: 8, approval_timeout_s: 120, max_read_bytes: 262144, max_write_bytes: 262144 }
+};
+const AGENT_TURN_SSE = [
+  'data: {"type":"turn_start","turn_id":"t1"}\n\n',
+  'data: {"type":"tool_call","tool_call_id":"c1","name":"load_skill","arguments":{"skill":"demo-skill"}}\n\n',
+  'data: {"type":"tool_result","tool_call_id":"c1","ok":true,"result":"loaded"}\n\n',
+  'data: {"type":"delta","content":"Hello from the agent"}\n\n',
+  'data: {"type":"turn_end","content":"Hello from the agent","finish_reason":"stop"}\n\n',
+  'data: [DONE]\n\n'
+];
+
+function makeReader(chunks) {
+  let idx = 0;
+  return { read() {
+    if (idx >= chunks.length) return Promise.resolve({ done: true, value: undefined });
+    return Promise.resolve({ done: false, value: new TextEncoder().encode(chunks[idx++]) });
+  } };
+}
+
+function fetch(url, opts) {
+  const method = (opts && opts.method) || "GET";
+  if (url === "/health") return Promise.resolve({ ok: true, status: 200 });
+  if (url === "/v1/models") {
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ data: [
+      { id: "qwen4-35b-a3b", owned_by: "xenithium", max_model_len: 262144,
+        architecture: { input_modalities: ["text"] } }] }) });
+  }
+  if (url === "/ui/api/status") {
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({
+      schema_version: 1, mode: "single", credit: "B-Line", api_base_url: "http://127.0.0.1:8000/v1",
+      key_file_path: "/home/u/.local/share/bline/api-key", waiting: 0, total_decode_tps: 0, copies: [], gpus: [] }) });
+  }
+  if (url === "/ui/api/models") {
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({
+      hardware: { cards: [], ram_available_gib: 64, ram_total_gib: 64, disk_free_gib: 200 },
+      models: [{ id: "qwen4-35b-a3b", name: "Qwen4 35B", tier: "local", fit: { status: "fits", reasons: [] },
+                 measured: false, measured_speeds: {} }] }) });
+  }
+  if (url === "/ui/api/agent/config") {
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(JSON.parse(JSON.stringify(AGENT_CONFIG))) });
+  }
+  if (url === "/ui/api/skills") {
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({
+      schema_version: 1, enabled: true,
+      skills: [{ slug: "demo-skill", name: "Demo Skill", description: "demo", version: "1", bytes: 10 }] }) });
+  }
+  if (url.indexOf("/ui/api/skills/") === 0) {
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({
+      slug: "demo-skill", name: "Demo Skill", content: "# Demo\nDo the demo thing." }) });
+  }
+  if (url === "/ui/api/agent/turn") {
+    agentTurnBodies.push(JSON.parse(opts.body));
+    return Promise.resolve({ ok: true, status: 200, body: { getReader: () => makeReader(AGENT_TURN_SSE) } });
+  }
+  if (url === "/v1/chat/completions") {
+    return Promise.resolve({ ok: true, status: 200, body: { getReader: () => makeReader(fakeChatStream) } });
+  }
+  if (url === "/ui/api/chats" || url.indexOf("/ui/api/chats?") === 0) {
+    if (method === "GET") {
+      const list = [];
+      for (const c of serverChats.values()) {
+        list.push({ id: c.id, rev: c.rev, title: c.title, model: c.model, updated_at: c.updated_at,
+                    message_count: c.messages.length, preview: "" });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ schema_version: 1, storage: "disk", chats: list }) });
+    }
+    if (method === "POST") {
+      const d = JSON.parse(opts.body);
+      const id = d.id || ("c-" + String(serverChats.size + 1));
+      const doc = Object.assign({ schema_version: 1, created_at: 1, updated_at: 1, preset_id: "default",
+                                  system_prompt: "", params: {}, messages: [] }, d, { id, rev: 1 });
+      serverChats.set(id, doc);
+      chatWrites.push({ method: "POST", id, body: JSON.parse(JSON.stringify(doc)) });
+      return Promise.resolve({ ok: true, status: 201, json: () => Promise.resolve(JSON.parse(JSON.stringify(doc))) });
+    }
+  }
+  if (url.indexOf("/ui/api/chats/") === 0) {
+    const id = decodeURIComponent(url.slice("/ui/api/chats/".length));
+    if (method === "GET") {
+      const c = serverChats.get(id);
+      return c ? Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(JSON.parse(JSON.stringify(c))) })
+               : Promise.resolve({ ok: false, status: 404, json: () => Promise.resolve({ error: { message: "nf" } }) });
+    }
+    if (method === "PUT") {
+      const d = JSON.parse(opts.body);
+      const prev = serverChats.get(id);
+      const doc = Object.assign({}, prev || { id, created_at: 1 }, d,
+                                { id, rev: (prev ? prev.rev : 0) + 1, updated_at: 2 });
+      serverChats.set(id, doc);
+      chatWrites.push({ method: "PUT", id, body: JSON.parse(JSON.stringify(doc)) });
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(JSON.parse(JSON.stringify(doc))) });
+    }
+  }
+  return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+}
+
+const docListeners = {};
+const document = {
+  readyState: "complete", hidden: false,
+  documentElement: new N("HTML"), body: new N("BODY"),
+  getElementById: (id) => elems[id] || null,
+  createElement: (t) => new N(t), createElementNS: (ns, t) => new N(t),
+  createTextNode: (t) => { const n = new N("#TEXT"); n._text = String(t); return n; },
+  createDocumentFragment: () => new N("#FRAG"),
+  addEventListener: (ev, fn) => { (docListeners[ev] = docListeners[ev] || []).push(fn); }
+};
+const window = { document, addEventListener() {}, matchMedia: () => ({ matches: false }),
+  fetch: (u, o) => fetch(u, o), BLine: null, BLineCore: null };
+global.window = window; global.document = document;
+global.localStorage = makeStorage(); global.sessionStorage = makeStorage();
+global.indexedDB = { open: () => { throw new Error("no idb"); } };
+global.performance = { now: () => 1000 };
+global.fetch = fetch; global.navigator = {};
+global.AbortController = class { constructor() { this.signal = {}; } abort() {} };
+global.Blob = class { constructor(p, o) { this.parts = p; this.type = (o && o.type) || ""; } };
+global.URL = { createObjectURL: () => "blob:fake", revokeObjectURL: () => {} };
+
+/* Timers are recorded, never auto-run: an auto-firing setTimeout would turn app.js's 2 s status poll
+   into an immediate-reschedule busy loop. Nothing in the send/reload path under test needs a timer. */
+let tSeq = 0;
+const pending = new Map();
+global.setInterval = () => 0;
+global.setTimeout = (fn, ms) => { const id = ++tSeq; pending.set(id, { fn, ms: Number(ms) || 0 }); return id; };
+global.clearTimeout = (id) => { pending.delete(id); };
+
+eval(appCode);
+eval(agentCode);
+eval(agentWebCode);
+eval(chatCode);
+
+const settle = (ms) => new Promise(r => realSetTimeout(r, ms));
+function lastWrite() { return chatWrites.length ? chatWrites[chatWrites.length - 1] : null; }
+function pillsIn(root) {
+  return root.findAll(n => String(n.className || "").split(/\s+/).indexOf("used-skill-pill") >= 0);
+}
+
+(async function run() {
+  const out = {};
+  const B = window.BLine;
+  fakeChatStream = ['data: {"choices":[{"delta":{"content":"chat ok"}}]}\n\n', 'data: [DONE]\n\n'];
+  await B.verifyAndUnlock("fake-key-123");
+  await settle(40);
+  out.agent_enabled = !!(B.agentState && B.agentState().enabled === true);
+  out.skills_enabled = !!(B.skillsState && B.skillsState().enabled === true);
+  out.chip_count = elems["skills-chips"].children.length;
+
+  /* ---- F20: the mode badge names the capabilities the server actually enabled ---- */
+  B.setAgentMode("plan");
+  out.badge_plan = String(elems["agent-mode-hint"].textContent);
+  out.badge_plan_class = String(elems["agent-mode-hint"].className);
+  B.setAgentMode("ask");
+  out.badge_ask = String(elems["agent-mode-hint"].textContent);
+  B.setAgentMode("chat");
+  out.badge_chat = String(elems["agent-mode-hint"].textContent);
+  AGENT_CONFIG.tools.web_fetch = false; AGENT_CONFIG.tools.web_search = "off";
+  AGENT_CONFIG.tools.skills = false; AGENT_CONFIG.tools.mcp = false;
+  await B.refreshAgentConfig();
+  B.setAgentMode("plan");
+  out.badge_plan_bare = String(elems["agent-mode-hint"].textContent);
+  AGENT_CONFIG.tools.web_fetch = true; AGENT_CONFIG.tools.skills = true; AGENT_CONFIG.tools.mcp = true;
+  await B.refreshAgentConfig();
+  B.setAgentMode("plan");
+  out.badge_plan_full = String(elems["agent-mode-hint"].textContent);
+  B.setAgentMode("ask");
+  out.badge_ask_full = String(elems["agent-mode-hint"].textContent);
+  B.setAgentMode("plan");
+
+  /* ---- F13b: the agent turn persists the skills it loaded mid-stream ---- */
+  elems["prompt-input"].value = "use the demo skill";
+  await B.sendChat();
+  await settle(60);
+  const turn1 = agentTurnBodies.length ? agentTurnBodies[0] : null;
+  out.agent_turn_count = agentTurnBodies.length;
+  out.agent_turn_mode = turn1 ? turn1.mode : null;
+  /* the first turn creates the chat, so it has no id yet and chat_id must be omitted, not null */
+  out.first_turn_has_chat_id = !!(turn1 && Object.prototype.hasOwnProperty.call(turn1, "chat_id"));
+  const activeId = B.chatState.activeChat ? B.chatState.activeChat.id : null;
+  const w1 = lastWrite();
+  const m1 = w1 && w1.body.messages && w1.body.messages[w1.body.messages.length - 1];
+  out.agent_msg_skills_used = m1 && Array.isArray(m1.skills_used) ? m1.skills_used : null;
+  out.agent_msg_role = m1 ? m1.role : null;
+
+  /* ---- F12b: the next turn of that same saved chat must carry its id ---- */
+  elems["prompt-input"].value = "again";
+  await B.sendChat();
+  await settle(60);
+  const turn = agentTurnBodies.length > 1 ? agentTurnBodies[1] : null;
+  out.agent_turn_count = agentTurnBodies.length;
+  out.agent_turn_chat_id = turn ? (typeof turn.chat_id) : "no-turn";
+  out.chat_id_matches_active = !!(turn && activeId && turn.chat_id === activeId);
+
+  /* ---- F13b: reloading the saved chat re-renders the Used skill pills ---- */
+  await B.selectSavedChat(activeId);
+  await settle(40);
+  const reloaded = pillsIn(elems["chat-log"]);
+  out.pills_after_reload = reloaded.length;
+  out.pills = reloaded.map(n => [n.textContent, n.getAttribute("data-skill")]);
+  out.saved_assistant_turns = (B.chatState.activeChat.messages || [])
+    .filter(m => m && m.role === "assistant" && Array.isArray(m.skills_used) && m.skills_used.length).length;
+
+  /* ---- F13b: the chat-mode completion path persists skills_used too ---- */
+  B.newChat();
+  await settle(20);
+  const chips = elems["skills-chips"].children;
+  if (chips.length) { chips[0].click(); }
+  await settle(20);
+  out.skill_selected = !!(B.skillsState && B.skillsState().selected["demo-skill"] === true);
+  elems["prompt-input"].value = "second turn with a chip";
+  await B.sendChat();
+  await settle(60);
+  const w2 = lastWrite();
+  const m2 = w2 && w2.body.messages && w2.body.messages[w2.body.messages.length - 1];
+  out.chat_mode_msg_skills_used = m2 && Array.isArray(m2.skills_used) ? m2.skills_used : null;
+
+  /* ---- F11a: chat.js sanitizeExportText scrubs hyphenated and underscored tokens ---- */
+  const toks = ["bline-0123456789abcdef0123456789abcdef", "sk-proj-abcdef1234567890",
+                "sk-ant-api03-abcdef1234567890", "bline_abcdef1234567890", "sk_abcdef1234567890",
+                "ghp_abcdef1234567890", "hf_abcdef1234567890"];
+  const scrubbed = B.sanitizeExportText("keys: " + toks.join(" "));
+  out.scrubbed = scrubbed;
+  out.redaction_count = scrubbed.split("(redacted)").length - 1;
+  out.leaked = toks.filter(t => scrubbed.indexOf(t) >= 0);
+
+  console.log(JSON.stringify(out));
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+    uh = os.path.join(work, "c643_ui_harness.js")
+    open(uh, "w", encoding="utf-8").write(ui_harness)
+    r = subprocess.run(["node", uh, APP_JS, CHAT_JS, AGENT_JS, AGENT_WEB_JS],
+                       capture_output=True, text=True, timeout=60)
+    check(S, "c643 F11a/F12b/F13b/F20: the chat+agent DOM harness ran cleanly", r.returncode == 0, r.stderr[-600:])
+    if r.returncode == 0:
+        d = json.loads(r.stdout)
+        check(S, "c643 harness baseline: agent config and SKILL.md chips are live in this harness",
+              d["agent_enabled"] is True and d["skills_enabled"] is True and d["chip_count"] >= 1, d)
+        check(S, "F20: the Plan badge names the enabled capabilities (workspace, web, skills) instead of "
+              "workspace files only",
+              "workspace" in d["badge_plan"] and "web" in d["badge_plan"] and "skills" in d["badge_plan"]
+              and d["badge_plan"] != "Read-only workspace tools (cannot edit files)", d["badge_plan"])
+        check(S, "F20: the badge adds MCP only when the server says MCP is on, and drops every capability "
+              "when none is enabled",
+              "MCP" not in d["badge_plan"] and "MCP" in d["badge_plan_full"]
+              and "web" not in d["badge_plan_bare"] and "skills" not in d["badge_plan_bare"],
+              (d["badge_plan_bare"], d["badge_plan_full"]))
+        check(S, "F20: the Ask badge also lists capabilities and keeps its approve-before-write wording",
+              "Approve diff" in d["badge_ask_full"] and "skills" in d["badge_ask_full"], d["badge_ask_full"])
+        check(S, "F20: Chat mode still says it has no tools", d["badge_chat"] == "Plain chat (no tools)",
+              d["badge_chat"])
+        check(S, "F12b: POST /ui/api/agent/turn carries chat_id equal to the active chat's id",
+              d["agent_turn_count"] == 2 and d["first_turn_has_chat_id"] is False
+              and d["agent_turn_chat_id"] == "string"
+              and d["chat_id_matches_active"] is True, d)
+        check(S, "F13b: the agent-mode assistant message is saved with skills_used (the load_skill slug)",
+              d["agent_msg_role"] == "assistant" and d["agent_msg_skills_used"] == ["demo-skill"],
+              d["agent_msg_skills_used"])
+        check(S, "F13b: reloading the saved chat re-renders one Used skill pill per saved assistant turn",
+              d["pills_after_reload"] >= 1
+              and all(p[0] == "Used skill: demo-skill" and p[1] == "demo-skill" for p in d["pills"])
+              and d["pills_after_reload"] == d["saved_assistant_turns"],
+              (d["pills_after_reload"], d["saved_assistant_turns"], d["pills"]))
+        check(S, "F13b: the chat-mode completion path also saves skills_used for the selected chip",
+              d["skill_selected"] is True and d["chat_mode_msg_skills_used"] == ["demo-skill"],
+              d["chat_mode_msg_skills_used"])
+        check(S, "F11a: chat.js sanitizeExportText redacts all 7 bline-/sk-/ghp_/hf_ tokens, hyphen and "
+              "underscore alike", d["leaked"] == [] and d["redaction_count"] == 7,
+              (d["leaked"], d["redaction_count"], d["scrubbed"]))
+
+    chat_src = open(CHAT_JS, encoding="utf-8").read()
+    check(S, "F13b: all three assistant-message push sites (agent complete, chat complete, AbortError "
+          "partial save) persist skills_used", chat_src.count("skills_used: usedSlugsOf(usedSkills)") == 3,
+          chat_src.count("skills_used: usedSlugsOf(usedSkills)"))
+    ui_files = sorted(f for f in os.listdir(UI_DIR) if f.endswith(".js"))
+    sinks = []
+    for f in ui_files:
+        src = open(os.path.join(UI_DIR, f), encoding="utf-8").read()
+        code = re.sub(r"/\*.*?\*/", " ", src, flags=re.S)                       # comments may name the
+        code = re.sub(r"^\s*//.*$", " ", code, flags=re.M)                     # sinks they forbid
+        if re.search(r"\b(innerHTML|outerHTML|insertAdjacentHTML|document\.write|createContextualFragment)\b", code):
+            sinks.append(f)
+        if re.search(r"\b(eval|Function)\s*\(", code):
+            sinks.append(f + "(eval)")
+        if re.search(r"\son[a-z]+\s*=\s*[\"']", code):
+            sinks.append(f + "(on*=)")
+    check(S, "F20 hygiene: zero innerHTML/outerHTML/eval/new Function/inline on*= in every scripts/ui/*.js",
+          not sinks, (ui_files, sinks))
+
+
 def ref_quantile(q, bounds, counts):
     """An independent histogram_quantile (cumulative form, bisect), to compare LIB.hist_quantile with."""
     import bisect
@@ -3651,7 +4341,7 @@ def sec_itlres(work):
 
 SEC_FUNS = {"lib": sec_lib, "chat": sec_chat, "router": sec_router, "single": sec_single, "backend": sec_backend,
             "auditor": sec_auditor, "bench": sec_bench, "metrics": sec_metrics, "latency": sec_latency,
-            "ux": sec_ux, "itlres": sec_itlres}
+            "ux": sec_ux, "itlres": sec_itlres, "c643": sec_c643}
 
 
 def main():

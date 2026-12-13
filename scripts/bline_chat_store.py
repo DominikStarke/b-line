@@ -88,7 +88,9 @@ _ALLOWED_EFFORTS = frozenset({"off", "on", "low", "medium", "high", "xhigh"})
 
 _BEARER_RE = re.compile(r"(Authorization\s*:\s*Bearer\s+)[^\s\"'`]+", re.IGNORECASE)
 _BEARER_SHORT_RE = re.compile(r"\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}\b")
-_SK_TOKEN_RE = re.compile(r"\b(?:sk|bline|ghp|gho|hf)_[A-Za-z0-9_-]{12,}\b")
+# c643 F11a: real keys are hyphenated too (bline-..., sk-proj-..., sk-ant-api03-...), so the separator
+# class is [-_] and not a literal underscore. Bare prefixes with no separator stay untouched.
+_SK_TOKEN_RE = re.compile(r"\b(?:sk|bline|ghp|gho|hf)[-_][A-Za-z0-9_-]{12,}\b")
 _UNIX_HOME_RE = re.compile(r"/(?:home|Users)/[^/\s\"'`]+(?:/[^\s\"'`]*)?")
 _WIN_HOME_RE = re.compile(r"[A-Za-z]:\\Users\\[^\\\s\"'`]+(?:\\[^\s\"'`]*)?")
 

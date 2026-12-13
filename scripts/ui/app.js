@@ -404,6 +404,17 @@
   }
 
   /* ===================== status dashboard + client setup ==================== */
+  /* c643 F4: only the Status tab needs the 2 s /ui/api/status poll. That route reads every GPU's hwmon
+     registers, so polling it from Chat / Metrics / Setup / Models / Benchmark wakes cards that would
+     otherwise sit in PCIe D3. The one-shot checkStatusOnce() (unlock, tab switch to Status or Setup)
+     and the 10 s /health header check are untouched -- Setup and the header still learn api_base_url
+     and key_file_path, and the header still knows the endpoint is up. */
+  function statusTabActive() {
+    var panel = $("panel-status");
+    if (panel && !panel.hasAttribute("hidden")) { return true; }
+    var tab = $("tab-status");
+    return !!(tab && tab.getAttribute("aria-selected") === "true");
+  }
   function startPolling() {
     if (state.pollTimer) { return; }
     state.pollTimer = setTimeout(pollTick, POLL_MS);
@@ -415,8 +426,9 @@
     state.pollTimer = null;
     if (!state.authed) { return; }
     if (document.hidden) { return; }
+    if (!statusTabActive()) { return; }
     checkStatusOnce(function () {
-      if (state.authed && !document.hidden) { state.pollTimer = setTimeout(pollTick, POLL_MS); }
+      if (state.authed && !document.hidden && statusTabActive()) { state.pollTimer = setTimeout(pollTick, POLL_MS); }
     });
   }
 
@@ -1861,6 +1873,11 @@
       panel = $("panel-" + TAB_IDS[i]);
       if (tab) { tab.setAttribute("aria-selected", TAB_IDS[i] === name ? "true" : "false"); }
       setHidden(panel, TAB_IDS[i] !== name);
+    }
+    if (name === "status") {
+      if (state.authed) { startPolling(); checkStatusOnce(); }
+    } else {
+      stopPolling();                     /* c643 F4: leave Status, stop the 2 s GPU-reading poll */
     }
     if (name === "setup" && state.authed) { checkStatusOnce(); }
     if (name === "models" && state.authed) { refreshModels(); }

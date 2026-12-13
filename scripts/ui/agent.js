@@ -47,6 +47,24 @@
     if (hidden) { node.setAttribute("hidden", ""); } else { node.removeAttribute("hidden"); }
   }
 
+  /* c643 F20: the mode badge used to talk about workspace files whatever the deployment actually
+     enabled. GET /ui/api/agent/config exposes the real tool set under `tools` (bline_agent_lib
+     .public_config(), extended with bline_agent_web.public_capabilities() by the router), so the badge
+     is built from that. Pure string building for textContent -- no HTML sink, no eval, no on*=. */
+  function capabilityLabels(cfg) {
+    var tools = (cfg && cfg.tools && typeof cfg.tools === "object") ? cfg.tools : null;
+    if (!tools) { return ""; }
+    var out = [];
+    if (Array.isArray(tools.workspace) && tools.workspace.length > 0) { out.push("workspace"); }
+    var search = tools.web_search;
+    var webOn = tools.web_fetch === true
+      || (typeof search === "string" && search !== "" && search !== "off");
+    if (webOn) { out.push("web"); }
+    if (tools.skills === true) { out.push("skills"); }
+    if (tools.mcp === true) { out.push("MCP"); }
+    return out.join(", ");
+  }
+
   function normalizeEol(text) {
     return String(text || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   }
@@ -293,11 +311,16 @@
         }
       }
       if (hint) {
+        var caps = capabilityLabels(st.config);
         if (st.mode === "plan") {
-          hint.textContent = "Read-only workspace tools (cannot edit files)";
+          hint.textContent = caps
+            ? ("Read-only tools: " + caps + " (cannot edit files)")
+            : "Read-only workspace tools (cannot edit files)";
           hint.className = "badge up";
         } else if (st.mode === "ask") {
-          hint.textContent = "Approve diff before every file write";
+          hint.textContent = caps
+            ? ("Approve diff before every file write \u00b7 " + caps)
+            : "Approve diff before every file write";
           hint.className = "badge warn";
         } else {
           hint.textContent = "Plain chat (no tools)";

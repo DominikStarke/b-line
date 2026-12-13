@@ -956,7 +956,9 @@
     var s = redactKey(String(text || ""));
     s = s.replace(/(Authorization\s*:\s*Bearer\s+)[^\s"'`]+/gi, "$1(redacted)");
     s = s.replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}\b/g, "$1(redacted)");
-    s = s.replace(/\b(?:sk|bline|ghp|gho|hf)_[A-Za-z0-9_-]{12,}\b/g, "(redacted)");
+    /* c643 F11a: hyphenated keys are the norm (bline-..., sk-proj-..., sk-ant-api03-...), so the
+       separator class is [-_] -- the same pattern bline_chat_store._SK_TOKEN_RE uses server side. */
+    s = s.replace(/\b(?:sk|bline|ghp|gho|hf)[-_][A-Za-z0-9_-]{12,}\b/g, "(redacted)");
     s = s.replace(/\/(?:home|Users)\/[^/\s"'`]+(?:\/[^\s"'`]*)?/g, "<path>");
     s = s.replace(/[A-Za-z]:\\Users\\[^\\\s"'`]+(?:\\[^\s"'`]*)?/g, "<path>");
     return s;
@@ -976,6 +978,16 @@
       };
       if (m.role === "assistant" && typeof m.reasoning === "string" && m.reasoning) {
         rec.reasoning = sanitizeExportText(m.reasoning);
+      }
+      /* c643 F13b: skill slugs are validated identifiers, not secrets -- carry them through the export
+         so a reopened export still shows which skills a reply used. */
+      if (Array.isArray(m.skills_used) && m.skills_used.length) {
+        var skillOut = [], si, sval;
+        for (si = 0; si < m.skills_used.length; si += 1) {
+          sval = m.skills_used[si];
+          if (typeof sval === "string" && sval.trim()) { skillOut.push(sanitizeExportText(sval)); }
+        }
+        if (skillOut.length) { rec.skills_used = skillOut; }
       }
       if (m.had_image || m.hadImage) { rec.had_image = true; }
       if (Array.isArray(m.attachments) && m.attachments.length) {
@@ -1896,6 +1908,29 @@
     tools.appendChild(copyButton(function () { return content; }, "Copy reply"));
     if (isLast) { tools.appendChild(makeRegenerateButton()); }
     art.appendChild(tools);
+    /* c643 F13b: a saved assistant turn carries the slugs it used, so the "Used skill" pills survive a
+       chat reload instead of disappearing until the next live turn. Strings become {slug, name}; the
+       controller (or the shared renderer when it is missing) builds the same DOM the live turn got. */
+    if (Array.isArray(saved.skills_used) && saved.skills_used.length > 0) {
+      var normSkills = [], ni, nraw, nslug;
+      for (ni = 0; ni < saved.skills_used.length; ni += 1) {
+        nraw = saved.skills_used[ni];
+        if (typeof nraw === "string" && nraw) {
+          normSkills.push({ slug: nraw, name: nraw });
+        } else if (nraw && typeof nraw === "object") {
+          nslug = nraw.slug || nraw.name;
+          if (nslug) { normSkills.push({ slug: String(nslug), name: String(nraw.name || nslug) }); }
+        }
+      }
+      if (normSkills.length) {
+        if (skillsCtrl && typeof skillsCtrl.attachUsedSkills === "function") {
+          skillsCtrl.attachUsedSkills(art, normSkills);
+        } else if (window.BLineAgentWeb && typeof window.BLineAgentWeb.renderUsedSkillsBar === "function") {
+          var savedBar = window.BLineAgentWeb.renderUsedSkillsBar(document, normSkills);
+          if (savedBar) { art.appendChild(savedBar); }
+        }
+      }
+    }
     $("chat-log").appendChild(art);
   }
 
@@ -3008,6 +3043,17 @@
     skillsCtrl.attachUsedSkills(turn.root, usedList);
   }
 
+  /* c643 F13b: bline_chat_store keeps skills_used as a list of slug STRINGS, so what gets persisted is
+     the slug list and not the {slug, name} objects the live turn renders. This is a function and not a
+     snapshot taken before the stream: in agent mode the skills are discovered mid-turn by
+     noteUsedSkill() from load_skill tool results, so the list has to be read at save time. */
+  function usedSlugsOf(list) {
+    if (!Array.isArray(list) || list.length === 0) { return undefined; }
+    return list.map(function (s) {
+      return (s && typeof s === "object") ? (s.slug || s.name) : String(s);
+    }).filter(Boolean);
+  }
+
   /* With skill chips selected the SKILL.md bodies must be fetched first (one async hop); with none
      selected the stream starts synchronously exactly as before (zero added delay). */
   function streamCompletion(activeDoc, isNew, wireHistory) {
@@ -3046,6 +3092,9 @@
       var agentPayload = buildChatBody(state.model, buildWireMessages(wireHistory, sysPrompt));
       agentPayload.mode = agentCtrl.state.mode;
       agentPayload.workspace = agentCtrl.state.workspace || undefined;
+      /* c643 F12b: the turn belongs to a saved conversation, so send its id -- the router can then
+         log, rate-limit and sticky-route the turn against the chat it came from. */
+      agentPayload.chat_id = (activeDoc && activeDoc.id) ? activeDoc.id : undefined;
       return agentCtrl.sendTurn(turn, agentPayload, {
         appendReasoning: appendReasoning,
         appendContent: appendContent,
@@ -3068,6 +3117,7 @@
             think_secs: turn.reasoning ? Math.round(turn.thinkSecs * 1000) / 1000 : undefined,
             stats: turn.stats.textContent,
             usage: turn.usage || undefined,
+            skills_used: usedSlugsOf(usedSkills),
             created_at: Date.now() / 1000
           });
           updateContextMeter();
@@ -3161,6 +3211,7 @@
           think_secs: turn.reasoning ? Math.round(turn.thinkSecs * 1000) / 1000 : undefined,
           stats: turn.stats.textContent,
           usage: turn.usage || undefined,
+          skills_used: usedSlugsOf(usedSkills),
           created_at: Date.now() / 1000
         });
         updateContextMeter();
@@ -3179,6 +3230,7 @@
             think_secs: turn.reasoning ? Math.round(turn.thinkSecs * 1000) / 1000 : undefined,
             stats: turn.stats.textContent,
             usage: turn.usage || undefined,
+            skills_used: usedSlugsOf(usedSkills),
             created_at: Date.now() / 1000
           });
           updateContextMeter();
