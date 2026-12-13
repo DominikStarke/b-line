@@ -61,8 +61,15 @@ __all__ = [
     "load_ui_asset",
     "load_sibling",
     "is_loopback_host",
+    "sniff_image_bytes",
+    "media_security_headers",
     "UI_ASSET_ALLOWLIST",
     "UI_SECURITY_HEADERS",
+    "MAX_IMAGE_BYTES",
+    "MAX_TEXT_ATTACHMENT_BYTES",
+    "MAX_IMAGES_PER_MSG",
+    "MEDIA_EXT_TO_MIME",
+    "MEDIA_MIME_TO_EXT",
     "CSP",
     "WINDOW_S",
     "GENERATION_METRIC",
@@ -89,6 +96,21 @@ UI_SECURITY_HEADERS = {
 }
 UI_ASSET_ALLOWLIST = ("theme.js", "app.js", "chat.js", "agent.js")
 MAX_UI_ASSET_BYTES = 4 * 1024 * 1024
+MAX_IMAGE_BYTES = 6 * 1024 * 1024
+MAX_TEXT_ATTACHMENT_BYTES = 512 * 1024
+MAX_IMAGES_PER_MSG = 4
+MEDIA_EXT_TO_MIME = {
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "webp": "image/webp",
+}
+MEDIA_MIME_TO_EXT = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/webp": "webp",
+}
+_MEDIA_FILENAME_RE = re.compile(r"^[0-9a-f]{64}\.(png|jpg|jpeg|webp)$")
 
 # 6 s sliding window (parent spec: "6 s sliding window of (monotonic_ts,
 # generation_tokens_total) per backend").
@@ -684,6 +706,35 @@ def is_loopback_host(host):
         return ipaddress.ip_address(h).is_loopback
     except ValueError:
         return False
+
+
+def sniff_image_bytes(data):
+    """Inspect raw magic bytes and return (mime, canonical_ext) for PNG, JPEG, or WebP, else None.
+    Rejects SVG, HTML, GIF, BMP, truncated headers, and arbitrary binary payloads."""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        return None
+    n = len(data)
+    if n < 12:
+        return None
+    head = bytes(data[:16])
+    if n >= 24 and head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR":
+        return ("image/png", "png")
+    if head[:3] == b"\xff\xd8\xff" and head[3] != 0x00:
+        return ("image/jpeg", "jpg")
+    if n >= 16 and head[:4] == b"RIFF" and head[8:12] == b"WEBP" and head[12:16] in (b"VP8 ", b"VP8L", b"VP8X"):
+        return ("image/webp", "webp")
+    return None
+
+
+def media_security_headers(filename=None):
+    """Response headers for GET/HEAD /ui/api/media/<sha>.<ext>: preserves the exact UI security
+    headers (Cache-Control: no-store, X-Content-Type-Options: nosniff, CSP) plus same-origin
+    Cross-Origin-Resource-Policy and a safe inline Content-Disposition filename when valid."""
+    hdrs = dict(UI_SECURITY_HEADERS)
+    hdrs["Cross-Origin-Resource-Policy"] = "same-origin"
+    if isinstance(filename, str) and _MEDIA_FILENAME_RE.fullmatch(filename):
+        hdrs["Content-Disposition"] = 'inline; filename="%s"' % filename
+    return hdrs
 
 
 def load_sibling(module_name):

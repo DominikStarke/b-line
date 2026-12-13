@@ -42,16 +42,20 @@
   /* ------------------------------ endpoints & constants ------------------------------ */
   var END_CHAT = "/v1/chat/completions";
   var END_CHATS = "/ui/api/chats";
+  var END_MEDIA = "/ui/api/media";
   var END_PRESETS = "/ui/api/presets";
   var MAX_HISTORY = 40;
-  var MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+  var MAX_IMAGE_BYTES = 6 * 1024 * 1024;
+  var MAX_IMAGES_PER_MSG = 4;
+  var MAX_TEXT_FILE_BYTES = 512 * 1024;
+  var MAX_TEXT_FILES_PER_MSG = 4;
   var MAX_IMPORT_BYTES = 4 * 1024 * 1024;
   var MAX_IMPORT_CHATS = 100;
   var MAX_TITLE_LEN = 120;
   var MAX_SYSTEM_PROMPT_LEN = 32768;
   var MAX_PRESET_NAME_LEN = 80;
   var IDB_NAME = "bline_chats_v1";
-  var IDB_VERSION = 1;
+  var IDB_VERSION = 2;
 
   var BUILTIN_PRESETS = [
     {
@@ -119,8 +123,18 @@
     sidebarCollapsed: false,
     settingsOpen: false,
     lastUsage: null,
-    saving: false
+    saving: false,
+    uploading: false,
+    pendingImages: [],
+    pendingFiles: []
   };
+
+  /* In-memory blob URL tracking & session image data-URI cache (never written to storage; wiped on Lock). */
+  var activeBlobUrls = [];
+  var pendingBlobUrls = [];
+  var mediaDataUrlCache = {};
+  var logRenderGen = 0;
+  var dragDepth = 0;
 
   function makeEmptyChat(model) {
     return {
@@ -159,6 +173,7 @@
      the API key. Falls back to an in-memory map if indexedDB is unavailable. */
   var memChats = {};
   var memPresets = [];
+  var memMedia = {};
   var idbPromise = null;
 
   function hasIdb() {
@@ -178,6 +193,9 @@
           }
           if (!db.objectStoreNames.contains("presets")) {
             db.createObjectStore("presets", { keyPath: "key" });
+          }
+          if (!db.objectStoreNames.contains("media")) {
+            db.createObjectStore("media", { keyPath: "key" });
           }
         });
         req.addEventListener("success", function () { resolve(req.result); });
@@ -301,6 +319,53 @@
     });
   }
 
+  function idbGetMedia(mediaFile) {
+    return openIdb().then(function (db) {
+      if (!db || !db.objectStoreNames.contains("media")) {
+        return Object.prototype.hasOwnProperty.call(memMedia, mediaFile) ? memMedia[mediaFile] : null;
+      }
+      return new Promise(function (resolve) {
+        try {
+          var tx = db.transaction("media", "readonly");
+          var req = tx.objectStore("media").get(mediaFile);
+          req.addEventListener("success", function () { resolve(req.result || null); });
+          req.addEventListener("error", function () { resolve(null); });
+        } catch (err) { resolve(null); }
+      });
+    });
+  }
+
+  function idbPutMedia(rec) {
+    var copy = { key: rec.key, mime: rec.mime, size: rec.size, b64: rec.b64 };
+    memMedia[copy.key] = copy;
+    return openIdb().then(function (db) {
+      if (!db || !db.objectStoreNames.contains("media")) { return copy; }
+      return new Promise(function (resolve) {
+        try {
+          var tx = db.transaction("media", "readwrite");
+          tx.objectStore("media").put(copy);
+          tx.addEventListener("complete", function () { resolve(copy); });
+          tx.addEventListener("error", function () { resolve(copy); });
+        } catch (err) { resolve(copy); }
+      });
+    });
+  }
+
+  function idbClearMedia() {
+    memMedia = {};
+    return openIdb().then(function (db) {
+      if (!db || !db.objectStoreNames.contains("media")) { return true; }
+      return new Promise(function (resolve) {
+        try {
+          var tx = db.transaction("media", "readwrite");
+          tx.objectStore("media").clear();
+          tx.addEventListener("complete", function () { resolve(true); });
+          tx.addEventListener("error", function () { resolve(false); });
+        } catch (err) { resolve(false); }
+      });
+    });
+  }
+
   /* --------------------------------- unified store API ------------------------------- */
   function summaryOfChat(doc, snippet) {
     var msgs = Array.isArray(doc.messages) ? doc.messages : [];
@@ -335,12 +400,26 @@
       return sp.slice(Math.max(0, pos - 30), pos + 80).replace(/\s+/g, " ").trim();
     }
     var msgs = Array.isArray(doc.messages) ? doc.messages : [];
-    var i, c;
+    var i, c, atts, j, att;
     for (i = 0; i < msgs.length; i += 1) {
       c = (msgs[i] && typeof msgs[i].content === "string") ? msgs[i].content : "";
       pos = c.toLowerCase().indexOf(needleLower);
       if (pos >= 0) {
         return c.slice(Math.max(0, pos - 30), pos + 80).replace(/\s+/g, " ").trim();
+      }
+      atts = (msgs[i] && Array.isArray(msgs[i].attachments)) ? msgs[i].attachments : [];
+      for (j = 0; j < atts.length; j += 1) {
+        att = atts[j];
+        if (!att || typeof att !== "object") { continue; }
+        if (typeof att.name === "string" && att.name.toLowerCase().indexOf(needleLower) >= 0) {
+          return att.name.slice(0, 110);
+        }
+        if (att.kind === "text" && typeof att.text === "string") {
+          pos = att.text.toLowerCase().indexOf(needleLower);
+          if (pos >= 0) {
+            return att.text.slice(Math.max(0, pos - 30), pos + 80).replace(/\s+/g, " ").trim();
+          }
+        }
       }
     }
     return null;
@@ -504,7 +583,9 @@
         method: "DELETE", headers: bearer(), cache: "no-store"
       }).then(function (resp) { return resp.ok; }).catch(function () { return false; });
     }
-    return idbClearChats();
+    return idbClearChats().then(function (ok) {
+      return idbClearMedia().then(function () { return ok; });
+    });
   }
 
   function storeLoadPresets() {
@@ -888,6 +969,27 @@
         rec.reasoning = sanitizeExportText(m.reasoning);
       }
       if (m.had_image || m.hadImage) { rec.had_image = true; }
+      if (Array.isArray(m.attachments) && m.attachments.length) {
+        var cleanAtts = [], ai, att, arec;
+        for (ai = 0; ai < m.attachments.length; ai += 1) {
+          att = m.attachments[ai];
+          if (!att || typeof att !== "object") { continue; }
+          if (att.kind !== "image" && att.kind !== "text") { continue; }
+          arec = { kind: att.kind };
+          if (typeof att.name === "string" && att.name) {
+            arec.name = sanitizeExportText(sanitizeFilename(att.name));
+          }
+          if (typeof att.mime === "string" && att.mime) { arec.mime = att.mime.slice(0, 64); }
+          if (typeof att.size === "number" && isFinite(att.size) && att.size >= 0) { arec.size = Math.floor(att.size); }
+          if (typeof att.sha256 === "string" && /^[0-9a-f]{64}$/.test(att.sha256)) { arec.sha256 = att.sha256; }
+          if (att.kind === "text") {
+            if (typeof att.lines === "number" && isFinite(att.lines) && att.lines >= 0) { arec.lines = Math.floor(att.lines); }
+            if (typeof att.text === "string") { arec.text = sanitizeExportText(att.text); }
+          }
+          cleanAtts.push(arec);
+        }
+        if (cleanAtts.length) { rec.attachments = cleanAtts; }
+      }
       outMsgs.push(rec);
     }
     var params = c.params || {};
@@ -938,6 +1040,28 @@
         lines.push("");
       }
       lines.push(m.content);
+      if (Array.isArray(m.attachments)) {
+        var ai, att, aname, fence, atext;
+        for (ai = 0; ai < m.attachments.length; ai += 1) {
+          att = m.attachments[ai];
+          if (!att || typeof att !== "object") { continue; }
+          aname = att.name || (att.kind === "image" ? "image" : "file");
+          if (att.kind === "image") {
+            lines.push("");
+            lines.push("_[Attached image: " + aname + (typeof att.size === "number" ? (" (" + formatBytes(att.size) + ")") : "") + "]_");
+          } else if (att.kind === "text") {
+            atext = String(att.text || "");
+            fence = "```";
+            while (atext.indexOf(fence) >= 0) { fence += "`"; }
+            lines.push("");
+            lines.push("**Attached file:** `" + aname + "`");
+            lines.push("");
+            lines.push(fence);
+            lines.push(atext);
+            lines.push(fence);
+          }
+        }
+      }
       lines.push("");
     }
     return lines.join("\n").replace(/\s+$/, "") + "\n";
@@ -1009,6 +1133,43 @@
           cm.reasoning = m.reasoning.slice(0, 262144);
         }
         if (m.had_image === true || m.hadImage === true) { cm.had_image = true; }
+        if (Array.isArray(m.attachments) && m.attachments.length) {
+          var impAtts = [], k, rawA, aRec, imgN = 0, txtN = 0;
+          for (k = 0; k < m.attachments.length && impAtts.length < 8; k += 1) {
+            rawA = m.attachments[k];
+            if (!rawA || typeof rawA !== "object") { continue; }
+            if (rawA.kind === "image") {
+              if (imgN >= MAX_IMAGES_PER_MSG) { continue; }
+              imgN += 1;
+              aRec = { kind: "image" };
+              if (typeof rawA.name === "string") { aRec.name = sanitizeFilename(rawA.name); }
+              if (typeof rawA.mime === "string" && /^(?:image\/png|image\/jpeg|image\/webp)$/.test(rawA.mime)) { aRec.mime = rawA.mime; }
+              if (typeof rawA.size === "number" && isFinite(rawA.size) && rawA.size >= 0 && rawA.size <= MAX_IMAGE_BYTES) { aRec.size = Math.floor(rawA.size); }
+              if (isValidMediaFilename(rawA.media_file)) { aRec.media_file = rawA.media_file; }
+              if (typeof rawA.sha256 === "string" && /^[0-9a-f]{64}$/.test(rawA.sha256)) { aRec.sha256 = rawA.sha256; }
+              impAtts.push(aRec);
+            } else if (rawA.kind === "text") {
+              if (txtN >= MAX_TEXT_FILES_PER_MSG) { continue; }
+              txtN += 1;
+              aRec = { kind: "text" };
+              if (typeof rawA.name === "string") { aRec.name = sanitizeFilename(rawA.name); }
+              if (typeof rawA.mime === "string") { aRec.mime = rawA.mime.slice(0, 64); }
+              if (typeof rawA.text === "string" && rawA.text.indexOf("\u0000") === -1) {
+                var cleanT = normalizeEol(rawA.text);
+                if (cleanT.length <= MAX_TEXT_FILE_BYTES) {
+                  aRec.text = cleanT;
+                  aRec.size = cleanT.length;
+                  aRec.lines = cleanT ? cleanT.split("\n").length : 0;
+                }
+              }
+              if (typeof rawA.size === "number" && isFinite(rawA.size) && rawA.size >= 0 && rawA.size <= MAX_TEXT_FILE_BYTES) {
+                aRec.size = Math.floor(rawA.size);
+              }
+              impAtts.push(aRec);
+            }
+          }
+          if (impAtts.length) { cm.attachments = impAtts; }
+        }
         cleanMsgs.push(cm);
       }
       p = (raw.params && typeof raw.params === "object") ? raw.params : {};
@@ -1267,12 +1428,26 @@
   /* --------------------------------- context meter ----------------------------------- */
   function estimateTokens(chat) {
     var chars = String(chat.system_prompt || "").length;
+    var extraTok = 0;
     var msgs = Array.isArray(chat.messages) ? chat.messages : [];
-    var i;
+    var i, j, atts;
     for (i = 0; i < msgs.length; i += 1) {
       if (msgs[i] && typeof msgs[i].content === "string") { chars += msgs[i].content.length + 12; }
+      atts = (msgs[i] && Array.isArray(msgs[i].attachments)) ? msgs[i].attachments : [];
+      for (j = 0; j < atts.length; j += 1) {
+        if (atts[j] && atts[j].kind === "text" && typeof atts[j].text === "string") {
+          chars += atts[j].text.length + 32;
+        } else if (atts[j] && atts[j].kind === "image") {
+          extraTok += 256;
+        }
+      }
     }
-    return chars > 0 ? Math.max(1, Math.ceil(chars / 4)) : 0;
+    for (i = 0; i < chatState.pendingFiles.length; i += 1) {
+      chars += String(chatState.pendingFiles[i].text || "").length + 32;
+    }
+    extraTok += chatState.pendingImages.length * 256;
+    var textTok = chars > 0 ? Math.max(1, Math.ceil(chars / 4)) : 0;
+    return textTok + extraTok;
   }
 
   function computeContextMeter() {
@@ -1715,26 +1890,607 @@
     $("chat-log").appendChild(art);
   }
 
-  function renderUserMsg(text, imageUrl, hadImage) {
+  /* ---------------- vision & UTF-8 file attachments, SHA-256 media cache ----------------
+     Magic-byte validated PNG/JPEG/WebP (<= 6 MiB, max 4/msg) when /v1/models declares "image"
+     in architecture.input_modalities, plus UTF-8 text/code files (<= 512 KiB, max 4/msg).
+     Media previews ALWAYS fetch /ui/api/media/<sha256>.<ext> with Authorization: Bearer via
+     fetch() -> in-memory URL.createObjectURL(blob), revoked on Lock, New Chat, and chat switch.
+     Raw base64 data: URIs are forwarded only to /v1/chat/completions and NEVER stored in chat JSON. */
+  var DISALLOWED_IMAGE_MIMES = {
+    "image/svg+xml": true,
+    "image/gif": true,
+    "image/bmp": true,
+    "image/x-icon": true,
+    "image/vnd.microsoft.icon": true,
+    "text/html": true,
+    "application/xhtml+xml": true
+  };
+
+  function isValidMediaFilename(name) {
+    return typeof name === "string" && /^[0-9a-f]{64}\.(png|jpg|jpeg|webp)$/.test(name);
+  }
+
+  function sanitizeFilename(name) {
+    var s = String(name || "").replace(/\u0000/g, "").replace(/\\/g, "/").replace(/\/+$/, "");
+    var slash = s.lastIndexOf("/");
+    if (slash >= 0) { s = s.slice(slash + 1); }
+    s = s.replace(/[\x00-\x1f\x7f]+/g, " ").trim();
+    if (s === "." || s === "..") { return ""; }
+    return s.slice(0, 160);
+  }
+
+  function formatBytes(n) {
+    var v = Number(n) || 0;
+    if (v < 1024) { return String(Math.max(0, Math.floor(v))) + " B"; }
+    if (v < 1024 * 1024) { return (v / 1024).toFixed(v < 10240 ? 1 : 0) + " KiB"; }
+    return (v / (1024 * 1024)).toFixed(2) + " MiB";
+  }
+
+  function fileExtBadge(name) {
+    var clean = sanitizeFilename(name);
+    var dot = clean.lastIndexOf(".");
+    if (dot > 0 && dot < clean.length - 1) {
+      return clean.slice(dot + 1).replace(/[^A-Za-z0-9]/g, "").toUpperCase().slice(0, 4) || "TXT";
+    }
+    return "TXT";
+  }
+
+  function fileFenceLang(name) {
+    var ext = fileExtBadge(name).toLowerCase();
+    var map = {
+      py: "python", js: "javascript", ts: "typescript", tsx: "tsx", jsx: "jsx",
+      sh: "bash", bash: "bash", zsh: "bash", c: "c", h: "c", cpp: "cpp", hpp: "cpp",
+      rs: "rust", go: "go", java: "java", json: "json", yaml: "yaml", yml: "yaml",
+      toml: "toml", md: "markdown", sql: "sql", css: "css", html: "html", xml: "xml",
+      diff: "diff", patch: "diff", txt: ""
+    };
+    return Object.prototype.hasOwnProperty.call(map, ext) ? map[ext] : "";
+  }
+
+  function toUint8(input) {
+    if (input instanceof Uint8Array) { return input; }
+    if (input instanceof ArrayBuffer) { return new Uint8Array(input); }
+    if (ArrayBuffer.isView && ArrayBuffer.isView(input)) {
+      return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    }
+    if (Array.isArray(input)) { return new Uint8Array(input); }
+    return new Uint8Array(0);
+  }
+
+  function sniffImageBytes(input) {
+    var b = toUint8(input);
+    var n = b.length;
+    if (n < 12) { return null; }
+    if (n >= 24 &&
+        b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47 &&
+        b[4] === 0x0d && b[5] === 0x0a && b[6] === 0x1a && b[7] === 0x0a &&
+        b[12] === 0x49 && b[13] === 0x48 && b[14] === 0x44 && b[15] === 0x52) {
+      return { mime: "image/png", ext: "png" };
+    }
+    if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff && b[3] !== 0x00) {
+      return { mime: "image/jpeg", ext: "jpg" };
+    }
+    if (n >= 16 &&
+        b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 &&
+        b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50 &&
+        b[12] === 0x56 && b[13] === 0x50 && b[14] === 0x38 &&
+        (b[15] === 0x20 || b[15] === 0x4c || b[15] === 0x58)) {
+      return { mime: "image/webp", ext: "webp" };
+    }
+    return null;
+  }
+
+  function bytesToBase64(input) {
+    var b = toUint8(input);
+    var parts = [], i, end, chunk, j, s;
+    for (i = 0; i < b.length; i += 8192) {
+      end = Math.min(i + 8192, b.length);
+      s = "";
+      for (j = i; j < end; j += 1) { s += String.fromCharCode(b[j]); }
+      parts.push(s);
+    }
+    chunk = parts.join("");
+    if (typeof btoa === "function") { return btoa(chunk); }
+    var chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    var out = "", a, c, d;
+    for (i = 0; i < b.length; i += 3) {
+      a = b[i];
+      c = i + 1 < b.length ? b[i + 1] : 0;
+      d = i + 2 < b.length ? b[i + 2] : 0;
+      out += chars[(a >> 2) & 63] + chars[((a & 3) << 4) | (c >> 4)];
+      out += i + 1 < b.length ? chars[((c & 15) << 2) | (d >> 6)] : "=";
+      out += i + 2 < b.length ? chars[d & 63] : "=";
+    }
+    return out;
+  }
+
+  function base64ToBytes(b64) {
+    var bin = atob(String(b64 || ""));
+    var out = new Uint8Array(bin.length), i;
+    for (i = 0; i < bin.length; i += 1) { out[i] = bin.charCodeAt(i); }
+    return out;
+  }
+
+  function bytesToDataUrl(bytes, mime) {
+    return "data:" + mime + ";base64," + bytesToBase64(bytes);
+  }
+
+  /* Pure-JS SHA-256 fallback so browser-only mode generates real SHA-256 media keys
+     even over plain HTTP LAN where crypto.subtle is unavailable. */
+  var SHA256_K = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+  ];
+
+  function sha256Js(input) {
+    var b = toUint8(input);
+    var len = b.length;
+    var bitLen = len * 8;
+    var padLen = ((len + 9 + 63) >> 6) << 6;
+    var buf = new Uint8Array(padLen);
+    buf.set(b, 0);
+    buf[len] = 0x80;
+    var hi = Math.floor(bitLen / 0x100000000);
+    var lo = bitLen >>> 0;
+    buf[padLen - 8] = (hi >>> 24) & 0xff;
+    buf[padLen - 7] = (hi >>> 16) & 0xff;
+    buf[padLen - 6] = (hi >>> 8) & 0xff;
+    buf[padLen - 5] = hi & 0xff;
+    buf[padLen - 4] = (lo >>> 24) & 0xff;
+    buf[padLen - 3] = (lo >>> 16) & 0xff;
+    buf[padLen - 2] = (lo >>> 8) & 0xff;
+    buf[padLen - 1] = lo & 0xff;
+
+    var h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+    var h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+    var w = new Int32Array(64);
+    var off, i, s0, s1, ch, maj, t1, t2, a, bb, c, d, e, f, g, h;
+    for (off = 0; off < padLen; off += 64) {
+      for (i = 0; i < 16; i += 1) {
+        w[i] = (buf[off + i * 4] << 24) | (buf[off + i * 4 + 1] << 16) | (buf[off + i * 4 + 2] << 8) | buf[off + i * 4 + 3];
+      }
+      for (i = 16; i < 64; i += 1) {
+        s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+        s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+      }
+      a = h0; bb = h1; c = h2; d = h3; e = h4; f = h5; g = h6; h = h7;
+      for (i = 0; i < 64; i += 1) {
+        s1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+        ch = (e & f) ^ ((~e) & g);
+        t1 = (h + s1 + ch + SHA256_K[i] + w[i]) | 0;
+        s0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+        maj = (a & bb) ^ (a & c) ^ (bb & c);
+        t2 = (s0 + maj) | 0;
+        h = g; g = f; f = e; e = (d + t1) | 0;
+        d = c; c = bb; bb = a; a = (t1 + t2) | 0;
+      }
+      h0 = (h0 + a) | 0; h1 = (h1 + bb) | 0; h2 = (h2 + c) | 0; h3 = (h3 + d) | 0;
+      h4 = (h4 + e) | 0; h5 = (h5 + f) | 0; h6 = (h6 + g) | 0; h7 = (h7 + h) | 0;
+    }
+    var words = [h0, h1, h2, h3, h4, h5, h6, h7], hex = "";
+    for (i = 0; i < 8; i += 1) {
+      hex += ("00000000" + (words[i] >>> 0).toString(16)).slice(-8);
+    }
+    return hex;
+  }
+
+  function sha256Hex(input) {
+    var b = toUint8(input);
+    if (typeof crypto !== "undefined" && crypto && crypto.subtle && typeof crypto.subtle.digest === "function") {
+      try {
+        var copy = b.slice().buffer;
+        return crypto.subtle.digest("SHA-256", copy).then(function (hashBuf) {
+          var arr = new Uint8Array(hashBuf), out = "", i;
+          for (i = 0; i < arr.length; i += 1) {
+            out += ("0" + arr[i].toString(16)).slice(-2);
+          }
+          return out;
+        }).catch(function () { return sha256Js(b); });
+      } catch (err) {
+        return Promise.resolve(sha256Js(b));
+      }
+    }
+    return Promise.resolve(sha256Js(b));
+  }
+
+  function validateTextAttachment(input, filename, claimedMime) {
+    var b = toUint8(input);
+    var name = sanitizeFilename(filename) || "attachment.txt";
+    if (!b.length) {
+      return { ok: false, error: name + " is empty." };
+    }
+    if (b.length > MAX_TEXT_FILE_BYTES) {
+      return { ok: false, error: name + " is " + formatBytes(b.length) + " (max 512 KiB for text/code files)." };
+    }
+    var i;
+    for (i = 0; i < b.length; i += 1) {
+      if (b[i] === 0x00) {
+        return { ok: false, error: name + " appears to be a binary file (null bytes are not allowed)." };
+      }
+    }
+    var decoded;
+    try {
+      decoded = new TextDecoder("utf-8", { fatal: true }).decode(b);
+    } catch (err) {
+      return { ok: false, error: name + " is not valid UTF-8 text (only UTF-8 text and code files are supported)." };
+    }
+    var norm = normalizeEol(decoded);
+    var lines = norm ? norm.split("\n").length : 0;
+    var mime = (typeof claimedMime === "string" && claimedMime.trim()) ? claimedMime.split(";")[0].trim().slice(0, 64) : "text/plain";
+    return { ok: true, name: name, mime: mime, size: b.length, lines: lines, text: norm };
+  }
+
+  function revokeBlobUrl(url) {
+    if (typeof url === "string" && url.indexOf("blob:") === 0 &&
+        typeof URL !== "undefined" && URL && typeof URL.revokeObjectURL === "function") {
+      try { URL.revokeObjectURL(url); } catch (err) { /* ignore */ }
+    }
+  }
+
+  function closeLightbox() {
+    var lb = $("img-lightbox");
+    var img = $("lightbox-img");
+    var cap = $("lightbox-caption");
+    if (img) { img.removeAttribute("src"); }
+    if (cap) { setText(cap, ""); }
+    setHidden(lb, true);
+  }
+
+  function openLightbox(url, caption) {
+    var lb = $("img-lightbox");
+    var img = $("lightbox-img");
+    var cap = $("lightbox-caption");
+    if (!lb || !img || !url) { return; }
+    img.setAttribute("src", url);
+    img.setAttribute("alt", caption || "Attached image");
+    if (cap) { setText(cap, caption || ""); }
+    setHidden(lb, false);
+  }
+
+  function revokeLogBlobUrls() {
+    closeLightbox();
+    var i;
+    for (i = 0; i < activeBlobUrls.length; i += 1) { revokeBlobUrl(activeBlobUrls[i]); }
+    activeBlobUrls = [];
+  }
+
+  function revokePendingBlobUrls() {
+    var i;
+    for (i = 0; i < pendingBlobUrls.length; i += 1) { revokeBlobUrl(pendingBlobUrls[i]); }
+    pendingBlobUrls = [];
+  }
+
+  function revokeAllBlobUrls() {
+    logRenderGen += 1;
+    revokeLogBlobUrls();
+    revokePendingBlobUrls();
+  }
+
+  function createTrackedBlobUrl(bytes, mime, bucket) {
+    if (typeof Blob === "function" && typeof URL !== "undefined" && URL && typeof URL.createObjectURL === "function") {
+      try {
+        var url = URL.createObjectURL(new Blob([bytes], { type: mime }));
+        if (typeof url === "string" && url.indexOf("blob:") === 0) {
+          bucket.push(url);
+          return url;
+        }
+      } catch (err) { /* fallback */ }
+    }
+    return bytesToDataUrl(bytes, mime);
+  }
+
+  function uploadImageToCache(imgItem) {
+    var dataUrl = bytesToDataUrl(imgItem.bytes, imgItem.mime);
+    if (chatState.storageMode === "disk") {
+      var hdrs = bearer();
+      hdrs["Content-Type"] = imgItem.mime;
+      if (imgItem.name) { hdrs["X-Filename"] = encodeURIComponent(imgItem.name); }
+      return fetch(END_MEDIA, {
+        method: "POST",
+        headers: hdrs,
+        body: imgItem.bytes,
+        cache: "no-store"
+      }).then(function (resp) {
+        return resp.json().then(function (data) {
+          if (!resp.ok) {
+            throw new Error((data && data.error && data.error.message) || ("Media upload failed (HTTP " + resp.status + ")"));
+          }
+          if (!data || !isValidMediaFilename(data.media_file)) {
+            throw new Error("Server returned invalid media metadata.");
+          }
+          mediaDataUrlCache[data.media_file] = dataUrl;
+          return {
+            meta: {
+              kind: "image",
+              name: imgItem.name,
+              mime: data.mime || imgItem.mime,
+              size: typeof data.size === "number" ? data.size : imgItem.size,
+              media_file: data.media_file,
+              sha256: data.sha256
+            },
+            dataUrl: dataUrl
+          };
+        });
+      });
+    }
+    return sha256Hex(imgItem.bytes).then(function (sha) {
+      var mediaFile = sha + "." + imgItem.ext;
+      var b64 = bytesToBase64(imgItem.bytes);
+      return idbPutMedia({ key: mediaFile, mime: imgItem.mime, size: imgItem.size, b64: b64 }).then(function () {
+        mediaDataUrlCache[mediaFile] = dataUrl;
+        return {
+          meta: {
+            kind: "image",
+            name: imgItem.name,
+            mime: imgItem.mime,
+            size: imgItem.size,
+            media_file: mediaFile,
+            sha256: sha
+          },
+          dataUrl: dataUrl
+        };
+      });
+    });
+  }
+
+  function fetchMediaBlobUrl(mediaFile, expectedGen) {
+    if (!isValidMediaFilename(mediaFile)) { return Promise.resolve(null); }
+    if (chatState.storageMode === "disk") {
+      return fetch(END_MEDIA + "/" + mediaFile, {
+        method: "GET",
+        headers: bearer(),
+        cache: "no-store"
+      }).then(function (resp) {
+        if (!resp.ok) { return null; }
+        var p = (typeof resp.blob === "function")
+          ? resp.blob()
+          : (typeof resp.arrayBuffer === "function"
+              ? resp.arrayBuffer().then(function (ab) { return new Blob([ab], { type: (resp.headers && resp.headers.get && resp.headers.get("content-type")) || "application/octet-stream" }); })
+              : Promise.resolve(null));
+        return p.then(function (blob) {
+          if (!blob || typeof URL === "undefined" || !URL || typeof URL.createObjectURL !== "function") { return null; }
+          var url = URL.createObjectURL(blob);
+          if (expectedGen !== logRenderGen || !state.authed) {
+            revokeBlobUrl(url);
+            return null;
+          }
+          activeBlobUrls.push(url);
+          return url;
+        });
+      }).catch(function () { return null; });
+    }
+    return idbGetMedia(mediaFile).then(function (rec) {
+      if (!rec || !rec.b64) { return null; }
+      var bytes = base64ToBytes(rec.b64);
+      var url = createTrackedBlobUrl(bytes, rec.mime || "image/png", activeBlobUrls);
+      if (expectedGen !== logRenderGen || !state.authed) {
+        revokeBlobUrl(url);
+        return null;
+      }
+      return url;
+    }).catch(function () { return null; });
+  }
+
+  function fetchMediaDataUrl(mediaFile, fallbackMime) {
+    if (!isValidMediaFilename(mediaFile)) { return Promise.resolve(null); }
+    if (Object.prototype.hasOwnProperty.call(mediaDataUrlCache, mediaFile)) {
+      return Promise.resolve(mediaDataUrlCache[mediaFile]);
+    }
+    if (chatState.storageMode === "disk") {
+      return fetch(END_MEDIA + "/" + mediaFile, {
+        method: "GET",
+        headers: bearer(),
+        cache: "no-store"
+      }).then(function (resp) {
+        if (!resp.ok) { return null; }
+        var mime = (resp.headers && typeof resp.headers.get === "function" && resp.headers.get("content-type")) || fallbackMime || "image/png";
+        mime = String(mime).split(";")[0].trim().toLowerCase();
+        var bufP = (typeof resp.arrayBuffer === "function")
+          ? resp.arrayBuffer()
+          : (typeof resp.blob === "function"
+              ? resp.blob().then(function (bl) { return bl && typeof bl.arrayBuffer === "function" ? bl.arrayBuffer() : null; })
+              : Promise.resolve(null));
+        return bufP.then(function (ab) {
+          if (!ab) { return null; }
+          var durl = bytesToDataUrl(new Uint8Array(ab), mime);
+          mediaDataUrlCache[mediaFile] = durl;
+          return durl;
+        });
+      }).catch(function () { return null; });
+    }
+    return idbGetMedia(mediaFile).then(function (rec) {
+      if (!rec || !rec.b64) { return null; }
+      var durl = "data:" + (rec.mime || fallbackMime || "image/png") + ";base64," + rec.b64;
+      mediaDataUrlCache[mediaFile] = durl;
+      return durl;
+    }).catch(function () { return null; });
+  }
+
+  function formatUserTextWithFiles(promptText, textAttachments) {
+    var parts = [];
+    var p = String(promptText || "");
+    if (p) { parts.push(p); }
+    var list = Array.isArray(textAttachments) ? textAttachments : [];
+    var i, f, fence, body, lang;
+    for (i = 0; i < list.length; i += 1) {
+      f = list[i];
+      if (!f || f.kind !== "text" || typeof f.text !== "string") { continue; }
+      body = f.text;
+      fence = "```";
+      while (body.indexOf(fence) >= 0) { fence += "`"; }
+      lang = fileFenceLang(f.name || "");
+      parts.push("Attached file: " + (f.name || "file.txt") + "\n" + fence + lang + "\n" + body + "\n" + fence);
+    }
+    return parts.join("\n\n");
+  }
+
+  function buildWireMessageFromDoc(msg, allowVision) {
+    var baseText = typeof msg.content === "string" ? msg.content : "";
+    var atts = Array.isArray(msg.attachments) ? msg.attachments : [];
+    var textAtts = [], imgAtts = [], i;
+    for (i = 0; i < atts.length; i += 1) {
+      if (atts[i] && atts[i].kind === "text") { textAtts.push(atts[i]); }
+      else if (atts[i] && atts[i].kind === "image") { imgAtts.push(atts[i]); }
+    }
+    var fullText = formatUserTextWithFiles(baseText, textAtts);
+    if (!imgAtts.length) {
+      return Promise.resolve({ role: "user", content: fullText });
+    }
+    if (!allowVision) {
+      var names = imgAtts.map(function (a) { return a.name || "image"; }).join(", ");
+      var note = "[Attached image(s) omitted: " + names + "]";
+      return Promise.resolve({ role: "user", content: fullText ? (fullText + "\n\n" + note) : note });
+    }
+    return Promise.all(imgAtts.map(function (att) {
+      if (att.dataUrl && att.dataUrl.indexOf("data:image/") === 0) {
+        return Promise.resolve(att.dataUrl);
+      }
+      if (att.media_file) {
+        return fetchMediaDataUrl(att.media_file, att.mime);
+      }
+      return Promise.resolve(null);
+    })).then(function (urls) {
+      var parts = [], k;
+      if (fullText) { parts.push({ type: "text", text: fullText }); }
+      for (k = 0; k < urls.length; k += 1) {
+        if (urls[k]) { parts.push({ type: "image_url", image_url: { url: urls[k] } }); }
+      }
+      if (!parts.length) { return { role: "user", content: fullText || "[image attached]" }; }
+      return { role: "user", content: parts };
+    });
+  }
+
+  function docHasSavedImages(doc) {
+    var msgs = (doc && Array.isArray(doc.messages)) ? doc.messages : [];
+    var i, j, atts;
+    for (i = 0; i < msgs.length; i += 1) {
+      atts = (msgs[i] && Array.isArray(msgs[i].attachments)) ? msgs[i].attachments : [];
+      for (j = 0; j < atts.length; j += 1) {
+        if (atts[j] && atts[j].kind === "image" && atts[j].media_file) { return true; }
+      }
+    }
+    return false;
+  }
+
+  function buildWireHistoryForSend(doc, allowVision) {
+    var msgs = (doc && Array.isArray(doc.messages)) ? doc.messages : [];
+    var promises = [], i, m;
+    for (i = 0; i < msgs.length; i += 1) {
+      m = msgs[i];
+      if (!m || typeof m !== "object") { continue; }
+      if (m.role === "user") {
+        promises.push(buildWireMessageFromDoc(m, allowVision));
+      } else if (m.role === "assistant") {
+        promises.push(Promise.resolve({ role: "assistant", content: typeof m.content === "string" ? m.content : "" }));
+      }
+    }
+    return Promise.all(promises);
+  }
+
+  function renderUserMsg(text, attachments, hadImage, previewMap, gen) {
     var art = el("article", "msg user");
     art.appendChild(el("div", "msg-role", "you"));
-    var shown = text || (hadImage ? "[image attached]" : "");
-    art.appendChild(el("div", "msg-body", shown));
-    if (imageUrl) {
-      var img = el("img", "msg-img");
-      img.setAttribute("src", imageUrl);
-      img.setAttribute("alt", "Attached image");
-      art.appendChild(img);
+    var atts = Array.isArray(attachments) ? attachments : [];
+    var imgAtts = [], textAtts = [], i;
+    for (i = 0; i < atts.length; i += 1) {
+      if (atts[i] && atts[i].kind === "image") { imgAtts.push(atts[i]); }
+      else if (atts[i] && atts[i].kind === "text") { textAtts.push(atts[i]); }
+    }
+    var shown = text || ((!imgAtts.length && !textAtts.length && hadImage) ? "[image attached]" : "");
+    if (shown) {
+      art.appendChild(el("div", "msg-body", shown));
+    }
+
+    if (imgAtts.length || textAtts.length) {
+      var attWrap = el("div", "msg-attachments");
+      if (imgAtts.length) {
+        var grid = el("div", "msg-img-grid");
+        for (i = 0; i < imgAtts.length; i += 1) {
+          (function (att) {
+            var card = el("div", "msg-img-card");
+            var capText = (att.name || "image") + (typeof att.size === "number" ? (" \u00b7 " + formatBytes(att.size)) : "");
+            var immediateUrl = (previewMap && att.media_file && previewMap[att.media_file]) || null;
+            if (immediateUrl) {
+              var im = el("img", "msg-img");
+              im.setAttribute("src", immediateUrl);
+              im.setAttribute("alt", att.name || "Attached image");
+              im.addEventListener("click", function () { openLightbox(immediateUrl, capText); });
+              card.appendChild(im);
+            } else if (att.media_file && isValidMediaFilename(att.media_file)) {
+              var ph = el("div", "msg-img-placeholder", "Loading image...");
+              card.appendChild(ph);
+              var myGen = (gen !== undefined && gen !== null) ? gen : logRenderGen;
+              fetchMediaBlobUrl(att.media_file, myGen).then(function (blobUrl) {
+                if (myGen !== logRenderGen || !ph.parentNode) { return; }
+                if (!blobUrl) {
+                  setText(ph, "Image unavailable");
+                  return;
+                }
+                var loadedImg = el("img", "msg-img");
+                loadedImg.setAttribute("src", blobUrl);
+                loadedImg.setAttribute("alt", att.name || "Attached image");
+                loadedImg.addEventListener("click", function () { openLightbox(blobUrl, capText); });
+                card.insertBefore(loadedImg, ph);
+                card.removeChild(ph);
+              });
+            } else {
+              card.appendChild(el("div", "msg-img-placeholder", "[image attached]"));
+            }
+            card.appendChild(el("div", "msg-img-cap", capText));
+            grid.appendChild(card);
+          }(imgAtts[i]));
+        }
+        attWrap.appendChild(grid);
+      }
+      if (textAtts.length) {
+        var fileList = el("div", "msg-files");
+        for (i = 0; i < textAtts.length; i += 1) {
+          (function (att) {
+            var det = el("details", "msg-file");
+            var sum = el("summary");
+            sum.appendChild(el("span", "chip", fileExtBadge(att.name || "txt")));
+            sum.appendChild(el("span", null, att.name || "file.txt"));
+            var infoBits = [];
+            if (typeof att.size === "number") { infoBits.push(formatBytes(att.size)); }
+            if (typeof att.lines === "number") { infoBits.push(String(att.lines) + (att.lines === 1 ? " line" : " lines")); }
+            if (infoBits.length) { sum.appendChild(el("span", "faint", infoBits.join(" \u00b7 "))); }
+            det.appendChild(sum);
+            var body = el("div", "msg-file-body");
+            var head = el("div", "msg-file-head");
+            head.appendChild(el("span", null, att.mime || "text/plain"));
+            head.appendChild(copyButton(function () { return att.text || ""; }, "Copy file"));
+            body.appendChild(head);
+            var pre = el("pre");
+            pre.appendChild(el("code", null, att.text || ""));
+            body.appendChild(pre);
+            det.appendChild(body);
+            fileList.appendChild(det);
+          }(textAtts[i]));
+        }
+        attWrap.appendChild(fileList);
+      }
+      art.appendChild(attWrap);
     } else if (hadImage && text) {
       art.appendChild(el("div", "turn-stats", "[image was attached in this turn]"));
     }
+
     var tools = el("div", "msg-tools");
-    tools.appendChild(copyButton(function () { return text || ""; }, "Copy"));
+    tools.appendChild(copyButton(function () { return formatUserTextWithFiles(text || "", textAtts); }, "Copy"));
     art.appendChild(tools);
     $("chat-log").appendChild(art);
   }
 
   function renderActiveChatLog() {
+    logRenderGen += 1;
+    var gen = logRenderGen;
+    revokeLogBlobUrls();
     var chat = currentChatObj();
     var msgs = Array.isArray(chat.messages) ? chat.messages : [];
     state.history = [];
@@ -1745,14 +2501,19 @@
       return;
     }
     clearNode($("chat-log"));
-    var i, t;
+    var i, t, atts, textAtts, histText;
     for (i = 0; i < msgs.length; i += 1) {
       t = msgs[i];
       if (!t || typeof t !== "object") { continue; }
       if (t.role === "user") {
         var uText = typeof t.content === "string" ? t.content : "";
-        renderUserMsg(uText, null, !!(t.had_image || t.hadImage));
-        if (uText) { state.history.push({ role: "user", content: uText }); }
+        atts = Array.isArray(t.attachments) ? t.attachments : [];
+        textAtts = atts.filter(function (a) { return a && a.kind === "text"; });
+        renderUserMsg(uText, atts, !!(t.had_image || t.hadImage), null, gen);
+        histText = formatUserTextWithFiles(uText, textAtts);
+        if (histText || atts.length || t.had_image || t.hadImage) {
+          state.history.push({ role: "user", content: histText || "[image attached]" });
+        }
       } else if (t.role === "assistant") {
         var aText = typeof t.content === "string" ? t.content : "";
         renderSavedAssistantTurn(t, i === msgs.length - 1);
@@ -1782,33 +2543,252 @@
     renderSidebar();
   }
 
-  /* ------------------------------ image attachment ----------------------------------- */
-  function clearPendingImage() {
-    state.pendingImage = null;
+  /* ------------------------------ composer attachments ------------------------------- */
+  function renderPendingAttachments() {
     var prev = $("attach-preview");
-    if (prev) {
-      clearNode(prev);
-      setHidden(prev, true);
-    }
-    var fileIn = $("image-input");
-    if (fileIn) { fileIn.value = ""; }
-  }
-
-  function setPendingImage(name, dataUrl) {
-    state.pendingImage = { name: name, dataUrl: dataUrl };
-    var prev = $("attach-preview");
+    state.pendingImage = chatState.pendingImages.length ? chatState.pendingImages[0] : null;
     if (!prev) { return; }
     clearNode(prev);
-    var img = el("img", "attach-thumb");
-    img.setAttribute("src", dataUrl);
-    img.setAttribute("alt", name || "Attached image");
-    prev.appendChild(img);
-    prev.appendChild(el("span", null, name || "image"));
-    var rm = el("button", "tiny ghost", "Remove");
-    rm.type = "button";
-    rm.addEventListener("click", clearPendingImage);
-    prev.appendChild(rm);
+    var total = chatState.pendingImages.length + chatState.pendingFiles.length;
+    if (!total) {
+      setHidden(prev, true);
+      updateContextMeter();
+      return;
+    }
+
+    var summaryParts = [];
+    if (chatState.pendingImages.length) {
+      summaryParts.push(String(chatState.pendingImages.length) + "/" + String(MAX_IMAGES_PER_MSG) + " image" + (chatState.pendingImages.length === 1 ? "" : "s"));
+    }
+    if (chatState.pendingFiles.length) {
+      summaryParts.push(String(chatState.pendingFiles.length) + "/" + String(MAX_TEXT_FILES_PER_MSG) + " file" + (chatState.pendingFiles.length === 1 ? "" : "s"));
+    }
+    if (total > 1) {
+      var sumBar = el("div", "attach-summary");
+      sumBar.appendChild(el("span", null, summaryParts.join(" \u00b7 ")));
+      var clearAll = el("button", "tiny ghost", "Clear attachments");
+      clearAll.type = "button";
+      clearAll.addEventListener("click", clearPendingAttachments);
+      sumBar.appendChild(clearAll);
+      prev.appendChild(sumBar);
+    }
+
+    var list = el("div", "attach-list");
+    var i;
+    for (i = 0; i < chatState.pendingImages.length; i += 1) {
+      (function (item) {
+        var row = el("div", "attach-item attach-item-img");
+        var img = el("img", "attach-thumb");
+        img.setAttribute("src", item.previewUrl);
+        img.setAttribute("alt", item.name || "Attached image");
+        img.addEventListener("click", function () { openLightbox(item.previewUrl, item.name + " \u00b7 " + formatBytes(item.size)); });
+        row.appendChild(img);
+        var meta = el("div", "attach-meta");
+        meta.appendChild(el("span", "attach-name", item.name));
+        meta.appendChild(el("span", "attach-sub", item.ext.toUpperCase() + " \u00b7 " + formatBytes(item.size)));
+        row.appendChild(meta);
+        var rm = el("button", "tiny ghost", "Remove");
+        rm.type = "button";
+        rm.setAttribute("aria-label", "Remove " + item.name);
+        rm.addEventListener("click", function () { removePendingAttachment("image", item.id); });
+        row.appendChild(rm);
+        list.appendChild(row);
+      }(chatState.pendingImages[i]));
+    }
+    for (i = 0; i < chatState.pendingFiles.length; i += 1) {
+      (function (item) {
+        var row = el("div", "attach-item attach-item-file");
+        row.appendChild(el("span", "attach-ext", fileExtBadge(item.name)));
+        var meta = el("div", "attach-meta");
+        meta.appendChild(el("span", "attach-name", item.name));
+        meta.appendChild(el("span", "attach-sub", formatBytes(item.size) + " \u00b7 " + String(item.lines) + (item.lines === 1 ? " line" : " lines")));
+        row.appendChild(meta);
+        var rm = el("button", "tiny ghost", "Remove");
+        rm.type = "button";
+        rm.setAttribute("aria-label", "Remove " + item.name);
+        rm.addEventListener("click", function () { removePendingAttachment("text", item.id); });
+        row.appendChild(rm);
+        list.appendChild(row);
+      }(chatState.pendingFiles[i]));
+    }
+    prev.appendChild(list);
     setHidden(prev, false);
+    updateContextMeter();
+  }
+
+  function clearPendingImages() {
+    revokePendingBlobUrls();
+    chatState.pendingImages = [];
+    state.pendingImage = null;
+    if ($("image-input")) { $("image-input").value = ""; }
+    renderPendingAttachments();
+  }
+
+  function clearPendingAttachments() {
+    revokePendingBlobUrls();
+    chatState.pendingImages = [];
+    chatState.pendingFiles = [];
+    state.pendingImage = null;
+    if ($("image-input")) { $("image-input").value = ""; }
+    if ($("file-input")) { $("file-input").value = ""; }
+    renderPendingAttachments();
+  }
+
+  function removePendingAttachment(kind, id) {
+    if (kind === "image") {
+      chatState.pendingImages = chatState.pendingImages.filter(function (item) {
+        if (item.id === id) {
+          revokeBlobUrl(item.previewUrl);
+          var idx = pendingBlobUrls.indexOf(item.previewUrl);
+          if (idx >= 0) { pendingBlobUrls.splice(idx, 1); }
+          return false;
+        }
+        return true;
+      });
+    } else {
+      chatState.pendingFiles = chatState.pendingFiles.filter(function (item) { return item.id !== id; });
+    }
+    renderPendingAttachments();
+  }
+
+  function addPendingImageBytes(input, filename, claimedMime) {
+    if (!modelSupportsVision(state.model)) {
+      var vmsg = "Vision is off on this model. Restart B-Line with XEN_VISION=1 on a vision-capable model to attach images.";
+      setMsg($("chat-msg"), vmsg, "warn");
+      return { ok: false, error: vmsg };
+    }
+    if (chatState.pendingImages.length >= MAX_IMAGES_PER_MSG) {
+      var cmsg = "Maximum " + String(MAX_IMAGES_PER_MSG) + " images per message.";
+      setMsg($("chat-msg"), cmsg, "warn");
+      return { ok: false, error: cmsg };
+    }
+    var bytes = toUint8(input);
+    var name = sanitizeFilename(filename) || "image";
+    if (!bytes.length) {
+      var emsg = name + " is empty.";
+      setMsg($("chat-msg"), emsg, "warn");
+      return { ok: false, error: emsg };
+    }
+    if (bytes.length > MAX_IMAGE_BYTES) {
+      var smsg = name + " is " + formatBytes(bytes.length) + " (max 6 MiB per image).";
+      setMsg($("chat-msg"), smsg, "warn");
+      return { ok: false, error: smsg };
+    }
+    var cm = (typeof claimedMime === "string") ? claimedMime.split(";")[0].trim().toLowerCase() : "";
+    if (cm && DISALLOWED_IMAGE_MIMES[cm]) {
+      var dmsg = name + ": only PNG, JPEG, and WebP images are supported (SVG/GIF/HTML are rejected).";
+      setMsg($("chat-msg"), dmsg, "warn");
+      return { ok: false, error: dmsg };
+    }
+    var sniff = sniffImageBytes(bytes);
+    if (!sniff) {
+      var mmsg = name + " is not a valid PNG, JPEG, or WebP image (magic-byte check failed).";
+      setMsg($("chat-msg"), mmsg, "warn");
+      return { ok: false, error: mmsg };
+    }
+    var previewUrl = createTrackedBlobUrl(bytes, sniff.mime, pendingBlobUrls);
+    var item = {
+      id: makeSafeId("img"),
+      kind: "image",
+      name: name,
+      mime: sniff.mime,
+      ext: sniff.ext,
+      size: bytes.length,
+      bytes: bytes,
+      previewUrl: previewUrl
+    };
+    chatState.pendingImages.push(item);
+    renderPendingAttachments();
+    return { ok: true, item: item };
+  }
+
+  function addPendingTextBytes(input, filename, claimedMime) {
+    if (chatState.pendingFiles.length >= MAX_TEXT_FILES_PER_MSG) {
+      var cmsg = "Maximum " + String(MAX_TEXT_FILES_PER_MSG) + " text/code files per message.";
+      setMsg($("chat-msg"), cmsg, "warn");
+      return { ok: false, error: cmsg };
+    }
+    var res = validateTextAttachment(input, filename, claimedMime);
+    if (!res.ok) {
+      setMsg($("chat-msg"), res.error, "warn");
+      return res;
+    }
+    var item = {
+      id: makeSafeId("txt"),
+      kind: "text",
+      name: res.name,
+      mime: res.mime,
+      size: res.size,
+      lines: res.lines,
+      text: res.text
+    };
+    chatState.pendingFiles.push(item);
+    renderPendingAttachments();
+    return { ok: true, item: item };
+  }
+
+  function readFileBytes(file) {
+    if (file && typeof file.arrayBuffer === "function") {
+      return file.arrayBuffer().then(function (ab) { return new Uint8Array(ab); });
+    }
+    return new Promise(function (resolve, reject) {
+      var reader = new FileReader();
+      reader.addEventListener("load", function () { resolve(toUint8(reader.result)); });
+      reader.addEventListener("error", function () { reject(new Error("Could not read file.")); });
+      reader.readAsArrayBuffer(file);
+    });
+  }
+
+  function isLikelyImageFile(file, bytes) {
+    if (sniffImageBytes(bytes) !== null) { return true; }
+    var ft = (file && typeof file.type === "string") ? file.type.split(";")[0].trim().toLowerCase() : "";
+    if (ft.indexOf("image/") === 0) { return true; }
+    var fn = (file && typeof file.name === "string") ? file.name : "";
+    return /\.(?:png|jpe?g|webp|gif|svg|svgz|bmp|ico|tiff?|avif|heic)$/i.test(fn);
+  }
+
+  function handleIncomingFiles(fileList, forceKind) {
+    var files = [];
+    var i;
+    if (fileList && typeof fileList.length === "number") {
+      for (i = 0; i < fileList.length; i += 1) {
+        if (fileList[i]) { files.push(fileList[i]); }
+      }
+    }
+    if (!files.length) { return Promise.resolve({ added: 0, errors: [] }); }
+    var added = 0;
+    var errors = [];
+    var chain = Promise.resolve();
+    files.forEach(function (file) {
+      chain = chain.then(function () {
+        var name = sanitizeFilename(file.name) || (forceKind === "image" ? "pasted-image.png" : "attachment.txt");
+        var ft = (typeof file.type === "string") ? file.type : "";
+        var maxPre = (forceKind === "text") ? MAX_TEXT_FILE_BYTES : MAX_IMAGE_BYTES;
+        if (typeof file.size === "number" && file.size > maxPre && forceKind !== "auto") {
+          errors.push(name + " exceeds the " + (forceKind === "text" ? "512 KiB" : "6 MiB") + " limit.");
+          return null;
+        }
+        if (typeof file.size === "number" && file.size > MAX_IMAGE_BYTES) {
+          errors.push(name + " exceeds the 6 MiB limit.");
+          return null;
+        }
+        return readFileBytes(file).then(function (bytes) {
+          var asImg = forceKind === "image" || (forceKind !== "text" && isLikelyImageFile(file, bytes));
+          var r = asImg ? addPendingImageBytes(bytes, name, ft) : addPendingTextBytes(bytes, name, ft);
+          if (r.ok) { added += 1; } else if (r.error) { errors.push(r.error); }
+        }).catch(function () {
+          errors.push("Could not read " + name + ".");
+        });
+      });
+    });
+    return chain.then(function () {
+      if (errors.length) {
+        setMsg($("chat-msg"), errors[0], "warn");
+      } else if (added > 0) {
+        setMsg($("chat-msg"), "", null);
+      }
+      return { added: added, errors: errors };
+    });
   }
 
   function syncModelControls() {
@@ -1826,9 +2806,19 @@
       sel.value = spec.levels.indexOf(prev) >= 0 ? prev : spec.def;
     }
     var canVision = modelSupportsVision(state.model);
-    setHidden($("attach-btn"), !canVision);
-    if (!canVision && state.pendingImage) {
-      clearPendingImage();
+    var attachBtn = $("attach-btn");
+    if (attachBtn) {
+      setHidden(attachBtn, false);
+      attachBtn.disabled = !canVision;
+      attachBtn.setAttribute("aria-disabled", canVision ? "false" : "true");
+      attachBtn.setAttribute("title", canVision
+        ? "Attach PNG, JPEG, or WebP images (up to 6 MiB, max 4 per message)"
+        : "Vision is off on this server. Start with XEN_VISION=1 on a vision-capable model to attach images.");
+    }
+    setHidden($("vision-note"), canVision);
+    if (!canVision && chatState.pendingImages.length) {
+      clearPendingImages();
+      setMsg($("chat-msg"), "Cleared pending image(s): selected model does not accept image input (start with XEN_VISION=1).", "warn");
     }
     updateContextMeter();
   }
@@ -1836,7 +2826,9 @@
   /* ------------------------------ chat lifecycle actions ----------------------------- */
   function newChat() {
     stopStream(true);
-    clearPendingImage();
+    clearPendingAttachments();
+    logRenderGen += 1;
+    revokeLogBlobUrls();
     chatState.activeChat = null;
     chatState.lastUsage = null;
     chatState.draft = makeEmptyChat(state.model);
@@ -1852,7 +2844,9 @@
 
   function clearChatHistory() {
     stopStream(true);
-    clearPendingImage();
+    clearPendingAttachments();
+    revokeAllBlobUrls();
+    mediaDataUrlCache = {};
     chatState.confirmClearAll = false;
     return storeClearChats().then(function () {
       chatState.chats = [];
@@ -1872,7 +2866,7 @@
 
   function selectSavedChat(id) {
     stopStream(true);
-    clearPendingImage();
+    clearPendingAttachments();
     setMsg($("chat-msg"), "", null);
     if (!id) {
       newChat();
@@ -2105,61 +3099,141 @@
   }
 
   function sendChat() {
-    if (state.streaming) { return; }
+    if (state.streaming || chatState.uploading) { return Promise.resolve(null); }
     var input = $("prompt-input");
     var text = input ? input.value.trim() : "";
-    var img = state.pendingImage;
-    if (!text && !img) { setMsg($("chat-msg"), "Type something first.", "warn"); return; }
-    if (!state.model) { setMsg($("chat-msg"), "No model selected - the endpoint returned no models.", "warn"); return; }
+    var pendingImgs = chatState.pendingImages.slice();
+    var pendingFiles = chatState.pendingFiles.slice();
+    if (!text && !pendingImgs.length && !pendingFiles.length) {
+      setMsg($("chat-msg"), "Type a message or attach a file/image first.", "warn");
+      return Promise.resolve(null);
+    }
+    if (!state.model) {
+      setMsg($("chat-msg"), "No model selected - the endpoint returned no models.", "warn");
+      return Promise.resolve(null);
+    }
+    var canVision = modelSupportsVision(state.model);
+    if (pendingImgs.length > 0 && !canVision) {
+      setMsg($("chat-msg"), "Vision is off on this model. Start B-Line with XEN_VISION=1 on a vision-capable model.", "warn");
+      return Promise.resolve(null);
+    }
 
     setMsg($("chat-msg"), "", null);
     var isNew = !(chatState.activeChat && chatState.activeChat.id);
     var doc = isNew ? Object.assign({}, chatState.draft) : chatState.activeChat;
+    var firstTitle = text || (pendingImgs.length ? pendingImgs[0].name : (pendingFiles.length ? pendingFiles[0].name : "New chat"));
     if (isNew) {
-      clearNode($("chat-log"));
-      doc.title = String(text || (img ? img.name : "Image")).replace(/\s+/g, " ").trim().slice(0, 64) || "New chat";
+      doc.title = String(firstTitle).replace(/\s+/g, " ").trim().slice(0, 64) || "New chat";
       doc.messages = [];
     }
     doc.model = state.model;
     doc.system_prompt = $("system-prompt-input") ? $("system-prompt-input").value.slice(0, MAX_SYSTEM_PROMPT_LEN) : (doc.system_prompt || "");
     doc.params = readSamplingInputs();
 
-    renderUserMsg(text, img ? img.dataUrl : null, !!img);
-    var wireContent = text;
-    if (img) {
-      wireContent = [];
-      if (text) { wireContent.push({ type: "text", text: text }); }
-      wireContent.push({ type: "image_url", image_url: { url: img.dataUrl } });
-    }
-    state.history.push({ role: "user", content: wireContent });
-    doc.messages.push({
-      id: "m-" + String(doc.messages.length + 1),
-      role: "user",
-      content: text,
-      had_image: !!img || undefined,
-      created_at: Date.now() / 1000
+    var textAtts = pendingFiles.map(function (f) {
+      return { kind: "text", name: f.name, mime: f.mime, size: f.size, lines: f.lines, text: f.text };
     });
-    updateHeaderTitle();
-    updateContextMeter();
-    if (input) { input.value = ""; }
-    if (img) { clearPendingImage(); }
 
-    streamCompletion(doc, isNew, state.history);
+    /* Fast synchronous path when no images exist in this message or earlier in the chat. */
+    if (!pendingImgs.length && !docHasSavedImages(doc)) {
+      if (isNew) { clearNode($("chat-log")); }
+      var fullText = formatUserTextWithFiles(text, textAtts);
+      renderUserMsg(text, textAtts, false, null, logRenderGen);
+      state.history.push({ role: "user", content: fullText });
+      doc.messages.push({
+        id: "m-" + String(doc.messages.length + 1),
+        role: "user",
+        content: text,
+        attachments: textAtts.length ? textAtts : undefined,
+        created_at: Date.now() / 1000
+      });
+      updateHeaderTitle();
+      updateContextMeter();
+      if (input) { input.value = ""; }
+      if (pendingFiles.length) { clearPendingAttachments(); }
+      return streamCompletion(doc, isNew, state.history);
+    }
+
+    /* Async vision path: cache images to SHA-256 media store (never base64 in chat JSON),
+       then forward data: URIs to /v1/chat/completions. */
+    chatState.uploading = true;
+    setBusy(true);
+    if (pendingImgs.length) {
+      setMsg($("chat-msg"), "Caching " + String(pendingImgs.length) + (pendingImgs.length === 1 ? " image..." : " images..."), null);
+    }
+
+    return Promise.all(pendingImgs.map(uploadImageToCache)).then(function (uploaded) {
+      var imgMetas = [];
+      var dataUrls = [];
+      var previewMap = {};
+      var i;
+      for (i = 0; i < uploaded.length; i += 1) {
+        imgMetas.push(uploaded[i].meta);
+        dataUrls.push(uploaded[i].dataUrl);
+        previewMap[uploaded[i].meta.media_file] = createTrackedBlobUrl(
+          pendingImgs[i].bytes, uploaded[i].meta.mime, activeBlobUrls
+        );
+      }
+      var allAtts = imgMetas.concat(textAtts);
+      return buildWireHistoryForSend(doc, canVision).then(function (priorWire) {
+        if (isNew) { clearNode($("chat-log")); }
+        renderUserMsg(text, allAtts, imgMetas.length > 0, previewMap, logRenderGen);
+
+        var fullText2 = formatUserTextWithFiles(text, textAtts);
+        var wireContent;
+        if (dataUrls.length) {
+          wireContent = [];
+          if (fullText2) { wireContent.push({ type: "text", text: fullText2 }); }
+          for (i = 0; i < dataUrls.length; i += 1) {
+            wireContent.push({ type: "image_url", image_url: { url: dataUrls[i] } });
+          }
+        } else {
+          wireContent = fullText2;
+        }
+        var nextWire = priorWire.concat([{ role: "user", content: wireContent }]);
+        state.history.push({ role: "user", content: wireContent });
+        doc.messages.push({
+          id: "m-" + String(doc.messages.length + 1),
+          role: "user",
+          content: text,
+          had_image: imgMetas.length > 0 || undefined,
+          attachments: allAtts.length ? allAtts : undefined,
+          created_at: Date.now() / 1000
+        });
+        updateHeaderTitle();
+        updateContextMeter();
+        if (input) { input.value = ""; }
+        clearPendingAttachments();
+        setMsg($("chat-msg"), "", null);
+        chatState.uploading = false;
+        return streamCompletion(doc, isNew, nextWire);
+      });
+    }).catch(function (err) {
+      chatState.uploading = false;
+      setBusy(false);
+      setMsg($("chat-msg"), (err && err.message) ? err.message : "Image upload failed.", "bad");
+      return null;
+    });
   }
 
   function regenerateLast() {
-    if (state.streaming) { return; }
+    if (state.streaming || chatState.uploading) { return Promise.resolve(null); }
     var doc = chatState.activeChat;
-    if (!doc || !Array.isArray(doc.messages) || doc.messages.length < 1) { return; }
+    if (!doc || !Array.isArray(doc.messages) || doc.messages.length < 1) { return Promise.resolve(null); }
     if (doc.messages[doc.messages.length - 1].role === "assistant") {
       doc.messages.pop();
     }
     if (!doc.messages.length || doc.messages[doc.messages.length - 1].role !== "user") {
-      return;
+      return Promise.resolve(null);
     }
     setMsg($("chat-msg"), "", null);
     renderActiveChatLog();
-    streamCompletion(doc, false, state.history);
+    if (!docHasSavedImages(doc)) {
+      return streamCompletion(doc, false, state.history);
+    }
+    return buildWireHistoryForSend(doc, modelSupportsVision(state.model)).then(function (wireHist) {
+      return streamCompletion(doc, false, wireHist);
+    });
   }
 
   /* --------------------------------- unlock / lock hooks ----------------------------- */
@@ -2196,7 +3270,10 @@
 
   function onLock() {
     stopStream(true);
-    clearPendingImage();
+    clearPendingAttachments();
+    revokeAllBlobUrls();
+    mediaDataUrlCache = {};
+    chatState.uploading = false;
     chatState.chats = [];
     chatState.activeChat = null;
     chatState.draft = makeEmptyChat("");
@@ -2379,37 +3456,84 @@
       $("enter-send-chk").addEventListener("change", updateComposerHint);
     }
     updateComposerHint();
+    if ($("attach-file-btn") && $("file-input")) {
+      $("attach-file-btn").addEventListener("click", function () { $("file-input").click(); });
+      $("file-input").addEventListener("change", function () {
+        var files = $("file-input").files;
+        if (!files || !files.length) { return; }
+        handleIncomingFiles(files, "text").then(function () {
+          if ($("file-input")) { $("file-input").value = ""; }
+        });
+      });
+    }
     if ($("attach-btn") && $("image-input")) {
-      $("attach-btn").addEventListener("click", function () { $("image-input").click(); });
+      $("attach-btn").addEventListener("click", function () {
+        if (!modelSupportsVision(state.model)) {
+          setMsg($("chat-msg"), "Vision is off on this server. Start B-Line with XEN_VISION=1 on a vision-capable model to attach images.", "warn");
+          return;
+        }
+        $("image-input").click();
+      });
       $("image-input").addEventListener("change", function () {
         var files = $("image-input").files;
         if (!files || !files.length) { return; }
-        var file = files[0];
-        if (!file.type || file.type.indexOf("image/") !== 0) {
-          setMsg($("chat-msg"), "Pick an image file (PNG, JPEG, WebP, GIF).", "warn");
-          clearPendingImage();
-          return;
-        }
-        if (file.size > MAX_IMAGE_BYTES) {
-          setMsg($("chat-msg"), "Image is larger than 20 MiB.", "warn");
-          clearPendingImage();
-          return;
-        }
-        var reader = new FileReader();
-        reader.addEventListener("load", function () {
-          if (typeof reader.result === "string" && reader.result.indexOf("data:image/") === 0) {
-            setPendingImage(file.name || "image", reader.result);
-            setMsg($("chat-msg"), "", null);
-          }
+        handleIncomingFiles(files, "image").then(function () {
+          if ($("image-input")) { $("image-input").value = ""; }
         });
-        reader.addEventListener("error", function () {
-          setMsg($("chat-msg"), "Could not read that image file.", "bad");
-          clearPendingImage();
-        });
-        reader.readAsDataURL(file);
+      });
+    }
+    if ($("chat-composer")) {
+      var comp = $("chat-composer");
+      var dropHint = $("composer-drop-hint");
+      comp.addEventListener("dragenter", function (ev) {
+        ev.preventDefault();
+        dragDepth += 1;
+        comp.className = "composer card drag-over";
+        setHidden(dropHint, false);
+      });
+      comp.addEventListener("dragover", function (ev) {
+        ev.preventDefault();
+      });
+      comp.addEventListener("dragleave", function (ev) {
+        ev.preventDefault();
+        dragDepth = Math.max(0, dragDepth - 1);
+        if (dragDepth === 0) {
+          comp.className = "composer card";
+          setHidden(dropHint, true);
+        }
+      });
+      comp.addEventListener("drop", function (ev) {
+        ev.preventDefault();
+        dragDepth = 0;
+        comp.className = "composer card";
+        setHidden(dropHint, true);
+        var dt = ev.dataTransfer;
+        if (dt && dt.files && dt.files.length) {
+          handleIncomingFiles(dt.files, "auto");
+        }
       });
     }
     if ($("prompt-input")) {
+      $("prompt-input").addEventListener("paste", function (ev) {
+        var cd = ev.clipboardData;
+        if (!cd) { return; }
+        var pasted = [];
+        var i;
+        if (cd.files && cd.files.length) {
+          for (i = 0; i < cd.files.length; i += 1) { pasted.push(cd.files[i]); }
+        } else if (cd.items && cd.items.length) {
+          for (i = 0; i < cd.items.length; i += 1) {
+            if (cd.items[i] && cd.items[i].kind === "file" && typeof cd.items[i].getAsFile === "function") {
+              var f = cd.items[i].getAsFile();
+              if (f) { pasted.push(f); }
+            }
+          }
+        }
+        if (pasted.length) {
+          ev.preventDefault();
+          handleIncomingFiles(pasted, "auto");
+        }
+      });
       $("prompt-input").addEventListener("keydown", function (ev) {
         if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); sendChat(); return; }
         if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && $("enter-send-chk") && $("enter-send-chk").checked) {
@@ -2418,6 +3542,20 @@
         }
       });
     }
+    if ($("lightbox-close")) {
+      $("lightbox-close").addEventListener("click", closeLightbox);
+    }
+    if ($("img-lightbox")) {
+      $("img-lightbox").addEventListener("click", function (ev) {
+        if (ev.target === $("img-lightbox")) { closeLightbox(); }
+      });
+    }
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape" && $("img-lightbox") && !$("img-lightbox").hasAttribute("hidden")) {
+        closeLightbox();
+      }
+    });
+    window.addEventListener("beforeunload", revokeAllBlobUrls);
 
     Core.registerHook("onUnlock", onUnlock);
     Core.registerHook("onLock", onLock);
@@ -2436,8 +3574,21 @@
     applySSEPayload: applySSEPayload,
     buildChatBody: buildChatBody,
     buildWireMessages: buildWireMessages,
+    buildWireMessageFromDoc: buildWireMessageFromDoc,
+    formatUserTextWithFiles: formatUserTextWithFiles,
     renderMarkdown: renderMarkdown,
     isSafeHref: isSafeHref,
+    isValidMediaFilename: isValidMediaFilename,
+    sniffImageBytes: sniffImageBytes,
+    sha256Hex: sha256Hex,
+    validateTextAttachment: validateTextAttachment,
+    addPendingImageBytes: addPendingImageBytes,
+    addPendingTextBytes: addPendingTextBytes,
+    removePendingAttachment: removePendingAttachment,
+    clearPendingAttachments: clearPendingAttachments,
+    handleIncomingFiles: handleIncomingFiles,
+    revokeAllBlobUrls: revokeAllBlobUrls,
+    formatBytes: formatBytes,
     newChat: newChat,
     clearChatHistory: clearChatHistory,
     selectSavedChat: selectSavedChat,

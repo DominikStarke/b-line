@@ -369,7 +369,92 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px
 .msg-role { font-size: 11.5px; text-transform: uppercase; letter-spacing: .6px; color: var(--faint); margin-bottom: 5px; }
 .msg-body { overflow-wrap: anywhere; font-size: 14.5px; }
 .msg.user .msg-body, .msg.system .msg-body { white-space: pre-wrap; }
-.msg-img { display: block; max-width: 320px; max-height: 240px; width: auto; height: auto; border-radius: 8px; border: 1px solid var(--line); margin-top: 8px; }
+.msg-attachments { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.msg-img-grid { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-start; }
+.msg-img-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  max-width: 240px;
+}
+.msg-img {
+  display: block;
+  max-width: 226px;
+  max-height: 180px;
+  width: auto;
+  height: auto;
+  border-radius: 6px;
+  border: 1px solid var(--line-soft);
+  cursor: zoom-in;
+}
+.msg-img-cap {
+  font-size: 11.5px;
+  color: var(--faint);
+  font-family: var(--mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.msg-img-placeholder {
+  width: 140px;
+  height: 76px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  border: 1px dashed var(--line);
+  color: var(--faint);
+  font-size: 11.5px;
+  font-family: var(--mono);
+  text-align: center;
+  padding: 6px;
+}
+.msg-files { display: flex; flex-direction: column; gap: 6px; }
+details.msg-file {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  overflow: hidden;
+}
+details.msg-file > summary {
+  cursor: pointer;
+  padding: 6px 10px;
+  font-size: 12.5px;
+  color: var(--dim);
+  font-family: var(--mono);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.msg-file-body {
+  border-top: 1px solid var(--line-soft);
+  padding: 8px 10px;
+  background: var(--panel-2);
+}
+.msg-file-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 11.5px;
+  color: var(--faint);
+  font-family: var(--mono);
+}
+.msg-file-body pre {
+  margin: 0;
+  max-height: 280px;
+  overflow: auto;
+  font-size: 12.5px;
+  line-height: 1.45;
+  white-space: pre;
+}
+.msg-file-body pre code { background: transparent; padding: 0; font-size: inherit; }
 .md-p { margin: 0 0 8px; }
 .md-p:last-child { margin-bottom: 0; }
 .md-h { font-weight: 700; margin: 10px 0 6px; line-height: 1.3; }
@@ -449,26 +534,136 @@ details.reasoning .reason-body {
   overflow: auto;
 }
 .turn-stats { font-size: 12px; color: var(--faint); font-family: var(--mono); }
-.composer { display: flex; flex-direction: column; gap: 8px; }
+.composer { display: flex; flex-direction: column; gap: 8px; position: relative; transition: border-color .15s ease, background .15s ease; }
+.composer.drag-over {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 30%, transparent);
+}
+.composer-drop-hint {
+  padding: 8px 12px;
+  border: 1px dashed var(--accent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel-2));
+  color: var(--text);
+  font-size: 12.5px;
+  text-align: center;
+}
 .composer textarea { min-height: 76px; resize: vertical; }
 .composer-row { display: flex; gap: 8px; align-items: flex-end; flex-wrap: wrap; }
 .composer-row textarea { flex: 1 1 260px; }
 .composer-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--faint); }
 .composer-hint { font-family: var(--mono); font-size: 12px; color: var(--dim); }
 .composer-foot .chk { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; color: var(--dim); }
+.vision-note {
+  font-size: 11.5px;
+  color: var(--faint);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.vision-note code { font-size: 11px; }
 .attach-preview {
   display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  padding: 6px 10px;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
   border: 1px solid var(--line-soft);
   border-radius: 8px;
   background: var(--panel-2);
   font-size: 12.5px;
   color: var(--dim);
 }
-.attach-thumb { max-height: 52px; max-width: 96px; border-radius: 6px; border: 1px solid var(--line); }
+.attach-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  font-family: var(--mono);
+  color: var(--faint);
+}
+.attach-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: stretch;
+}
+.attach-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  max-width: 280px;
+}
+.attach-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.attach-name {
+  font-size: 12.5px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 150px;
+}
+.attach-sub {
+  font-size: 11px;
+  font-family: var(--mono);
+  color: var(--faint);
+}
+.attach-ext {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 36px;
+  height: 36px;
+  padding: 0 6px;
+  border-radius: 6px;
+  background: var(--chip);
+  border: 1px solid var(--line);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--accent);
+  text-transform: uppercase;
+  flex: none;
+}
+.attach-thumb { height: 44px; width: 44px; object-fit: cover; border-radius: 6px; border: 1px solid var(--line); flex: none; cursor: zoom-in; }
+.img-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: rgba(5, 8, 14, .86);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 20px;
+}
+.img-lightbox img {
+  max-width: min(94vw, 1200px);
+  max-height: 82vh;
+  width: auto;
+  height: auto;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+.img-lightbox-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: #e8edf4;
+  font-size: 13px;
+  font-family: var(--mono);
+}
 .opts { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: 12.5px; color: var(--dim); }
 .opts select { width: auto; min-height: 32px; padding: 4px 8px; font-size: 13px; }
 .opts .chk { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; }
@@ -761,7 +956,10 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
 
           <div class="chat-log" id="chat-log" aria-live="polite"></div>
 
-          <div class="composer card">
+          <div class="composer card" id="chat-composer">
+            <div class="composer-drop-hint" id="composer-drop-hint" hidden>
+              Drop PNG, JPEG, or WebP images (up to 6 MiB, max 4) or UTF-8 text/code files (up to 512 KiB)
+            </div>
             <div class="opts">
               <label for="model-select">Model</label>
               <select id="model-select" aria-label="Model"></select>
@@ -772,8 +970,11 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
                 <option value="high" selected>high</option>
                 <option value="xhigh">xhigh</option>
               </select>
-              <button type="button" id="attach-btn" class="tiny ghost" hidden>Attach image</button>
-              <input type="file" id="image-input" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+              <button type="button" id="attach-file-btn" class="tiny ghost" title="Attach UTF-8 text or code files (up to 512 KiB, max 4 per message)">Attach file</button>
+              <input type="file" id="file-input" multiple hidden>
+              <button type="button" id="attach-btn" class="tiny ghost" disabled aria-disabled="true" title="Vision is off on this server. Start with XEN_VISION=1 on a vision-capable model to attach images.">Attach image</button>
+              <input type="file" id="image-input" accept="image/png,image/jpeg,image/webp" multiple hidden>
+              <span class="vision-note" id="vision-note">Vision off &mdash; start with <code>XEN_VISION=1</code></span>
             </div>
             <div id="agent-composer-slot" hidden></div>
             <div class="attach-preview" id="attach-preview" hidden></div>
@@ -899,6 +1100,14 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
       </div>
     </section>
   </section>
+
+  <div class="img-lightbox" id="img-lightbox" role="dialog" aria-modal="true" aria-label="Image preview" hidden>
+    <img id="lightbox-img" alt="Full image preview">
+    <div class="img-lightbox-bar">
+      <span id="lightbox-caption"></span>
+      <button type="button" id="lightbox-close" class="tiny">Close</button>
+    </div>
+  </div>
 </main>
 
 <footer class="app-footer">B-Line, built on Niluthon's Xenithium &middot; Local only &middot; No telemetry</footer>

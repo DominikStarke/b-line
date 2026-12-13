@@ -595,6 +595,80 @@ def make_handler(pool, key, args, tracker=None):
             self._err(405, "method not allowed", "invalid_request_error", extra=sec)
             return self._log(405, None, t0)
 
+        def _serve_media(self, path, t0, n, keep_close):
+            # Auth is always checked BEFORE reading any upload bytes or touching disk.
+            if not self._authorized():
+                self._err(401, "invalid or missing API key", "authentication_error", {"WWW-Authenticate": "Bearer"})
+                return self._log(401, None, t0)
+            sec = dict(UI.UI_SECURITY_HEADERS)
+            if path == "/ui/api/media":
+                if self.command != "POST":
+                    sec["Allow"] = "POST"
+                    self._err(405, "method not allowed", "invalid_request_error", extra=sec)
+                    return self._log(405, None, t0)
+                if chat_store is None:
+                    self._err(403, "server-side media storage is disabled on this bind (media stays in your browser)",
+                              "storage_disabled", extra=sec)
+                    return self._log(403, None, t0)
+                if n <= 0:
+                    self._err(400, "image body required", "invalid_request_error", extra=sec)
+                    return self._log(400, None, t0)
+                if n > chat_store_mod.MAX_MEDIA_BYTES:
+                    self._err(413, "image exceeds maximum size (6 MiB)", "invalid_request_error", extra=sec)
+                    return self._log(413, None, t0)
+                ctype = self.headers.get("Content-Type", "")
+                ct_base = ctype.split(";", 1)[0].strip().lower()
+                if ct_base in chat_store_mod._DISALLOWED_UPLOAD_MIMES:
+                    self._err(415, "only PNG, JPEG, and WebP images are supported", "unsupported_media_type", extra=sec)
+                    return self._log(415, None, t0)
+                raw = self.rfile.read(n)
+                if len(raw) != n:
+                    self.close_connection = True
+                    return self._log("client-gone", None, t0)
+                self.close_connection = keep_close
+                raw_name = self.headers.get("X-Filename", "")
+                if raw_name:
+                    try:
+                        raw_name = urllib.parse.unquote(raw_name)
+                    except Exception:
+                        raw_name = ""
+                try:
+                    meta = chat_store.put_media(raw, claimed_mime=ctype, name=raw_name)
+                except chat_store_mod.StoreError as e:
+                    return self._send_store_error(e, t0)
+                except OSError as e:
+                    sys.stderr.write("bline-router: POST /ui/api/media failed: %s\n" % type(e).__name__)
+                    self._err(500, "media store write failed", "server_error", extra=sec)
+                    return self._log(500, None, t0)
+                st_code = 200 if meta.get("deduplicated") else 201
+                self._send(st_code, meta, extra=sec)
+                return self._log(st_code, None, t0)
+
+            # GET/HEAD /ui/api/media/<sha256>.<ext>
+            if self.command not in ("GET", "HEAD"):
+                sec["Allow"] = "GET, HEAD"
+                self._err(405, "method not allowed", "invalid_request_error", extra=sec)
+                return self._log(405, None, t0)
+            raw_name = path[len("/ui/api/media/"):]
+            if "/" in raw_name or "\\" in raw_name or "%" in raw_name or not chat_store_mod.is_valid_media_filename(raw_name):
+                self._err(400, "invalid media filename", "invalid_request_error", extra=sec)
+                return self._log(400, None, t0)
+            if chat_store is None:
+                self._err(403, "server-side media storage is disabled on this bind (media stays in your browser)",
+                          "storage_disabled", extra=sec)
+                return self._log(403, None, t0)
+            try:
+                data, mime = chat_store.get_media(raw_name)
+            except chat_store_mod.StoreError as e:
+                return self._send_store_error(e, t0)
+            except OSError as e:
+                sys.stderr.write("bline-router: GET /ui/api/media/<name> failed: %s\n" % type(e).__name__)
+                self._err(500, "media store read failed", "server_error", extra=sec)
+                return self._log(500, None, t0)
+            extra_hdrs = UI.media_security_headers(raw_name) if hasattr(UI, "media_security_headers") else sec
+            self._send(200, raw=data, ctype=mime, extra=extra_hdrs)
+            return self._log(200, None, t0)
+
         def do_GET(self): self._handle()
         def do_POST(self): self._handle()
         def do_PUT(self): self._handle()
@@ -647,6 +721,8 @@ def make_handler(pool, key, args, tracker=None):
                 return self._serve_ui(t0)        # before the key check: the shell itself holds no secrets
             if (path == "/ui/api/chats" or path.startswith("/ui/api/chats/")) and ui_on and chat_store_mod is not None:
                 return self._serve_chats(path, t0, n, keep_close)
+            if (path == "/ui/api/media" or path.startswith("/ui/api/media/")) and ui_on and chat_store_mod is not None:
+                return self._serve_media(path, t0, n, keep_close)
             if path == "/ui/api/presets" and ui_on and chat_store_mod is not None:
                 return self._serve_presets(t0, n, keep_close)
             if path == "/ui/api/bench" and bench is not None and self.command in ("GET", "HEAD", "POST"):
@@ -837,7 +913,7 @@ def main():
                     help="seconds after the last read of /ui/api/metrics before its sampling stops (default 30; 1-3600)")
     ap.add_argument("--metrics-coarse", type=float, default=None,
                     help="seconds per reading of the Metrics tab's last-hour view (default 10; never below --metrics-interval)")
-    ap.add_argument("--no-ui", action="store_true", help="do not serve /ui and its /ui/api routes (status, models, bench, metrics, chats, presets)")
+    ap.add_argument("--no-ui", action="store_true", help="do not serve /ui and its /ui/api routes (status, models, bench, metrics, chats, media, presets)")
     ap.add_argument("--bench-bin", default=None, help="the xenithium-bench binary the Benchmark tab runs (default <repo>/build/xenithium-bench)")
     ap.add_argument("--bench-runs", default=None, help="where its runs go (default $XEN_BENCH_RUNS, else ~/.xenithium/bench/runs)")
     ap.add_argument("--bline-home", default=None, help="B-Line state folder for chats/ and presets.json (default $BLINE_HOME, else ~/.local/share/bline)")

@@ -7,11 +7,11 @@
 # Storage layout under $BLINE_HOME (default ~/.local/share/bline):
 #   $BLINE_HOME/chats/             (0700) - one atomic JSON file per conversation (<id>.json, 0600)
 #   $BLINE_HOME/chats/conflicts/   (0700) - revision-conflict backups (<id>.conflict-<ts>-rev<n>.json, 0600)
-#   $BLINE_HOME/chats/media/       (0700) - reserved for Task 2 SHA-256 media cache (<sha256>.<ext>, 0600)
+#   $BLINE_HOME/chats/media/       (0700) - SHA-256 content-addressed image cache (<sha256>.<ext>, 0600)
 #   $BLINE_HOME/presets.json       (0600) - custom user presets (system prompts + sampling controls)
 #
 # Ideas adapted from Niko1221's Strata (MIT): atomic file-per-chat persistence with revision
-# conflict backups (chat-store.mjs) and the SHA-256 media subdirectory contract (chat-uploads.mjs).
+# conflict backups (chat-store.mjs) and the SHA-256 auth-gated media cache (chat-uploads.mjs, MCP_IMAGES.md).
 #
 # Security guarantees:
 #   - Zero threads, zero disk I/O until a store method is called; dirs are created lazily on write only.
@@ -24,6 +24,7 @@
 
 import copy
 import errno
+import hashlib
 import json
 import math
 import os
@@ -38,8 +39,14 @@ sys.dont_write_bytecode = True
 
 SCHEMA_VERSION = 1
 
-MAX_CHAT_BODY_BYTES = 2 * 1024 * 1024       # 2 MiB per conversation file / PUT body
+MAX_CHAT_BODY_BYTES = 4 * 1024 * 1024       # 4 MiB per conversation file / PUT body (accommodates text attachments)
 MAX_PRESETS_BODY_BYTES = 256 * 1024         # 256 KiB for presets.json
+MAX_MEDIA_BYTES = 6 * 1024 * 1024           # 6 MiB per uploaded image (PNG/JPEG/WebP)
+MAX_MEDIA_FILES = 500
+MAX_MEDIA_TOTAL_BYTES = 512 * 1024 * 1024   # 512 MiB cap for $BLINE_HOME/chats/media/
+MAX_IMAGES_PER_MSG = 4
+MAX_TEXT_ATTACHMENT_BYTES = 512 * 1024      # 512 KiB per UTF-8 text/code attachment
+MAX_TEXT_ATTACHMENTS_PER_MSG = 4
 MAX_CHATS = 500
 MAX_MESSAGES_PER_CHAT = 400
 MAX_TITLE_LEN = 120
@@ -55,6 +62,26 @@ MAX_ATTACHMENTS_PER_MSG = 8
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _MEDIA_NAME_RE = re.compile(r"^[0-9a-f]{64}\.(png|jpg|jpeg|webp)$")
+_MEDIA_EXT_TO_MIME = {
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "webp": "image/webp",
+}
+_ALLOWED_IMAGE_MIMES = frozenset(_MEDIA_EXT_TO_MIME.values())
+_DISALLOWED_UPLOAD_MIMES = frozenset({
+    "image/svg+xml",
+    "text/html",
+    "application/xhtml+xml",
+    "image/gif",
+    "image/bmp",
+    "image/x-icon",
+    "image/vnd.microsoft.icon",
+    "application/javascript",
+    "text/javascript",
+    "text/xml",
+    "application/xml",
+})
 _RESERVED_IDS = frozenset({"conflicts", "media", "presets", "index", "tmp", "new", "export", "import"})
 _ALLOWED_ROLES = frozenset({"user", "assistant", "tool"})
 _ALLOWED_EFFORTS = frozenset({"off", "on", "low", "medium", "high", "xhigh"})
@@ -156,6 +183,13 @@ class StoreLimitError(StoreError):
         super().__init__(message, status=413, error_type="invalid_request_error")
 
 
+class StoreMediaTypeError(StoreError):
+    """Raised when an uploaded image fails magic-byte or media-type verification."""
+
+    def __init__(self, message):
+        super().__init__(message, status=415, error_type="unsupported_media_type")
+
+
 def default_bline_home():
     """Default $BLINE_HOME directory (~/.local/share/bline)."""
     return os.environ.get("BLINE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share", "bline")
@@ -171,8 +205,50 @@ def is_valid_id(value):
 
 
 def is_valid_media_filename(name):
-    """True when name is a valid SHA-256 media cache filename (<64-hex>.<ext>), for Task 2 hookup."""
+    """True when name is a valid SHA-256 media cache filename (<64-hex>.<ext>)."""
     return isinstance(name, str) and _MEDIA_NAME_RE.fullmatch(name) is not None
+
+
+def sniff_image_bytes(data):
+    """Inspect raw magic bytes and return (mime, canonical_ext) for PNG, JPEG, or WebP, else None.
+    Rejects SVG, HTML, GIF, BMP, truncated headers, and non-image payloads regardless of filename or headers."""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        return None
+    n = len(data)
+    if n < 12:
+        return None
+    head = bytes(data[:16])
+    if n >= 24 and head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR":
+        return ("image/png", "png")
+    if head[:3] == b"\xff\xd8\xff" and head[3] != 0x00:
+        return ("image/jpeg", "jpg")
+    if n >= 16 and head[:4] == b"RIFF" and head[8:12] == b"WEBP" and head[12:16] in (b"VP8 ", b"VP8L", b"VP8X"):
+        return ("image/webp", "webp")
+    return None
+
+
+def mime_for_media_filename(name):
+    """Return canonical MIME type for a validated <sha256>.<ext> media filename, else None."""
+    if not is_valid_media_filename(name):
+        return None
+    ext = name.rsplit(".", 1)[1]
+    return _MEDIA_EXT_TO_MIME.get(ext)
+
+
+def sanitize_attachment_name(name, api_key=None):
+    """Return a safe single-segment display filename (no directory components, control bytes, or keys)."""
+    if not isinstance(name, str):
+        return ""
+    s = name.replace("\x00", "")
+    # Strip both Unix and Windows path components so host paths never persist in chat/media metadata.
+    s = s.replace("\\", "/").rstrip("/")
+    if "/" in s:
+        s = s.rsplit("/", 1)[1]
+    s = re.sub(r"[\x00-\x1f\x7f]+", " ", s).strip()
+    if s in ("", ".", ".."):
+        return ""
+    s = redact_text(s, api_key=api_key, strip_paths=False)
+    return s[:160]
 
 
 def new_chat_id():
@@ -259,7 +335,8 @@ def _clean_params(raw):
 
 
 def _clean_attachments(raw, api_key=None):
-    """Sanitize attachment metadata (Task 2 hook: never stores raw base64 data URLs on disk)."""
+    """Sanitize attachment metadata (never stores raw base64 image data URLs in chat JSON;
+    enforces max 4 images and max 4 UTF-8 text/code files <= 512 KiB per message)."""
     if raw is None:
         return []
     if not isinstance(raw, list):
@@ -267,23 +344,71 @@ def _clean_attachments(raw, api_key=None):
     if len(raw) > MAX_ATTACHMENTS_PER_MSG:
         raise StoreLimitError("too many attachments on one message (max %d)" % MAX_ATTACHMENTS_PER_MSG)
     out = []
+    img_count = 0
+    txt_count = 0
     for item in raw:
         if not isinstance(item, dict):
             continue
         kind = item.get("kind")
         if kind not in ("image", "text"):
             continue
+        if kind == "image":
+            img_count += 1
+            if img_count > MAX_IMAGES_PER_MSG:
+                raise StoreLimitError("too many image attachments on one message (max %d)" % MAX_IMAGES_PER_MSG)
+        else:
+            txt_count += 1
+            if txt_count > MAX_TEXT_ATTACHMENTS_PER_MSG:
+                raise StoreLimitError("too many text attachments on one message (max %d)" % MAX_TEXT_ATTACHMENTS_PER_MSG)
         rec = {"kind": kind}
         if isinstance(item.get("name"), str):
-            rec["name"] = _clean_str(item.get("name"), 160, "attachment.name", api_key=api_key, allow_newlines=False)
-        if isinstance(item.get("mime"), str):
-            rec["mime"] = _clean_str(item.get("mime"), 64, "attachment.mime", allow_newlines=False)
-        if isinstance(item.get("size"), int) and not isinstance(item.get("size"), bool) and item["size"] >= 0:
-            rec["size"] = min(item["size"], 64 * 1024 * 1024)
-        if kind == "image" and is_valid_media_filename(item.get("media_file")):
-            rec["media_file"] = item["media_file"]
-        if isinstance(item.get("sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", item["sha256"]):
-            rec["sha256"] = item["sha256"]
+            clean_name = sanitize_attachment_name(item.get("name"), api_key=api_key)
+            if clean_name:
+                rec["name"] = clean_name
+        if kind == "image":
+            mime_raw = item.get("mime")
+            if isinstance(mime_raw, str):
+                mime_clean = mime_raw.split(";", 1)[0].strip().lower()
+                if mime_clean in _ALLOWED_IMAGE_MIMES:
+                    rec["mime"] = mime_clean
+            size_raw = item.get("size")
+            if isinstance(size_raw, int) and not isinstance(size_raw, bool) and size_raw >= 0:
+                if size_raw > MAX_MEDIA_BYTES:
+                    raise StoreLimitError("image attachment exceeds maximum size (%d bytes)" % MAX_MEDIA_BYTES)
+                rec["size"] = size_raw
+            if is_valid_media_filename(item.get("media_file")):
+                rec["media_file"] = item["media_file"]
+            if isinstance(item.get("sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", item["sha256"]):
+                rec["sha256"] = item["sha256"]
+            for dim_key in ("width", "height"):
+                dv = item.get(dim_key)
+                if isinstance(dv, int) and not isinstance(dv, bool) and 1 <= dv <= 65536:
+                    rec[dim_key] = dv
+        else:
+            if isinstance(item.get("mime"), str):
+                rec["mime"] = _clean_str(item.get("mime"), 64, "attachment.mime", allow_newlines=False)
+            size_raw = item.get("size")
+            if isinstance(size_raw, int) and not isinstance(size_raw, bool) and size_raw >= 0:
+                if size_raw > MAX_TEXT_ATTACHMENT_BYTES:
+                    raise StoreLimitError("text attachment exceeds maximum size (%d bytes)" % MAX_TEXT_ATTACHMENT_BYTES)
+                rec["size"] = size_raw
+            if isinstance(item.get("sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", item["sha256"]):
+                rec["sha256"] = item["sha256"]
+            lines_raw = item.get("lines")
+            if isinstance(lines_raw, int) and not isinstance(lines_raw, bool) and 0 <= lines_raw <= 500000:
+                rec["lines"] = lines_raw
+            if item.get("text") is not None:
+                raw_text = item.get("text")
+                if not isinstance(raw_text, str):
+                    raise StoreError("attachment.text must be a string", status=400)
+                if "\x00" in raw_text:
+                    raise StoreError("attachment.text must not contain null bytes", status=400)
+                if len(raw_text.encode("utf-8")) > MAX_TEXT_ATTACHMENT_BYTES:
+                    raise StoreLimitError("text attachment exceeds maximum size (%d bytes)" % MAX_TEXT_ATTACHMENT_BYTES)
+                clean_text = redact_text(raw_text, api_key=api_key, strip_paths=False)
+                rec["text"] = clean_text
+                if "size" not in rec:
+                    rec["size"] = len(clean_text.encode("utf-8"))
         out.append(rec)
     return out
 
@@ -370,6 +495,11 @@ def _clean_chat_payload(chat_id, raw, existing=None, api_key=None, now=None):
             title = existing["title"]
         else:
             first_u = next((m["content"] for m in messages if m["role"] == "user" and m["content"].strip()), "")
+            if not first_u:
+                for m in messages:
+                    if m["role"] == "user" and m.get("attachments"):
+                        first_u = m["attachments"][0].get("name") or ("Image" if m["attachments"][0].get("kind") == "image" else "File")
+                        break
             title = (re.sub(r"\s+", " ", first_u).strip()[:64] or "New chat")
     else:
         title = _clean_str(title_raw, MAX_TITLE_LEN, "title", api_key=api_key, allow_newlines=False) or "New chat"
@@ -442,8 +572,17 @@ def _summary_of(doc, match_snippet=None):
     msgs = doc.get("messages") or []
     preview = ""
     for m in reversed(msgs):
-        if isinstance(m, dict) and isinstance(m.get("content"), str) and m["content"].strip():
+        if not isinstance(m, dict):
+            continue
+        if isinstance(m.get("content"), str) and m["content"].strip():
             preview = re.sub(r"\s+", " ", m["content"]).strip()[:100]
+            break
+        atts = m.get("attachments")
+        if isinstance(atts, list) and atts:
+            first_att = atts[0] if isinstance(atts[0], dict) else {}
+            tag = "image" if first_att.get("kind") == "image" else "file"
+            nm = first_att.get("name") or tag
+            preview = ("[%s: %s]" % (tag, nm))[:100]
             break
     out = {
         "id": doc["id"],
@@ -476,6 +615,20 @@ def _search_snippet(doc, needle_lower):
         if pos >= 0:
             lo = max(0, pos - 30)
             return re.sub(r"\s+", " ", c[lo:lo + 110]).strip()
+        atts = m.get("attachments") if isinstance(m, dict) else None
+        if isinstance(atts, list):
+            for att in atts:
+                if not isinstance(att, dict):
+                    continue
+                aname = str(att.get("name") or "")
+                if needle_lower in aname.lower():
+                    return aname[:110]
+                atext = att.get("text")
+                if isinstance(atext, str):
+                    apos = atext.lower().find(needle_lower)
+                    if apos >= 0:
+                        lo = max(0, apos - 30)
+                        return re.sub(r"\s+", " ", atext[lo:lo + 110]).strip()
     return None
 
 
@@ -497,6 +650,32 @@ def sanitize_chat_for_export(doc, api_key=None):
             item["reasoning"] = redact_text(m["reasoning"], api_key=api_key, strip_paths=True)
         if m.get("had_image") is True:
             item["had_image"] = True
+        if isinstance(m.get("attachments"), list) and m["attachments"]:
+            clean_atts = []
+            for att in m["attachments"]:
+                if not isinstance(att, dict):
+                    continue
+                kind = att.get("kind")
+                if kind not in ("image", "text"):
+                    continue
+                arec = {"kind": kind}
+                if isinstance(att.get("name"), str) and att["name"]:
+                    arec["name"] = redact_text(sanitize_attachment_name(att["name"], api_key=api_key),
+                                               api_key=api_key, strip_paths=True)
+                if isinstance(att.get("mime"), str) and att["mime"]:
+                    arec["mime"] = att["mime"][:64]
+                if isinstance(att.get("size"), int) and not isinstance(att.get("size"), bool) and att["size"] >= 0:
+                    arec["size"] = att["size"]
+                if isinstance(att.get("sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", att["sha256"]):
+                    arec["sha256"] = att["sha256"]
+                if kind == "text":
+                    if isinstance(att.get("lines"), int) and not isinstance(att.get("lines"), bool) and att["lines"] >= 0:
+                        arec["lines"] = att["lines"]
+                    if isinstance(att.get("text"), str):
+                        arec["text"] = redact_text(att["text"], api_key=api_key, strip_paths=True)
+                clean_atts.append(arec)
+            if clean_atts:
+                item["attachments"] = clean_atts
         msgs_out.append(item)
     return {
         "title": redact_text(str(doc.get("title", "Chat")), api_key=api_key, strip_paths=True),
@@ -538,6 +717,26 @@ def export_chat_markdown(doc, api_key=None):
             lines.append("</details>")
             lines.append("")
         lines.append(m["content"])
+        for att in m.get("attachments") or []:
+            if not isinstance(att, dict):
+                continue
+            aname = att.get("name") or ("image" if att.get("kind") == "image" else "file")
+            if att.get("kind") == "image":
+                sz = att.get("size")
+                sz_str = (" (%d bytes)" % sz) if isinstance(sz, int) else ""
+                lines.append("")
+                lines.append("_[Attached image: %s%s]_" % (aname, sz_str))
+            elif att.get("kind") == "text":
+                atext = str(att.get("text") or "")
+                fence = "```"
+                while fence in atext:
+                    fence += "`"
+                lines.append("")
+                lines.append("**Attached file:** `%s`" % aname)
+                lines.append("")
+                lines.append(fence)
+                lines.append(atext)
+                lines.append(fence)
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
@@ -731,6 +930,103 @@ class ChatStore:
         finally:
             os.close(home_fd)
         return chats_fd
+
+    def _open_media(self, create=False):
+        chats_fd = self._open_chats(create=create)
+        try:
+            media_fd = _open_subdir_nofollow(chats_fd, "media", create=create, mode=0o700)
+        finally:
+            os.close(chats_fd)
+        return media_fd
+
+    def put_media(self, raw_bytes, claimed_mime=None, name=None):
+        """Validate PNG/JPEG/WebP magic bytes (<=6 MiB) and store atomically in $BLINE_HOME/chats/media/<sha256>.<ext> (0600)."""
+        if not isinstance(raw_bytes, (bytes, bytearray, memoryview)):
+            raise StoreError("media body must be bytes", status=400)
+        data = bytes(raw_bytes)
+        if not data:
+            raise StoreError("empty image upload", status=400)
+        if len(data) > MAX_MEDIA_BYTES:
+            raise StoreLimitError("image exceeds maximum size (%d bytes)" % MAX_MEDIA_BYTES)
+        if isinstance(claimed_mime, str) and claimed_mime.strip():
+            ct = claimed_mime.split(";", 1)[0].strip().lower()
+            if ct in _DISALLOWED_UPLOAD_MIMES:
+                raise StoreMediaTypeError("only PNG, JPEG, and WebP images are supported")
+        sniffed = sniff_image_bytes(data)
+        if sniffed is None:
+            raise StoreMediaTypeError("unsupported image format; magic bytes must be PNG, JPEG, or WebP")
+        mime, ext = sniffed
+        sha = hashlib.sha256(data).hexdigest()
+        filename = "%s.%s" % (sha, ext)
+        clean_name = sanitize_attachment_name(name, api_key=self._api_key) if isinstance(name, str) else ""
+        with self._lock:
+            media_fd = self._open_media(create=True)
+            try:
+                dedup = False
+                need_write = True
+                try:
+                    st = os.lstat(filename, dir_fd=media_fd)
+                except FileNotFoundError:
+                    st = None
+                if st is not None:
+                    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                        raise StoreSecurityError("refusing symlink or non-regular media file")
+                    existing = _read_regular_file(media_fd, filename, MAX_MEDIA_BYTES)
+                    if hashlib.sha256(existing).hexdigest() == sha and sniff_image_bytes(existing) == sniffed:
+                        dedup = True
+                        need_write = False
+                if need_write:
+                    file_count = 0
+                    total_bytes = 0
+                    for entry in os.listdir(media_fd):
+                        if entry.startswith(".") or not is_valid_media_filename(entry):
+                            continue
+                        try:
+                            est = os.lstat(entry, dir_fd=media_fd)
+                        except OSError:
+                            continue
+                        if stat.S_ISREG(est.st_mode):
+                            file_count += 1
+                            total_bytes += est.st_size
+                    if st is None and file_count >= MAX_MEDIA_FILES:
+                        raise StoreLimitError("media cache limit reached (max %d files)" % MAX_MEDIA_FILES)
+                    if total_bytes + len(data) > MAX_MEDIA_TOTAL_BYTES:
+                        raise StoreLimitError("media cache storage limit reached")
+                    _atomic_write_file(media_fd, filename, data, mode=0o600)
+                return {
+                    "schema_version": SCHEMA_VERSION,
+                    "media_file": filename,
+                    "sha256": sha,
+                    "mime": mime,
+                    "size": len(data),
+                    "name": clean_name or filename,
+                    "deduplicated": dedup,
+                }
+            finally:
+                os.close(media_fd)
+
+    def get_media(self, filename):
+        """Read a cached image from $BLINE_HOME/chats/media/<sha256>.<ext> with O_NOFOLLOW,
+        S_ISREG, size cap, magic-byte re-verification, and SHA-256 integrity check."""
+        if not is_valid_media_filename(filename):
+            raise StoreError("invalid media filename", status=400)
+        expected_sha = filename.split(".", 1)[0]
+        expected_mime = mime_for_media_filename(filename)
+        with self._lock:
+            try:
+                media_fd = self._open_media(create=False)
+            except FileNotFoundError as exc:
+                raise StoreNotFoundError("media not found") from exc
+            try:
+                data = _read_regular_file(media_fd, filename, MAX_MEDIA_BYTES)
+            finally:
+                os.close(media_fd)
+        sniffed = sniff_image_bytes(data)
+        if sniffed is None or sniffed[0] != expected_mime:
+            raise StoreSecurityError("stored media failed magic-byte verification")
+        if hashlib.sha256(data).hexdigest() != expected_sha:
+            raise StoreSecurityError("stored media failed SHA-256 integrity check")
+        return data, sniffed[0]
 
     def _read_chat_fd(self, chats_fd, chat_id):
         raw = _read_regular_file(chats_fd, chat_id + ".json", MAX_CHAT_BODY_BYTES)
