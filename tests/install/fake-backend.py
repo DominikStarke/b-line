@@ -11,7 +11,7 @@
 # (choices: []) last before [DONE].
 # --rich-metrics adds what the Metrics tab charts (waiting, drafter steps and accepted tokens, engine steps, the Tier-2
 # spill counters, preemptions), all moving with wall time. GET /fake/scrapes (no key) = how many /metrics reads it served.
-import argparse, json, math, os, sys, threading, time
+import argparse, base64, json, math, os, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ap = argparse.ArgumentParser()
@@ -22,13 +22,14 @@ ap.add_argument("--key-file")
 ap.add_argument("--slow", type=float, default=1.5)
 ap.add_argument("--served")
 ap.add_argument("--rich-metrics", action="store_true")
+ap.add_argument("--vision", action="store_true")
 a = ap.parse_args()
 key = open(a.key_file).read().strip() if a.key_file else None
 
 MODEL = a.served or "qwen4-35b-a3b"
 T0 = time.monotonic()
 mlock = threading.Lock()
-mstate = {"gen": 0.0, "scrapes": 0}   # tokens streamed by finished chats (on top of the wall-time ramp); /metrics reads
+mstate = {"gen": 0.0, "scrapes": 0, "last_chat": None}   # tokens streamed by finished chats; /metrics reads; last chat summary
 
 
 # c590: the latency histograms, request-length histograms, prefix-cache, drafter and finish-reason series the Metrics tab's
@@ -152,6 +153,10 @@ class H(BaseHTTPRequestHandler):
             with mlock:
                 n = mstate["scrapes"]
             return self._json({"scrapes": n})
+        if self.path == "/fake/last-chat":   # test hook: summary of last /v1/chat/completions payload (never keys)
+            with mlock:
+                last = mstate["last_chat"]
+            return self._json({"last_chat": last})
         if self.path == "/metrics":   # no auth, like the real xenithium-server
             with mlock:
                 mstate["scrapes"] += 1
@@ -161,7 +166,13 @@ class H(BaseHTTPRequestHandler):
             self.send_header("X-Backend", a.name)
             self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
             return
-        models = {"object": "list", "data": [{"id": a.served or "qwen4-35b-a3b", "object": "model", "owned_by": a.name}]}
+        modalities = ["text", "image"] if a.vision else ["text"]
+        models = {"object": "list", "data": [{
+            "id": a.served or "qwen4-35b-a3b",
+            "object": "model",
+            "owned_by": a.name,
+            "architecture": {"input_modalities": modalities},
+        }]}
         if self.path == "/v1/models" and _hooked("FAKE_NO_401"):
             return self._json(models)          # the hook: the key is not asked for
         if not self._ok(): return
@@ -176,6 +187,60 @@ class H(BaseHTTPRequestHandler):
         d = json.loads(body or b"{}")
         if a.served and d.get("model") and d["model"] != a.served:
             return self._json({"error": {"message": "The model `%s` does not exist." % d["model"], "type": "NotFoundError"}}, 404)
+        msgs = d.get("messages") if isinstance(d.get("messages"), list) else []
+        image_urls = []
+        text_parts = []
+        for msg in msgs:
+            if not isinstance(msg, dict):
+                continue
+            content = msg.get("content")
+            if isinstance(content, str):
+                text_parts.append(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if not isinstance(part, dict):
+                        continue
+                    ptype = part.get("type")
+                    if ptype == "text" and isinstance(part.get("text"), str):
+                        text_parts.append(part["text"])
+                    elif ptype in ("image_url", "input_image") or (ptype is None and "image_url" in part):
+                        iu = part.get("image_url")
+                        url = iu if isinstance(iu, str) else (iu.get("url") if isinstance(iu, dict) else None)
+                        if isinstance(url, str):
+                            image_urls.append(url)
+        if image_urls and not a.vision:
+            return self._json({"error": {
+                "message": "image input is off on this server: start it with --vision on (XEN_VISION=1) on a model with a vision tower",
+                "type": "BadRequestError",
+            }}, 400)
+        image_mimes = []
+        image_bytes = []
+        for idx, url in enumerate(image_urls):
+            if not url.startswith("data:image/") or ";base64," not in url:
+                return self._json({"error": {
+                    "message": "image %d: expected data:image/...;base64,... URI" % (idx + 1),
+                    "type": "BadRequestError",
+                }}, 400)
+            head, b64 = url.split(";base64,", 1)
+            mime = head[len("data:"):].strip().lower()
+            try:
+                raw_img = base64.b64decode(b64, validate=True)
+            except Exception:
+                return self._json({"error": {
+                    "message": "image %d: invalid base64 image payload" % (idx + 1),
+                    "type": "BadRequestError",
+                }}, 400)
+            image_mimes.append(mime)
+            image_bytes.append(len(raw_img))
+        with mlock:
+            mstate["last_chat"] = {
+                "messages_count": len(msgs),
+                "text_len": sum(len(t) for t in text_parts),
+                "image_count": len(image_urls),
+                "image_mimes": image_mimes,
+                "image_bytes": image_bytes,
+                "all_data_uri": all(u.startswith("data:image/") for u in image_urls),
+            }
         text = json.dumps(d.get("messages", ""))
         if "DIE" in text: os._exit(1)
         if "SLOW" in text: time.sleep(a.slow)
@@ -195,6 +260,8 @@ class H(BaseHTTPRequestHandler):
                     time.sleep(0.05)
                 with mlock:
                     mstate["gen"] += 12.0
+            if image_urls:
+                emit({"choices": [{"delta": {"content": "saw %d image(s): " % len(image_urls)}}], "backend": a.name})
             for i in range(4):
                 emit({"choices": [{"delta": {"content": "w%d " % i}}], "backend": a.name})
                 time.sleep(0.15)
@@ -207,7 +274,10 @@ class H(BaseHTTPRequestHandler):
             return
         if _hooked("FAKE_SMOKE_500"):
             return self._json({"error": {"message": "fake engine failure", "type": "server_error"}}, 500)
-        content = "" if _hooked("FAKE_SMOKE_EMPTY") else "hello from " + a.name
+        if image_urls:
+            content = "saw %d image(s) from %s" % (len(image_urls), a.name)
+        else:
+            content = "" if _hooked("FAKE_SMOKE_EMPTY") else "hello from " + a.name
         self._json({"choices": [{"message": {"role": "assistant", "content": content}}], "backend": a.name})
 
 

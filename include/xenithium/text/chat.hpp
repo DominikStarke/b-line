@@ -107,6 +107,10 @@ class ChatFormat {
   // enable_thinking=false wins over any non-off effort (some clients, Open WebUI among them, send
   // reasoning_effort=minimal together with enable_thinking=false; that pair was a 400 "Conflicting thinking settings").
   virtual const json::Value *effort_for(const ChatOptions &opt, json::Value &store) const { return effort_alias(opt.reasoning_effort, store); }
+  // The reasoning_effort values this chat format genuinely distinguishes (empty = no effort tiers, only thinking on/off).
+  // Reported in GET /v1/models so clients show only the levels the loaded model really supports.
+  virtual std::vector<std::string_view> reasoning_efforts() const { return {}; }
+  virtual std::string_view default_reasoning_effort() const { return {}; }
 };
 
 // The chat format of an arch id (model:Arch:id); nullptr when the arch has none. Its renderer is the arch's

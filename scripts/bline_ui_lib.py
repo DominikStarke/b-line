@@ -34,12 +34,15 @@
 #                                only while someone reads it
 
 import collections
+import errno
 import http.client
 import importlib.util
+import ipaddress
 import json
 import math
 import os
 import re
+import stat
 import subprocess
 import sys
 import threading
@@ -55,8 +58,18 @@ __all__ = [
     "scrape_copy_metrics",
     "build_status_payload",
     "load_ui_html",
+    "load_ui_asset",
     "load_sibling",
+    "is_loopback_host",
+    "sniff_image_bytes",
+    "media_security_headers",
+    "UI_ASSET_ALLOWLIST",
     "UI_SECURITY_HEADERS",
+    "MAX_IMAGE_BYTES",
+    "MAX_TEXT_ATTACHMENT_BYTES",
+    "MAX_IMAGES_PER_MSG",
+    "MEDIA_EXT_TO_MIME",
+    "MEDIA_MIME_TO_EXT",
     "CSP",
     "WINDOW_S",
     "GENERATION_METRIC",
@@ -70,16 +83,34 @@ __all__ = [
     "hist_quantile",
 ]
 
-# --- section 2.4: GET /ui static shell headers (exact strings from the spec) ---
+# --- Split-asset CSP: no 'unsafe-inline' in script-src (all JS served via /ui/assets/<name>.js) ---
 CSP = (
-    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-    "connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'"
+    "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "connect-src 'self'; img-src 'self' data: blob:; frame-ancestors 'none'; "
+    "base-uri 'none'; form-action 'none'"
 )
 UI_SECURITY_HEADERS = {
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
     "Content-Security-Policy": CSP,
 }
+UI_ASSET_ALLOWLIST = ("theme.js", "app.js", "chat.js", "agent.js")
+MAX_UI_ASSET_BYTES = 4 * 1024 * 1024
+MAX_IMAGE_BYTES = 6 * 1024 * 1024
+MAX_TEXT_ATTACHMENT_BYTES = 512 * 1024
+MAX_IMAGES_PER_MSG = 4
+MEDIA_EXT_TO_MIME = {
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "webp": "image/webp",
+}
+MEDIA_MIME_TO_EXT = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/webp": "webp",
+}
+_MEDIA_FILENAME_RE = re.compile(r"^[0-9a-f]{64}\.(png|jpg|jpeg|webp)$")
 
 # 6 s sliding window (parent spec: "6 s sliding window of (monotonic_ts,
 # generation_tokens_total) per backend").
@@ -627,6 +658,83 @@ def load_ui_html(path):
     files; the serving route decides how to degrade (404)."""
     with open(path, "rb") as f:
         return f.read()
+
+
+def load_ui_asset(ui_path, name):
+    """Read one static JS asset from UI_ASSET_ALLOWLIST next to `ui_path`.
+    Uses O_DIRECTORY + O_NOFOLLOW + O_NONBLOCK + fstat(S_ISREG) so path traversal,
+    symlinks, and non-regular files can never escape the UI directory."""
+    if not isinstance(name, str) or name not in UI_ASSET_ALLOWLIST:
+        raise FileNotFoundError(errno.ENOENT, "UI asset not in allow-list", name)
+    ui_dir = os.path.dirname(os.path.abspath(ui_path))
+    dir_fd = os.open(ui_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_UI_ASSET_BYTES:
+            raise OSError(errno.EINVAL, "refusing non-regular or oversized UI asset")
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_UI_ASSET_BYTES:
+                raise OSError(errno.EFBIG, "UI asset exceeds size limit")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def is_loopback_host(host):
+    """True when `host` is a loopback bind address (127.0.0.1, localhost, ::1, 127/8)."""
+    if not isinstance(host, str):
+        return False
+    h = host.strip().lower()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    if not h:
+        return False
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def sniff_image_bytes(data):
+    """Inspect raw magic bytes and return (mime, canonical_ext) for PNG, JPEG, or WebP, else None.
+    Rejects SVG, HTML, GIF, BMP, truncated headers, and arbitrary binary payloads."""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        return None
+    n = len(data)
+    if n < 12:
+        return None
+    head = bytes(data[:16])
+    if n >= 24 and head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR":
+        return ("image/png", "png")
+    if head[:3] == b"\xff\xd8\xff" and head[3] != 0x00:
+        return ("image/jpeg", "jpg")
+    if n >= 16 and head[:4] == b"RIFF" and head[8:12] == b"WEBP" and head[12:16] in (b"VP8 ", b"VP8L", b"VP8X"):
+        return ("image/webp", "webp")
+    return None
+
+
+def media_security_headers(filename=None):
+    """Response headers for GET/HEAD /ui/api/media/<sha>.<ext>: preserves the exact UI security
+    headers (Cache-Control: no-store, X-Content-Type-Options: nosniff, CSP) plus same-origin
+    Cross-Origin-Resource-Policy and a safe inline Content-Disposition filename when valid."""
+    hdrs = dict(UI_SECURITY_HEADERS)
+    hdrs["Cross-Origin-Resource-Policy"] = "same-origin"
+    if isinstance(filename, str) and _MEDIA_FILENAME_RE.fullmatch(filename):
+        hdrs["Content-Disposition"] = 'inline; filename="%s"' % filename
+    return hdrs
 
 
 def load_sibling(module_name):

@@ -41,12 +41,20 @@ ROUTER = os.path.join(SCRIPTS, "bline-router.py")
 BLINE_UI = os.path.join(SCRIPTS, "bline-ui.py")
 FAKE = os.path.join(HERE, "fake-backend.py")
 INDEX = os.path.join(SCRIPTS, "ui", "index.html")
+UI_DIR = os.path.join(SCRIPTS, "ui")
+THEME_JS = os.path.join(UI_DIR, "theme.js")
+APP_JS = os.path.join(UI_DIR, "app.js")
+CHAT_JS = os.path.join(UI_DIR, "chat.js")
 KEY = "bline-testkey-0123456789"          # fake constant, never a real key
-SECTIONS = ["lib", "router", "single", "backend", "auditor", "bench", "metrics", "latency"]
+SECTIONS = ["lib", "chat", "router", "single", "backend", "auditor", "bench", "metrics", "latency", "ux"]
 
 _spec = importlib.util.spec_from_file_location("bline_ui_lib", os.path.join(SCRIPTS, "bline_ui_lib.py"))
 LIB = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(LIB)
+
+_cspec = importlib.util.spec_from_file_location("bline_chat_store", os.path.join(SCRIPTS, "bline_chat_store.py"))
+CHAT_STORE = importlib.util.module_from_spec(_cspec)
+_cspec.loader.exec_module(CHAT_STORE)
 
 procs, results = [], []
 
@@ -505,13 +513,659 @@ def sec_lib(work):
     check(S, "load_sibling(missing) -> None", LIB.load_sibling("no-such-module-xyz-123") is None)
 
     # --- security headers and constants ---
-    check(S, "CSP exact string",
-          LIB.CSP == "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-                     "connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'")
+    check(S, "CSP exact string (split-asset, script-src 'self', no 'unsafe-inline' scripts)",
+          LIB.CSP == "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                     "connect-src 'self'; img-src 'self' data: blob:; frame-ancestors 'none'; "
+                     "base-uri 'none'; form-action 'none'", LIB.CSP)
     check(S, "UI_SECURITY_HEADERS exact",
           LIB.UI_SECURITY_HEADERS == {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
                                       "Content-Security-Policy": LIB.CSP})
+    check(S, "UI_ASSET_ALLOWLIST fixed tuple",
+          LIB.UI_ASSET_ALLOWLIST == ("theme.js", "app.js", "chat.js", "agent.js"), LIB.UI_ASSET_ALLOWLIST)
+    check(S, "load_ui_asset loads allow-listed assets and rejects traversal/unknown",
+          b"bline_theme" in LIB.load_ui_asset(INDEX, "theme.js")
+          and b"BLineCore" in LIB.load_ui_asset(INDEX, "app.js")
+          and b"END_CHATS" in LIB.load_ui_asset(INDEX, "chat.js"))
+    for bad_asset in ("../bline-router.py", "index.html", "evil.js", "", "theme.js/x"):
+        try:
+            LIB.load_ui_asset(INDEX, bad_asset)
+            check(S, "load_ui_asset rejects %r" % bad_asset, False)
+        except OSError:
+            check(S, "load_ui_asset rejects %r" % bad_asset, True)
+    sym_ui = os.path.join(work, "sym-ui")
+    os.makedirs(sym_ui, exist_ok=True)
+    open(os.path.join(sym_ui, "index.html"), "w").write("<html></html>")
+    outside_f = os.path.join(work, "outside-secret.txt")
+    open(outside_f, "w").write("TOPSECRET")
+    os.symlink(outside_f, os.path.join(sym_ui, "theme.js"))
+    try:
+        LIB.load_ui_asset(os.path.join(sym_ui, "index.html"), "theme.js")
+        check(S, "load_ui_asset rejects symlinked asset (O_NOFOLLOW)", False)
+    except OSError:
+        check(S, "load_ui_asset rejects symlinked asset (O_NOFOLLOW)", True)
+    check(S, "is_loopback_host distinguishes loopback vs network binds",
+          LIB.is_loopback_host("127.0.0.1") and LIB.is_loopback_host("localhost") and LIB.is_loopback_host("::1")
+          and LIB.is_loopback_host("127.0.0.2")
+          and not LIB.is_loopback_host("0.0.0.0") and not LIB.is_loopback_host("192.168.1.5")
+          and not LIB.is_loopback_host("10.0.0.1") and not LIB.is_loopback_host(""))
+    # --- media magic-byte sniffer & security headers (Task 2) ---
+    sample_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + b"\x00" * 16
+    sample_jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00"
+    sample_webp = b"RIFF\x18\x00\x00\x00WEBPVP8 " + b"\x00" * 16
+    sample_webp_l = b"RIFF\x18\x00\x00\x00WEBPVP8L" + b"\x00" * 16
+    check(S, "sniff_image_bytes accepts valid PNG, JPEG, WebP (VP8/VP8L)",
+          LIB.sniff_image_bytes(sample_png) == ("image/png", "png")
+          and LIB.sniff_image_bytes(sample_jpg) == ("image/jpeg", "jpg")
+          and LIB.sniff_image_bytes(sample_webp) == ("image/webp", "webp")
+          and LIB.sniff_image_bytes(sample_webp_l) == ("image/webp", "webp"))
+    bad_media = [
+        b"", b"short", b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>",
+        b"<!DOCTYPE html><html><body>hi</body></html>",
+        b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!",
+        b"BM" + b"\x00" * 30,
+        b"\x89PNG\r\n\x1a\n" + b"\x00" * 20,          # missing IHDR chunk
+        b"\xff\xd8\xff\x00" + b"\x00" * 20,          # invalid 0x00 marker
+        b"RIFF\x18\x00\x00\x00WAVEfmt " + b"\x00" * 16,  # WAV not WebP
+    ]
+    check(S, "sniff_image_bytes rejects SVG, HTML, GIF, BMP, WAV, truncated/bad headers",
+          all(LIB.sniff_image_bytes(x) is None for x in bad_media))
+    good_sha = "a" * 64 + ".png"
+    mh_good = LIB.media_security_headers(good_sha)
+    mh_bad = LIB.media_security_headers("../evil.png")
+    check(S, "media_security_headers keeps exact CSP/nosniff/no-store + CORP + safe Content-Disposition",
+          mh_good["Content-Security-Policy"] == LIB.CSP
+          and mh_good["Cache-Control"] == "no-store"
+          and mh_good["X-Content-Type-Options"] == "nosniff"
+          and mh_good["Cross-Origin-Resource-Policy"] == "same-origin"
+          and mh_good.get("Content-Disposition") == 'inline; filename="%s"' % good_sha
+          and "Content-Disposition" not in mh_bad)
+    check(S, "media limit constants match design (6 MiB image, 512 KiB text, 4 images/msg)",
+          LIB.MAX_IMAGE_BYTES == 6 * 1024 * 1024
+          and LIB.MAX_TEXT_ATTACHMENT_BYTES == 512 * 1024
+          and LIB.MAX_IMAGES_PER_MSG == 4)
     check(S, "constants", LIB.WINDOW_S == 6.0 and LIB.GENERATION_METRIC == "vllm:generation_tokens_total")
+
+
+# ---------------------------------------------------------------- section: chat
+def sec_chat(work):
+    S = "chat"
+    import stat
+
+    # === 1. SECURITY CASES FIRST: path traversal, symlink escapes, FIFOs, size limits, auth, storage isolation ===
+    bad_ids = [
+        "", ".", "..", "../api-key", "../../etc/passwd", "a/b", "a\\b", "foo%2fbar",
+        "foo\x00bar", ".hidden", "-leading-dash", "space id", "conflicts", "media",
+        "presets", "x" * 65, "CONFLICTS",
+    ]
+    check(S, "sec: is_valid_id rejects traversal, control bytes, reserved names, overlong IDs",
+          all(not CHAT_STORE.is_valid_id(x) for x in bad_ids), [x for x in bad_ids if CHAT_STORE.is_valid_id(x)])
+    check(S, "sec: is_valid_id accepts clean IDs; is_valid_media_filename accepts sha256.ext only",
+          CHAT_STORE.is_valid_id("c-1700000000-abcd1234") and CHAT_STORE.is_valid_id("chat_1")
+          and CHAT_STORE.is_valid_media_filename("a" * 64 + ".png")
+          and not CHAT_STORE.is_valid_media_filename("a" * 64 + ".svg")
+          and not CHAT_STORE.is_valid_media_filename("../" + "a" * 64 + ".png"))
+
+    # Symlinked chats/ directory -> fail closed (StoreSecurityError)
+    outside = os.path.join(work, "chat-outside")
+    os.makedirs(outside, exist_ok=True)
+    secret_file = os.path.join(outside, "secret.json")
+    open(secret_file, "w").write('{"id":"secret","title":"OUTSIDE"}')
+
+    sym_home_chats = os.path.join(work, "home-sym-chats")
+    os.makedirs(sym_home_chats, exist_ok=True)
+    os.symlink(outside, os.path.join(sym_home_chats, "chats"))
+    st_sym_dir = CHAT_STORE.ChatStore(sym_home_chats, api_key=KEY)
+    sym_dir_blocked = True
+    for fn in (
+        lambda: st_sym_dir.list_chats(),
+        lambda: st_sym_dir.get_chat("secret"),
+        lambda: st_sym_dir.create_chat({"id": "new1", "title": "x", "messages": []}),
+        lambda: st_sym_dir.put_chat("secret", {"title": "pwn", "messages": []}),
+        lambda: st_sym_dir.delete_chat("secret"),
+    ):
+        try:
+            fn()
+            sym_dir_blocked = False
+        except CHAT_STORE.StoreSecurityError:
+            pass
+    check(S, "sec: symlinked chats/ dir fails closed on list/get/create/put/delete; outside file untouched",
+          sym_dir_blocked and open(secret_file).read() == '{"id":"secret","title":"OUTSIDE"}')
+
+    # Symlinked BLINE_HOME itself -> fail closed
+    sym_home = os.path.join(work, "home-is-symlink")
+    os.symlink(outside, sym_home)
+    try:
+        CHAT_STORE.ChatStore(sym_home).create_chat({"title": "x", "messages": []})
+        check(S, "sec: symlinked $BLINE_HOME fails closed", False)
+    except CHAT_STORE.StoreSecurityError:
+        check(S, "sec: symlinked $BLINE_HOME fails closed", True)
+
+    # Symlinked chat file, symlinked presets.json, and FIFO inside chats/
+    jail_home = os.path.join(work, "home-jail")
+    os.makedirs(os.path.join(jail_home, "chats"), mode=0o700, exist_ok=True)
+    os.symlink(secret_file, os.path.join(jail_home, "chats", "evil.json"))
+    os.symlink(secret_file, os.path.join(jail_home, "presets.json"))
+    fifo_path = os.path.join(jail_home, "chats", "fifo1.json")
+    os.mkfifo(fifo_path)
+    st_jail = CHAT_STORE.ChatStore(jail_home, api_key=KEY)
+
+    evil_blocked = True
+    for fn in (
+        lambda: st_jail.get_chat("evil"),
+        lambda: st_jail.create_chat({"id": "evil", "title": "overwrite", "messages": []}),
+        lambda: st_jail.put_chat("evil", {"title": "overwrite", "messages": []}),
+        lambda: st_jail.delete_chat("evil"),
+        lambda: st_jail.get_chat("fifo1"),
+        lambda: st_jail.put_chat("fifo1", {"title": "x", "messages": []}),
+        lambda: st_jail.delete_chat("fifo1"),
+        lambda: st_jail.get_presets(),
+        lambda: st_jail.put_presets({"presets": [{"id": "p1", "name": "P1", "system_prompt": "hi"}]}),
+    ):
+        try:
+            fn()
+            evil_blocked = False
+        except CHAT_STORE.StoreSecurityError:
+            pass
+    check(S, "sec: symlinked chat/presets and FIFO rejected without blocking or modifying outside target",
+          evil_blocked and st_jail.list_chats() == []
+          and open(secret_file).read() == '{"id":"secret","title":"OUTSIDE"}')
+
+    # Size limits & field validation
+    lim_home = os.path.join(work, "home-limits")
+    st_lim = CHAT_STORE.ChatStore(lim_home, api_key=KEY)
+    check(S, "sec: ChatStore creation is lazy (zero dirs created before first write)",
+          not os.path.exists(lim_home) and st_lim.list_chats() == [] and not os.path.exists(lim_home))
+    bad_payloads = [
+        ({"title": "a" * (CHAT_STORE.MAX_TITLE_LEN + 1), "messages": []}, CHAT_STORE.StoreLimitError),
+        ({"title": "t", "system_prompt": "s" * (CHAT_STORE.MAX_SYSTEM_PROMPT_LEN + 1), "messages": []}, CHAT_STORE.StoreLimitError),
+        ({"title": "t", "messages": [{"role": "user", "content": "hi"}] * (CHAT_STORE.MAX_MESSAGES_PER_CHAT + 1)}, CHAT_STORE.StoreLimitError),
+        ({"title": "t", "messages": [{"role": "system", "content": "inject"}]}, CHAT_STORE.StoreError),
+        ({"title": "t\x00null", "messages": []}, CHAT_STORE.StoreError),
+        ({"title": "t", "params": {"temperature": 5.0}, "messages": []}, CHAT_STORE.StoreError),
+        ({"title": "t", "params": {"top_p": 0.0}, "messages": []}, CHAT_STORE.StoreError),
+        ({"title": "t", "params": {"max_tokens": -1}, "messages": []}, CHAT_STORE.StoreError),
+    ]
+    lim_ok = True
+    for pay, etype in bad_payloads:
+        try:
+            st_lim.create_chat(pay)
+            lim_ok = False
+        except etype:
+            pass
+    check(S, "sec: store enforces title/system/message count/role/null/sampling bounds", lim_ok)
+    try:
+        st_lim.put_presets({"presets": [{"id": "default", "name": "Override", "system_prompt": "x"}]})
+        check(S, "sec: custom preset cannot shadow built-in preset ID", False)
+    except CHAT_STORE.StoreError:
+        check(S, "sec: custom preset cannot shadow built-in preset ID", True)
+
+    # === 2. Atomic write, 0700/0600 permissions, tmp cleanup on failure, conflict backup, redaction ===
+    unit_home = os.path.join(work, "home-unit")
+    st_u = CHAT_STORE.ChatStore(unit_home, api_key=KEY)
+    c1 = st_u.create_chat({
+        "id": "chat-alpha",
+        "title": "Alpha " + KEY,
+        "model": "qwen4-35b-a3b",
+        "preset_id": "coding",
+        "system_prompt": "Be exact.",
+        "params": {"temperature": 0.2, "top_p": 0.9, "max_tokens": 2048, "reasoning_effort": "high"},
+        "messages": [
+            {"role": "user", "content": "Read /home/alice/secret.txt with Bearer " + KEY},
+            {"role": "assistant", "content": "Use sk_test_1234567890abcdef", "reasoning": "thinking", "think_secs": 1.2},
+        ],
+    })
+    c1_path = os.path.join(unit_home, "chats", "chat-alpha.json")
+    raw_disk = open(c1_path, encoding="utf-8").read()
+    check(S, "store: atomic create -> 0700 chats dir, 0600 chat file, zero .tmp leftovers, active key redacted",
+          c1["rev"] == 1 and (os.stat(os.path.join(unit_home, "chats")).st_mode & 0o777) == 0o700
+          and (os.stat(c1_path).st_mode & 0o777) == 0o600
+          and not [n for n in os.listdir(os.path.join(unit_home, "chats")) if n.endswith(".tmp")]
+          and KEY not in raw_disk and "(redacted)" in raw_disk)
+
+    # Export sanitization strips paths, bearer tokens, sk_ tokens, and active key
+    md_out = CHAT_STORE.export_chat_markdown(c1, api_key=KEY)
+    json_out = json.dumps(CHAT_STORE.sanitize_chat_for_export(c1, api_key=KEY))
+    check(S, "store: export strips host paths (/home/...), Bearer tokens, sk_ tokens, and API key",
+          "/home/alice" not in md_out and "sk_test_" not in md_out and KEY not in md_out
+          and "/home/alice" not in json_out and "sk_test_" not in json_out and KEY not in json_out
+          and "<path>" in md_out and "(redacted)" in md_out, md_out[:200])
+
+    # Simulated atomic replace failure leaves zero .tmp files and preserves original content
+    orig_replace = CHAT_STORE.os.replace
+    try:
+        def boom(*a, **kw):
+            raise OSError("simulated disk full")
+        CHAT_STORE.os.replace = boom
+        try:
+            st_u.put_chat("chat-alpha", {"title": "Broken", "messages": [], "expected_rev": 1})
+            failed_clean = False
+        except OSError:
+            failed_clean = True
+    finally:
+        CHAT_STORE.os.replace = orig_replace
+    check(S, "store: failed atomic write cleans up .tmp file and keeps previous valid file intact",
+          failed_clean and not [n for n in os.listdir(os.path.join(unit_home, "chats")) if n.endswith(".tmp")]
+          and st_u.get_chat("chat-alpha")["rev"] == 1)
+
+    # Revision bump + conflict backup on stale expected_rev
+    c1_v2 = st_u.put_chat("chat-alpha", {"title": "Alpha v2", "expected_rev": 1})
+    conflict_ok = False
+    backup_name = None
+    try:
+        st_u.put_chat("chat-alpha", {"title": "Stale " + KEY, "expected_rev": 1})
+    except CHAT_STORE.StoreConflictError as ce:
+        backup_name = ce.extra.get("conflict_backup")
+        conflict_ok = ce.status == 409 and ce.extra.get("current", {}).get("rev") == 2 and bool(backup_name)
+    backup_path = os.path.join(unit_home, "chats", "conflicts", backup_name) if backup_name else ""
+    check(S, "store: stale expected_rev -> 409 conflict with current doc + 0600 redacted conflict backup",
+          c1_v2["rev"] == 2 and conflict_ok and os.path.isfile(backup_path)
+          and (os.stat(backup_path).st_mode & 0o777) == 0o600
+          and KEY not in open(backup_path, encoding="utf-8").read())
+
+    # Presets persistence (0600) + search
+    pr_saved = st_u.put_presets({"expected_rev": 0, "presets": [
+        {"id": "p-rust", "name": "Rust Tutor", "system_prompt": "Teach ownership clearly.", "temperature": 0.3, "top_p": 0.95, "max_tokens": 1024}
+    ]})
+    pr_path = os.path.join(unit_home, "presets.json")
+    check(S, "store: presets saved atomically with 0600, builtins preserved, custom preset returned",
+          pr_saved["rev"] == 1 and len(pr_saved["builtins"]) == 4 and len(pr_saved["presets"]) == 1
+          and (os.stat(pr_path).st_mode & 0o777) == 0o600
+          and st_u.get_presets()["presets"][0]["id"] == "p-rust")
+
+    # === 3. Live HTTP routes on router (loopback disk mode, non-loopback browser mode, --no-ui) & bline-ui ===
+    pf, _ = fake("chatfake")
+    http_home = os.path.join(work, "home-http")
+    err_http = os.path.join(work, "router-chat.err")
+    rp, rproc = start_router([pf], extra=["--sysfs", "", "--procfs", "", "--health-interval", "300",
+                                          "--bline-home", http_home], errpath=err_http)
+    time.sleep(0.3)
+    check(S, "http: router starts with zero disk chat dirs created (lazy, zero idle cost)",
+          not os.path.exists(os.path.join(http_home, "chats")))
+
+    # Asset allow-list route (no auth needed for static shell JS; traversal rejected)
+    for asset in ("theme.js", "app.js", "chat.js"):
+        st, h, body = req(rp, "GET", "/ui/assets/" + asset)
+        check(S, "http: GET /ui/assets/%s -> 200 JS + tighter CSP" % asset,
+              st == 200 and h.get("content-type") == "text/javascript; charset=utf-8"
+              and h.get("content-security-policy") == LIB.CSP and len(body) > 50, (st, h))
+    for bad in ("/ui/assets/../bline-router.py", "/ui/assets/..%2fbline-router.py", "/ui/assets/index.html", "/ui/assets/evil.js"):
+        check(S, "http: asset traversal/non-allowlisted %s -> 404" % bad, req(rp, "GET", bad)[0] == 404)
+
+    # Auth-first on all chat/preset routes (401 before body read; query key rejected)
+    for meth, pth in (("GET", "/ui/api/chats"), ("POST", "/ui/api/chats"), ("DELETE", "/ui/api/chats"),
+                      ("GET", "/ui/api/chats/c1"), ("PUT", "/ui/api/chats/c1"), ("DELETE", "/ui/api/chats/c1"),
+                      ("GET", "/ui/api/presets"), ("PUT", "/ui/api/presets")):
+        st, h, _ = req(rp, meth, pth, body=b'{"title":"x"}' if meth in ("POST", "PUT") else None)
+        check(S, "http: unauth %s %s -> 401 + Bearer" % (meth, pth), st == 401 and h.get("www-authenticate") == "Bearer", st)
+    check(S, "http: key in query string -> 401", req(rp, "GET", "/ui/api/chats?key=" + KEY)[0] == 401)
+
+    # Path traversal over HTTP -> 400
+    for bad_path in ("/ui/api/chats/..%2fapi-key", "/ui/api/chats/a/b", "/ui/api/chats/.hidden", "/ui/api/chats/conflicts"):
+        check(S, "http: bad chat id %s -> 400" % bad_path, req(rp, "GET", bad_path, key=KEY)[0] == 400)
+
+    # Oversized POST/PUT body -> 413 BEFORE reading body (tested via raw headers so there is no EPIPE race)
+    auth_hdr = ("Authorization: Bearer " + KEY + "\r\n").encode()
+    raw_big_chat = raw_send(rp, b"POST /ui/api/chats HTTP/1.1\r\nHost: x\r\n" + auth_hdr
+                            + b"Content-Length: " + str(CHAT_STORE.MAX_CHAT_BODY_BYTES + 16).encode()
+                            + b"\r\nContent-Type: application/json\r\n\r\n")
+    check(S, "http: oversized chat body -> 413 before reading body", parse_http(raw_big_chat)[0] == 413)
+    raw_big_pr = raw_send(rp, b"PUT /ui/api/presets HTTP/1.1\r\nHost: x\r\n" + auth_hdr
+                          + b"Content-Length: " + str(CHAT_STORE.MAX_PRESETS_BODY_BYTES + 16).encode()
+                          + b"\r\nContent-Type: application/json\r\n\r\n")
+    check(S, "http: oversized presets body -> 413 before reading body", parse_http(raw_big_pr)[0] == 413)
+
+    # Loopback disk CRUD + search + conflict + presets roundtrip
+    st, h, body = req(rp, "GET", "/ui/api/chats", key=KEY)
+    d = json.loads(body)
+    check(S, "http loopback: GET /ui/api/chats -> 200 storage=disk, empty list, security headers",
+          st == 200 and d["storage"] == "disk" and d["chats"] == [] and h.get("content-security-policy") == LIB.CSP, (st, d))
+    st, _, body = req(rp, "POST", "/ui/api/chats", key=KEY,
+                      body=json.dumps({"title": "Kernel debug", "system_prompt": "Focus on xe driver",
+                                       "messages": [{"role": "user", "content": "Check PCIe AER"}]}).encode(),
+                      headers={"Content-Type": "application/json"})
+    created = json.loads(body)
+    cid = created.get("id", "")
+    check(S, "http loopback: POST /ui/api/chats -> 201 rev=1", st == 201 and created["rev"] == 1 and bool(cid), (st, created))
+    st, _, body = req(rp, "GET", "/ui/api/chats/" + cid, key=KEY)
+    check(S, "http loopback: GET /ui/api/chats/<id> -> 200 full doc", st == 200 and json.loads(body)["title"] == "Kernel debug")
+    st, _, body = req(rp, "GET", "/ui/api/chats?q=pcie", key=KEY)
+    sres = json.loads(body)["chats"]
+    check(S, "http loopback: search ?q=pcie finds message match with snippet",
+          st == 200 and len(sres) == 1 and sres[0]["id"] == cid and "PCIe" in sres[0].get("match_snippet", ""), sres)
+    st, _, body = req(rp, "PUT", "/ui/api/chats/" + cid, key=KEY,
+                      body=json.dumps({"title": "Kernel debug renamed", "expected_rev": 1}).encode(),
+                      headers={"Content-Type": "application/json"})
+    check(S, "http loopback: PUT rename -> 200 rev=2", st == 200 and json.loads(body)["rev"] == 2 and json.loads(body)["title"] == "Kernel debug renamed")
+    st, _, body = req(rp, "PUT", "/ui/api/chats/" + cid, key=KEY,
+                      body=json.dumps({"title": "Stale tab", "expected_rev": 1}).encode(),
+                      headers={"Content-Type": "application/json"})
+    cd = json.loads(body)
+    check(S, "http loopback: stale PUT -> 409 conflict + current + conflict_backup",
+          st == 409 and cd["current"]["rev"] == 2 and bool(cd.get("conflict_backup")), (st, cd))
+    st, _, body = req(rp, "PUT", "/ui/api/presets", key=KEY,
+                      body=json.dumps({"expected_rev": 0, "presets": [{"id": "p-ops", "name": "Ops", "system_prompt": "Short"}]}).encode(),
+                      headers={"Content-Type": "application/json"})
+    check(S, "http loopback: PUT + GET /ui/api/presets -> 200 saved",
+          st == 200 and json.loads(body)["presets"][0]["id"] == "p-ops"
+          and json.loads(req(rp, "GET", "/ui/api/presets", key=KEY)[2])["presets"][0]["name"] == "Ops")
+    st, _, body = req(rp, "DELETE", "/ui/api/chats/" + cid, key=KEY)
+    check(S, "http loopback: DELETE /ui/api/chats/<id> -> 200 and gone (404)",
+          st == 200 and json.loads(body) == {"deleted": True, "id": cid}
+          and req(rp, "GET", "/ui/api/chats/" + cid, key=KEY)[0] == 404)
+
+    # Check stderr logs carry zero keys and zero search queries
+    time.sleep(0.1)
+    log_txt = open(err_http).read()
+    check(S, "http: router stderr logs contain no API key and no ?q= query string",
+          KEY not in log_txt and "pcie" not in log_txt and "?q=" not in log_txt, log_txt[-200:])
+
+    # Non-loopback shared-key team bind -> browser-local storage mode (disk OFF, writes refused with 403!)
+    lan_home = os.path.join(work, "home-lan")
+    rp_lan = free_port()
+    spawn([ROUTER, "--listen", "0.0.0.0:%d" % rp_lan, "--key-file", KEYFILE,
+           "--backend", "http://127.0.0.1:%d" % pf, "--sysfs", "", "--procfs", "",
+           "--health-interval", "300", "--bline-home", lan_home])
+    wait_tcp(rp_lan)
+    st, _, body = req(rp_lan, "GET", "/ui/api/chats", key=KEY)
+    ld = json.loads(body)
+    check(S, "http non-loopback (0.0.0.0): GET /ui/api/chats -> 200 storage=browser, empty, zero disk files",
+          st == 200 and ld["storage"] == "browser" and ld["chats"] == [] and not os.path.exists(lan_home), (st, ld))
+    check(S, "http non-loopback: POST/PUT/DELETE chats & PUT presets refused with 403 storage_disabled",
+          req(rp_lan, "POST", "/ui/api/chats", key=KEY, body=b'{"title":"x","messages":[]}')[0] == 403
+          and req(rp_lan, "GET", "/ui/api/chats/c1", key=KEY)[0] == 403
+          and req(rp_lan, "PUT", "/ui/api/chats/c1", key=KEY, body=b'{"title":"x"}')[0] == 403
+          and req(rp_lan, "DELETE", "/ui/api/chats/c1", key=KEY)[0] == 403
+          and req(rp_lan, "PUT", "/ui/api/presets", key=KEY, body=b'{"presets":[]}')[0] == 403
+          and not os.path.exists(lan_home))
+    st, _, body = req(rp_lan, "GET", "/ui/api/presets", key=KEY)
+    lp = json.loads(body)
+    check(S, "http non-loopback: GET /ui/api/presets -> 200 storage=browser + 4 builtins, empty custom",
+          st == 200 and lp["storage"] == "browser" and len(lp["builtins"]) == 4 and lp["presets"] == [], lp)
+
+    # Single-copy bline-ui.py shares the exact same chat/preset/asset routes
+    ui_home = os.path.join(work, "home-ui")
+    pu, _ = start_ui("http://127.0.0.1:%d" % pf, extra=["--sysfs", "", "--procfs", "", "--key-file", KEYFILE,
+                                                        "--bline-home", ui_home])
+    st, _, body = req(pu, "POST", "/ui/api/chats", key=KEY,
+                      body=json.dumps({"title": "Single copy chat", "messages": [{"role": "user", "content": "hi"}]}).encode(),
+                      headers={"Content-Type": "application/json"})
+    check(S, "single bline-ui: POST /ui/api/chats + /ui/assets/chat.js work identically",
+          st == 201 and req(pu, "GET", "/ui/assets/chat.js")[0] == 200
+          and len(json.loads(req(pu, "GET", "/ui/api/chats", key=KEY)[2])["chats"]) == 1)
+
+    # --no-ui turns off assets, chats, media, and presets completely (404)
+    rn, _ = start_router([pf], extra=["--sysfs", "", "--no-ui"])
+    check(S, "--no-ui: /ui/assets/theme.js, /ui/api/chats, /ui/api/media, /ui/api/presets -> 404",
+          req(rn, "GET", "/ui/assets/theme.js")[0] == 404
+          and req(rn, "GET", "/ui/api/chats", key=KEY)[0] == 404
+          and req(rn, "POST", "/ui/api/media", key=KEY, body=b"abc")[0] == 404
+          and req(rn, "GET", "/ui/api/media/" + "a" * 64 + ".png", key=KEY)[0] == 404
+          and req(rn, "GET", "/ui/api/presets", key=KEY)[0] == 404)
+
+    # === 4. Task 2 — Vision & File Attachments (security first: magic bytes, traversal, symlinks, limits, auth, forwarding) ===
+    import base64
+    import hashlib
+    valid_png = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0"
+        b"\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    valid_jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+    valid_webp = b"RIFF\x1a\x00\x00\x00WEBPVP8L\r\x00\x00\x00/\x00\x00\x00\x10\x07\x10\x11\x11\x88\x88\xfe\x07\x00"
+    svg_payload = b'<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><rect width="10" height="10"/></svg>'
+    gif_payload = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
+    png_sha = hashlib.sha256(valid_png).hexdigest()
+    jpg_sha = hashlib.sha256(valid_jpg).hexdigest()
+    webp_sha = hashlib.sha256(valid_webp).hexdigest()
+
+    # Media jail security: symlinked media/ dir, symlinked file, FIFO, tampered media on disk
+    sym_media_home = os.path.join(work, "home-sym-media")
+    os.makedirs(os.path.join(sym_media_home, "chats"), mode=0o700, exist_ok=True)
+    os.symlink(outside, os.path.join(sym_media_home, "chats", "media"))
+    st_sym_m = CHAT_STORE.ChatStore(sym_media_home, api_key=KEY)
+    sym_m_blocked = True
+    for fn in (
+        lambda: st_sym_m.put_media(valid_png, claimed_mime="image/png", name="pic.png"),
+        lambda: st_sym_m.get_media(png_sha + ".png"),
+    ):
+        try:
+            fn()
+            sym_m_blocked = False
+        except CHAT_STORE.StoreSecurityError:
+            pass
+    check(S, "media sec: symlinked chats/media/ fails closed on put_media and get_media", sym_m_blocked)
+
+    mjail_home = os.path.join(work, "home-media-jail")
+    os.makedirs(os.path.join(mjail_home, "chats", "media"), mode=0o700, exist_ok=True)
+    os.symlink(secret_file, os.path.join(mjail_home, "chats", "media", png_sha + ".png"))
+    os.mkfifo(os.path.join(mjail_home, "chats", "media", jpg_sha + ".jpg"))
+    # Tampered SVG file dropped directly on disk with valid-looking .png SHA name
+    tamper_sha = hashlib.sha256(svg_payload).hexdigest()
+    open(os.path.join(mjail_home, "chats", "media", tamper_sha + ".png"), "wb").write(svg_payload)
+    # Valid PNG stored under a mismatched SHA name (integrity tampering)
+    wrong_sha = "0" * 64
+    open(os.path.join(mjail_home, "chats", "media", wrong_sha + ".png"), "wb").write(valid_png)
+    # Valid JPEG stored under a .png extension (MIME mismatch tampering)
+    open(os.path.join(mjail_home, "chats", "media", jpg_sha + ".png"), "wb").write(valid_jpg)
+    st_mj = CHAT_STORE.ChatStore(mjail_home, api_key=KEY)
+    mj_ok = True
+    for fn in (
+        lambda: st_mj.put_media(valid_png, claimed_mime="image/png"),
+        lambda: st_mj.get_media(png_sha + ".png"),
+        lambda: st_mj.put_media(valid_jpg, claimed_mime="image/jpeg"),
+        lambda: st_mj.get_media(jpg_sha + ".jpg"),
+        lambda: st_mj.get_media(tamper_sha + ".png"),
+        lambda: st_mj.get_media(wrong_sha + ".png"),
+        lambda: st_mj.get_media(jpg_sha + ".png"),
+    ):
+        try:
+            fn()
+            mj_ok = False
+        except CHAT_STORE.StoreSecurityError:
+            pass
+    check(S, "media sec: symlinked media file, FIFO, tampered SVG/hash/ext on disk all fail closed",
+          mj_ok and open(secret_file).read() == '{"id":"secret","title":"OUTSIDE"}')
+
+    # Unit checks: magic-byte accept vs SVG/GIF/HTML/size limit rejection, 0600/0700 perms, dedup, attachment limits
+    munit_home = os.path.join(work, "home-media-unit")
+    st_mu = CHAT_STORE.ChatStore(munit_home, api_key=KEY)
+    bad_uploads = [
+        (b"", "image/png", CHAT_STORE.StoreError),
+        (svg_payload, "image/svg+xml", CHAT_STORE.StoreMediaTypeError),
+        (svg_payload, "image/png", CHAT_STORE.StoreMediaTypeError),       # spoofed Content-Type
+        (b"<html><script>alert(1)</script></html>", "image/jpeg", CHAT_STORE.StoreMediaTypeError),
+        (gif_payload, "image/gif", CHAT_STORE.StoreMediaTypeError),
+        (gif_payload, "image/png", CHAT_STORE.StoreMediaTypeError),       # GIF spoofed as PNG
+        (valid_png + b"\x00" * (CHAT_STORE.MAX_MEDIA_BYTES + 1), "image/png", CHAT_STORE.StoreLimitError),
+    ]
+    bad_up_ok = True
+    for payload_b, mime_s, etype in bad_uploads:
+        try:
+            st_mu.put_media(payload_b, claimed_mime=mime_s, name="bad")
+            bad_up_ok = False
+        except etype:
+            pass
+    check(S, "media sec: put_media rejects empty, SVG (even spoofed as PNG), HTML, GIF, and >6 MiB",
+          bad_up_ok and not os.path.exists(munit_home))
+
+    m_png = st_mu.put_media(valid_png, claimed_mime="image/png", name="/home/alice/secret/" + KEY + "-diagram.png")
+    m_png2 = st_mu.put_media(valid_png, claimed_mime="application/octet-stream", name="dup.png")
+    m_jpg = st_mu.put_media(valid_jpg, claimed_mime="image/jpeg", name="photo.jpeg")
+    m_webp = st_mu.put_media(valid_webp, claimed_mime="image/webp", name="shot.webp")
+    got_png, got_png_mime = st_mu.get_media(m_png["media_file"])
+    got_jpg, got_jpg_mime = st_mu.get_media(m_jpg["media_file"])
+    got_webp, got_webp_mime = st_mu.get_media(m_webp["media_file"])
+    media_dir_p = os.path.join(munit_home, "chats", "media")
+    png_disk_p = os.path.join(media_dir_p, m_png["media_file"])
+    check(S, "media store: PNG/JPEG/WebP saved atomically (0700/0600, SHA-256 names, dedup, path/key stripped from display name)",
+          m_png["media_file"] == png_sha + ".png" and m_png["deduplicated"] is False
+          and m_png2["media_file"] == png_sha + ".png" and m_png2["deduplicated"] is True
+          and m_jpg["media_file"] == jpg_sha + ".jpg" and m_webp["media_file"] == webp_sha + ".webp"
+          and got_png == valid_png and got_png_mime == "image/png"
+          and got_jpg == valid_jpg and got_jpg_mime == "image/jpeg"
+          and got_webp == valid_webp and got_webp_mime == "image/webp"
+          and (os.stat(media_dir_p).st_mode & 0o777) == 0o700
+          and (os.stat(png_disk_p).st_mode & 0o777) == 0o600
+          and "/home/alice" not in m_png["name"] and KEY not in m_png["name"]
+          and not [n for n in os.listdir(media_dir_p) if n.endswith(".tmp")])
+
+    # Chat attachments sanitization: max 4 images, max 4 text files, <= 512 KiB text, zero base64 dataUrl in chat JSON,
+    # and hostile traversal media_file values stripped before saving
+    c_att = st_mu.create_chat({
+        "id": "chat-attach",
+        "title": "Vision test",
+        "messages": [{
+            "role": "user",
+            "content": "Inspect these",
+            "had_image": True,
+            "attachments": [
+                {"kind": "image", "name": "../../etc/diagram.png", "mime": "image/png", "size": len(valid_png),
+                 "media_file": m_png["media_file"], "sha256": png_sha,
+                 "dataUrl": "data:image/png;base64," + base64.b64encode(valid_png).decode()},
+                {"kind": "image", "name": "evil-ref.png", "mime": "image/svg+xml",
+                 "media_file": "../../api-key"},
+                {"kind": "text", "name": "/home/alice/code.py", "mime": "text/x-python",
+                 "text": "token = '" + KEY + "'\npath = '/home/alice/secret.txt'\n", "lines": 2},
+            ],
+        }],
+    })
+    c_att_disk = open(os.path.join(munit_home, "chats", "chat-attach.json"), encoding="utf-8").read()
+    c_att_md = CHAT_STORE.export_chat_markdown(c_att, api_key=KEY)
+    evil_ref_att = c_att["messages"][0]["attachments"][1]
+    check(S, "attachments store: strips base64 dataUrl, traversal media_file, disallowed mime & host paths; redacts key",
+          "data:image/" not in c_att_disk and "base64" not in c_att_disk and KEY not in c_att_disk
+          and "api-key" not in c_att_disk and "svg" not in c_att_disk
+          and "media_file" not in evil_ref_att and "mime" not in evil_ref_att
+          and c_att["messages"][0]["attachments"][0]["name"] == "diagram.png"
+          and c_att["messages"][0]["attachments"][2]["name"] == "code.py"
+          and "/home/alice" not in c_att_md and KEY not in c_att_md and "[Attached image: diagram.png" in c_att_md)
+
+    att_limit_ok = True
+    for bad_atts, etype in (
+        ([{"kind": "image", "name": "a.png", "media_file": m_png["media_file"]}] * 5, CHAT_STORE.StoreLimitError),
+        ([{"kind": "text", "name": "a.txt", "text": "ok"}] * 5, CHAT_STORE.StoreLimitError),
+        ([{"kind": "text", "name": "big.txt", "text": "x" * (CHAT_STORE.MAX_TEXT_ATTACHMENT_BYTES + 1)}], CHAT_STORE.StoreLimitError),
+        ([{"kind": "text", "name": "bin.dat", "text": "abc\x00def"}], CHAT_STORE.StoreError),
+    ):
+        try:
+            st_mu.create_chat({"title": "bad", "messages": [{"role": "user", "content": "x", "attachments": bad_atts}]})
+            att_limit_ok = False
+        except etype:
+            pass
+    check(S, "attachments store: enforces max 4 images, max 4 text files, <=512 KiB text, and rejects NUL bytes", att_limit_ok)
+
+    # Live HTTP /ui/api/media security & roundtrip on loopback router, non-loopback router, and single-copy bline-ui
+    check(S, "http media: unauth POST/GET and ?key= query string -> 401 + Bearer",
+          req(rp, "POST", "/ui/api/media", body=valid_png, headers={"Content-Type": "image/png"})[0] == 401
+          and req(rp, "GET", "/ui/api/media/" + png_sha + ".png")[0] == 401
+          and req(rp, "GET", "/ui/api/media/" + png_sha + ".png?key=" + KEY)[0] == 401)
+    raw_unauth_big = raw_send(rp, b"POST /ui/api/media HTTP/1.1\r\nHost: x\r\nContent-Length: 7000000\r\nContent-Type: image/png\r\n\r\n")
+    raw_auth_big = raw_send(rp, b"POST /ui/api/media HTTP/1.1\r\nHost: x\r\n" + auth_hdr
+                            + b"Content-Length: " + str(CHAT_STORE.MAX_MEDIA_BYTES + 16).encode()
+                            + b"\r\nContent-Type: image/png\r\n\r\n")
+    check(S, "http media: unauth huge upload -> 401 before body; auth >6 MiB upload -> 413 before body",
+          parse_http(raw_unauth_big)[0] == 401 and parse_http(raw_auth_big)[0] == 413)
+    for bad_m in ("/ui/api/media/..%2fapi-key", "/ui/api/media/../api-key", "/ui/api/media/" + png_sha + ".svg",
+                  "/ui/api/media/" + png_sha + ".gif", "/ui/api/media/short.png", "/ui/api/media/a/b.png"):
+        check(S, "http media: traversal/disallowed ext %s -> 400" % bad_m, req(rp, "GET", bad_m, key=KEY)[0] == 400)
+    check(S, "http media: SVG upload (direct and spoofed as image/png) + GIF -> 415",
+          req(rp, "POST", "/ui/api/media", key=KEY, body=svg_payload, headers={"Content-Type": "image/svg+xml"})[0] == 415
+          and req(rp, "POST", "/ui/api/media", key=KEY, body=svg_payload, headers={"Content-Type": "image/png"})[0] == 415
+          and req(rp, "POST", "/ui/api/media", key=KEY, body=gif_payload, headers={"Content-Type": "image/png"})[0] == 415)
+
+    st_u1, h_u1, b_u1 = req(rp, "POST", "/ui/api/media", key=KEY, body=valid_png,
+                            headers={"Content-Type": "image/png", "X-Filename": "chart.png"})
+    st_u2, _, b_u2 = req(rp, "POST", "/ui/api/media", key=KEY, body=valid_png,
+                         headers={"Content-Type": "image/png", "X-Filename": "chart-dup.png"})
+    mu1 = json.loads(b_u1)
+    mu2 = json.loads(b_u2)
+    st_g1, h_g1, b_g1 = req(rp, "GET", "/ui/api/media/" + mu1["media_file"], key=KEY)
+    st_hd, h_hd, b_hd = req(rp, "HEAD", "/ui/api/media/" + mu1["media_file"], key=KEY)
+    check(S, "http media: PNG upload (201), dedup repeat (200), GET/HEAD return exact bytes + strict security headers",
+          st_u1 == 201 and mu1["media_file"] == png_sha + ".png" and mu1["deduplicated"] is False
+          and st_u2 == 200 and mu2["deduplicated"] is True
+          and st_g1 == 200 and b_g1 == valid_png and h_g1.get("content-type") == "image/png"
+          and h_g1.get("content-security-policy") == LIB.CSP
+          and h_g1.get("x-content-type-options") == "nosniff"
+          and h_g1.get("cache-control") == "no-store"
+          and h_g1.get("cross-origin-resource-policy") == "same-origin"
+          and st_hd == 200 and b_hd == b"" and int(h_hd.get("content-length", "0")) == len(valid_png),
+          (st_u1, st_u2, st_g1, h_g1))
+
+    # JPEG and WebP upload + fetch roundtrip over HTTP
+    st_j, _, b_j = req(rp, "POST", "/ui/api/media", key=KEY, body=valid_jpg, headers={"Content-Type": "image/jpeg"})
+    st_w, _, b_w = req(rp, "POST", "/ui/api/media", key=KEY, body=valid_webp, headers={"Content-Type": "image/webp"})
+    mj_meta = json.loads(b_j)
+    mw_meta = json.loads(b_w)
+    st_jg, h_jg, b_jg = req(rp, "GET", "/ui/api/media/" + mj_meta["media_file"], key=KEY)
+    st_wg, h_wg, b_wg = req(rp, "GET", "/ui/api/media/" + mw_meta["media_file"], key=KEY)
+    check(S, "http media: JPEG & WebP upload + fetch roundtrip with sniffed Content-Type",
+          st_j == 201 and st_jg == 200 and b_jg == valid_jpg and h_jg.get("content-type") == "image/jpeg"
+          and st_w == 201 and st_wg == 200 and b_wg == valid_webp and h_wg.get("content-type") == "image/webp")
+
+    # Non-loopback (0.0.0.0) refuses server-side media storage (403, zero disk dirs)
+    check(S, "http non-loopback: POST/GET /ui/api/media refused with 403 storage_disabled and zero disk writes",
+          req(rp_lan, "POST", "/ui/api/media", key=KEY, body=valid_png, headers={"Content-Type": "image/png"})[0] == 403
+          and req(rp_lan, "GET", "/ui/api/media/" + png_sha + ".png", key=KEY)[0] == 403
+          and not os.path.exists(lan_home))
+
+    # Single-copy bline-ui.py shares /ui/api/media identically
+    st_sui, _, b_sui = req(pu, "POST", "/ui/api/media", key=KEY, body=valid_png, headers={"Content-Type": "image/png"})
+    sui_meta = json.loads(b_sui)
+    st_suig, _, b_suig = req(pu, "GET", "/ui/api/media/" + sui_meta["media_file"], key=KEY)
+    check(S, "single bline-ui: POST + GET /ui/api/media work identically",
+          st_sui == 201 and st_suig == 200 and b_suig == valid_png)
+
+    # Zero agent/tool routes active by default (Task 2 never enables tools)
+    check(S, "sec: agent/tool routes remain disabled (404) in Task 2",
+          req(rp, "GET", "/ui/api/agent/config", key=KEY)[0] == 404
+          and req(rp, "POST", "/ui/api/agent/turn", key=KEY, body=b"{}")[0] == 404)
+
+    # Vision modality detection & data: URI forwarding end-to-end through router to fake-backend.py
+    st_mt, _, b_mt = req(rp, "GET", "/v1/models", key=KEY)
+    mt_mods = json.loads(b_mt)["data"][0].get("architecture", {}).get("input_modalities")
+    png_data_uri = "data:image/png;base64," + base64.b64encode(valid_png).decode()
+    webp_data_uri = "data:image/webp;base64," + base64.b64encode(valid_webp).decode()
+    st_novis, _, b_novis = req(rp, "POST", "/v1/chat/completions", key=KEY,
+                               body=json.dumps({
+                                   "model": "qwen4-35b-a3b",
+                                   "messages": [{"role": "user", "content": [
+                                       {"type": "text", "text": "describe"},
+                                       {"type": "image_url", "image_url": {"url": png_data_uri}},
+                                   ]}],
+                               }).encode(),
+                               headers={"Content-Type": "application/json"})
+    check(S, "vision modality off: /v1/models declares ['text']; image_url rejected with 400 XEN_VISION=1",
+          st_mt == 200 and mt_mods == ["text"] and st_novis == 400 and b"XEN_VISION=1" in b_novis,
+          (mt_mods, st_novis, b_novis[:160]))
+
+    pf_vis, _ = fake("visfake", extra=["--vision"])
+    err_vis = os.path.join(work, "router-vis.err")
+    rp_vis, _ = start_router([pf_vis], extra=["--sysfs", "", "--procfs", "", "--health-interval", "300"], errpath=err_vis)
+    st_mv, _, b_mv = req(rp_vis, "GET", "/v1/models", key=KEY)
+    mv_mods = json.loads(b_mv)["data"][0].get("architecture", {}).get("input_modalities")
+    st_vis, _, b_vis = req(rp_vis, "POST", "/v1/chat/completions", key=KEY,
+                           body=json.dumps({
+                               "model": "qwen4-35b-a3b",
+                               "messages": [{"role": "user", "content": [
+                                   {"type": "text", "text": "compare two images"},
+                                   {"type": "image_url", "image_url": {"url": png_data_uri}},
+                                   {"type": "image_url", "image_url": {"url": webp_data_uri}},
+                               ]}],
+                           }).encode(),
+                           headers={"Content-Type": "application/json"})
+    last_vis = json.loads(req(pf_vis, "GET", "/fake/last-chat")[2])["last_chat"]
+    time.sleep(0.1)
+    vis_logs = open(err_vis).read()
+    http_logs2 = open(err_http).read()
+    check(S, "vision modality on: /v1/models declares ['text','image'], data: URIs forward intact, zero keys/base64 in logs",
+          st_mv == 200 and mv_mods == ["text", "image"]
+          and st_vis == 200 and "saw 2 image(s)" in json.loads(b_vis)["choices"][0]["message"]["content"]
+          and last_vis["image_count"] == 2 and last_vis["all_data_uri"] is True
+          and last_vis["image_mimes"] == ["image/png", "image/webp"]
+          and last_vis["image_bytes"] == [len(valid_png), len(valid_webp)]
+          and KEY not in vis_logs and KEY not in http_logs2 and "data:image" not in vis_logs,
+          (mv_mods, st_vis, last_vis))
 
 
 # -------------------------------------------------------------- section: router
@@ -526,6 +1180,14 @@ def sec_router(work):
     err = wait_line(err1)
     check(S, "startup stderr exact", err == "bline-router: listening on 127.0.0.1:%d, 2 copies, key on\n" % rp, repr(err))
 
+    st, h, body = req(rp, "GET", "/")
+    check(S, "GET / without key -> 302 redirect to /ui + security headers",
+          st == 302 and h.get("location") == "/ui" and body == b""
+          and h.get("cache-control") == "no-store" and h.get("x-content-type-options") == "nosniff"
+          and h.get("content-security-policy") == LIB.CSP, (st, h))
+    st, h, body = req(rp, "HEAD", "/")
+    check(S, "HEAD / -> 302 redirect to /ui, empty body",
+          st == 302 and h.get("location") == "/ui" and body == b"", (st, h))
     st, h, body = req(rp, "GET", "/ui")
     check(S, "GET /ui without key -> 200 + shell bytes + security headers",
           st == 200 and body == html_bytes and h.get("content-type") == "text/html; charset=utf-8"
@@ -666,10 +1328,12 @@ def sec_router(work):
     s.close()
     check(S, "raw: short body (CL > sent) -> no response, connection closed", buf == b"", buf[:80])
 
-    # --no-ui: /ui becomes a plain 404
+    # --no-ui: / and /ui become a plain 404
     pc, _ = fake("gamma")
     err2 = os.path.join(work, "router2.err")
     rc, _ = start_router([pc], extra=["--sysfs", "", "--no-ui"], errpath=err2)
+    st0, _, body0 = req(rc, "GET", "/")
+    check(S, "--no-ui: GET / -> 404 not found", st0 == 404 and json.loads(body0)["error"]["message"] == "not found", (st0, body0[:120]))
     st, _, body = req(rc, "GET", "/ui")
     e = json.loads(body)["error"]
     check(S, "--no-ui: GET /ui -> 404 not found", st == 404 and e["message"] == "not found", (st, e))
@@ -788,6 +1452,10 @@ def sec_single(work):
     check(S, "startup stderr exact",
           err == "bline-ui: listening on http://127.0.0.1:%d -> http://127.0.0.1:%d (ui /ui)\n" % (pu, pf), repr(err))
 
+    st, h, body = req(pu, "GET", "/")
+    check(S, "GET / -> 302 redirect to /ui + security headers",
+          st == 302 and h.get("location") == "/ui" and body == b""
+          and h.get("content-security-policy") == LIB.CSP and h.get("cache-control") == "no-store", (st, h))
     st, h, body = req(pu, "GET", "/ui")
     check(S, "GET /ui -> 200 shell + security headers",
           st == 200 and body == html_bytes and h.get("content-type") == "text/html; charset=utf-8"
@@ -828,6 +1496,8 @@ def sec_single(work):
     # --no-ui
     pf3, _ = fake("solo3", key=False)
     pu3, _ = start_ui("http://127.0.0.1:%d" % pf3, extra=["--sysfs", "", "--no-ui"])
+    st0, _, _ = req(pu3, "GET", "/")
+    check(S, "--no-ui: GET / -> 404", st0 == 404, st0)
     st, _, body = req(pu3, "GET", "/ui")
     check(S, "--no-ui: GET /ui -> 404", st == 404, st)
     st, _, body = chat(pu3, "hi", key=None)
@@ -989,47 +1659,89 @@ def sec_auditor(work):
     S = "auditor"
     html_bytes = open(INDEX, "rb").read()
     html = html_bytes.decode("utf-8")
+    theme_js = open(THEME_JS, encoding="utf-8").read()
+    app_js = open(APP_JS, encoding="utf-8").read()
+    chat_js = open(CHAT_JS, encoding="utf-8").read()
+    all_js = theme_js + "\n" + app_js + "\n" + chat_js
+    all_src = html + "\n" + all_js
+
     # the one http string allowed is the SVG namespace NAME the charts pass to createElementNS (an identifier, never fetched)
     svg_ns = 'var SVG_NS = "http://www.w3.org/2000/svg";'
-    check(S, "no external URLs (http/https); the SVG namespace name only in its one constant",
-          not re.search(r"https?://", html.replace(svg_ns, "")) and html.count("http://www.w3.org/2000/svg") == 1)
-    check(S, "no <script src=...>", not re.search(r"<script\b[^>]*\bsrc\s*=", html))
+    check(S, "no external URLs (http/https) across index.html + JS assets; SVG namespace only in its one constant",
+          not re.search(r"https?://", all_src.replace(svg_ns, "")) and all_src.count("http://www.w3.org/2000/svg") == 1)
+    # Strip comments before checking tags
+    code_html = re.sub(r"<!--.*?-->", " ", html, flags=re.S)
+    script_tags = re.findall(r"<script\b([^>]*)>([\s\S]*?)</script>", code_html, flags=re.I)
+    script_srcs = [re.search(r'\bsrc="([^"]+)"', attrs).group(1) for attrs, _ in script_tags if re.search(r'\bsrc="([^"]+)"', attrs)]
+    check(S, "zero inline <script> tags (strict script-src 'self'); only allow-listed /ui/assets/*.js scripts",
+          len(script_tags) == 3 and len(script_srcs) == 3
+          and all(body.strip() == "" for _, body in script_tags)
+          and script_srcs == ["/ui/assets/theme.js", "/ui/assets/app.js", "/ui/assets/chat.js"]
+          and all(s.split("/")[-1] in LIB.UI_ASSET_ALLOWLIST for s in script_srcs),
+          (len(script_tags), script_srcs))
     check(S, "no <link href=...>", not re.search(r"<link[^>]*\bhref\s*=", html))
-    # count tags outside comments: the JS documentation block quotes "<script src>" literally
-    code = re.sub(r"/\*.*?\*/", " ", html, flags=re.S)
-    code = re.sub(r"<!--.*?-->", " ", code, flags=re.S)
-    check(S, "inline <script> tags present and balanced",
-          len(re.findall(r"<script\b", code)) == len(re.findall(r"</script>", code)) >= 1)
-    check(S, "style tags balanced", len(re.findall(r"<style\b", code)) == len(re.findall(r"</style>", code)))
-    check(S, "no eval(", not re.search(r"\beval\s*\(", html))
-    check(S, "no innerHTML assignment", not re.search(r"\binnerHTML\s*=(?!=)", html))
-    check(S, "no document.write(", not re.search(r"\bdocument\.write\s*\(", html))
+    check(S, "no inline on*= event handlers in HTML", not re.search(r"\son[a-z]+\s*=", code_html, flags=re.I))
+    check(S, "style tags balanced", len(re.findall(r"<style\b", code_html)) == len(re.findall(r"</style>", code_html)))
+    code_js = re.sub(r"/\*.*?\*/", " ", all_js, flags=re.S)
+    check(S, "no eval( or new Function( across HTML + JS", not re.search(r"\b(eval|Function)\s*\(", code_js) and not re.search(r"\beval\s*\(", html))
+    check(S, "no HTML sinks (innerHTML, outerHTML, insertAdjacentHTML, document.write, DOMParser, srcdoc)",
+          not re.search(r"\b(innerHTML|outerHTML|insertAdjacentHTML|DOMParser|srcdoc|createContextualFragment)\b", code_js)
+          and not re.search(r"\bdocument\.write\s*\(", code_js))
     check(S, "html well-formed enough", b"<html" in html_bytes.lower() and b"</html>" in html_bytes.lower())
-    bad = [ln for ln in html.splitlines() if "localStorage" in ln and "bline_theme" not in ln]
-    check(S, "every localStorage reference uses bline_theme", not bad, bad[:3])
-    bad = [ln for ln in html.splitlines() if "sessionStorage" in ln and "bline_api_key" not in ln]
+    code_src = code_html + "\n" + code_js
+    bad = [ln for ln in code_src.splitlines() if "localStorage" in ln and "bline_theme" not in ln]
+    check(S, "every localStorage reference uses only bline_theme", not bad, bad[:3])
+    key_in_ls = [ln for ln in code_src.splitlines() if "localStorage" in ln and "bline_api_key" in ln]
+    check(S, "API key never touches localStorage", not key_in_ls, key_in_ls[:3])
+    bad = [ln for ln in code_src.splitlines() if "sessionStorage" in ln and "bline_api_key" not in ln]
     check(S, "every sessionStorage reference uses bline_api_key", not bad, bad[:3])
+    check(S, "chat.js never touches localStorage or sessionStorage directly",
+          "localStorage" not in re.sub(r"/\*.*?\*/", " ", chat_js, flags=re.S)
+          and "sessionStorage" not in re.sub(r"/\*.*?\*/", " ", chat_js, flags=re.S))
     m = re.search(r'<meta\s+name="viewport"\s+content="([^"]*)"', html)
     check(S, "viewport meta present with width=device-width", m is not None and "width=device-width" in m.group(1), m)
-    calls = re.findall(r"fetch\(\s*([A-Za-z_][\w.]*)", html)
-    check(S, "every fetch() root is an END_* constant", len(calls) >= 4 and all(c.startswith("END_") for c in calls), calls)
-    check(S, "fetch roots are exactly the seven END_* constants",
-          set(calls) == {"END_MODELS", "END_CHAT", "END_STATUS", "END_HEALTH", "END_PICKER", "END_BENCH", "END_METRICS"},
+    calls = re.findall(r"fetch\(\s*([A-Za-z_][\w.]*)", code_js)
+    check(S, "every fetch() root across app.js + chat.js is an END_* constant",
+          len(calls) >= 9 and all(c.startswith("END_") for c in calls), calls)
+    check(S, "fetch roots are exactly the ten END_* constants",
+          set(calls) == {"END_MODELS", "END_CHAT", "END_STATUS", "END_HEALTH", "END_PICKER",
+                         "END_BENCH", "END_METRICS", "END_CHATS", "END_MEDIA", "END_PRESETS"},
           sorted(set(calls)))
     for const, val in (("END_MODELS", '"/v1/models"'), ("END_CHAT", '"/v1/chat/completions"'),
                        ("END_STATUS", '"/ui/api/status"'), ("END_PICKER", '"/ui/api/models"'),
-                       ("END_HEALTH", '"/health"'), ("END_BENCH", '"/ui/api/bench"'), ("END_METRICS", '"/ui/api/metrics"')):
+                       ("END_HEALTH", '"/health"'), ("END_BENCH", '"/ui/api/bench"'),
+                       ("END_METRICS", '"/ui/api/metrics"'), ("END_CHATS", '"/ui/api/chats"'),
+                       ("END_MEDIA", '"/ui/api/media"'), ("END_PRESETS", '"/ui/api/presets"')):
         check(S, "constant %s is root-relative %s" % (const, val),
-              ("var %s = %s;" % (const, val)) in html)
+              ("var %s = %s;" % (const, val)) in all_js)
     check(S, "credit footer present", "B-Line, built on Niluthon's Xenithium" in html)
-    check(S, "shell never embeds the API key", KEY not in html)
-
+    check(S, "shell and JS assets never embed the API key", KEY not in all_src)
 
     check(S, "Benchmark tab: a tab button and its panel, wired into TAB_IDS",
-          'id="tab-bench"' in html and 'id="panel-bench"' in html and '"bench"]' in html)
+          'id="tab-bench"' in html and 'id="panel-bench"' in html and '"bench"]' in app_js)
     check(S, "Benchmark tab: the page can only POST start or stop (no suite, url or flag from the browser)",
-          "action: action" in html and re.search(r"benchAction\(\"start\"\)", html) is not None
-          and re.search(r"benchAction\(\"stop\"\)", html) is not None and "--suite" not in html)
+          "action: action" in app_js and re.search(r'benchAction\("start"\)', app_js) is not None
+          and re.search(r'benchAction\("stop"\)', app_js) is not None and "--suite" not in all_src)
+    check(S, "Web UI polish: no leaked dev TODO text, no catch-22 lock hint, no wrong below/above strings",
+          "lands in a later subtask" not in all_src
+          and "Setup tab once you are in" not in all_src
+          and "key_file_path below" not in all_src
+          and "last lines are above" not in all_src
+          and "~/.local/share/bline/api-key" in html
+          and "cat ~/.local/share/bline/api-key" in html
+          and 'label: "B-Line installer"' in app_js
+          and 'label: "B-Line Qwen4"' not in all_src)
+    check(S, "Chat Core & Attachment controls: sidebar, search, presets, system prompt, sampling, context meter, export/import, attachments, vision note, lightbox, agent slot",
+          all(x in html for x in (
+              'id="chat-sidebar"', 'id="chat-list"', 'id="new-chat-btn"', 'id="chat-search-input"',
+              'id="clear-history-btn"', 'id="ctx-meter"', 'id="chat-settings-panel"', 'id="preset-select"',
+              'id="system-prompt-input"', 'id="param-temperature"', 'id="param-top-p"', 'id="param-max-tokens"',
+              'id="export-md-btn"', 'id="export-json-btn"', 'id="import-chat-btn"', 'id="agent-composer-slot"',
+              'id="composer-hint"', 'id="chat-composer"', 'id="attach-file-btn"', 'id="file-input"',
+              'id="attach-btn"', 'id="image-input"', 'id="vision-note"', 'id="img-lightbox"'
+          )) and "Ctrl+Enter to send" in html and "XEN_VISION=1" in html
+          and 'accept="image/png,image/jpeg,image/webp"' in html and "image/gif" not in html
+          and 'id="thinking-chk"' not in html and '<option value="minimal">' not in html)
 
 
 FAKE_BENCH = r"""#!/usr/bin/env python3
@@ -1515,30 +2227,33 @@ def sec_metrics(work):
 
     # --- the page: the Metrics tab's code under the auditor's rules
     html = open(INDEX, encoding="utf-8").read()
+    app_js = open(APP_JS, encoding="utf-8").read()
+    chat_js = open(CHAT_JS, encoding="utf-8").read()
+    all_js = app_js + "\n" + chat_js
     check(S, "page: a Metrics tab button and panel, wired into TAB_IDS",
-          'id="tab-metrics"' in html and 'id="panel-metrics"' in html and '"metrics"' in re.search(r"var TAB_IDS = \[[^\]]*\]", html).group(0))
+          'id="tab-metrics"' in html and 'id="panel-metrics"' in html and '"metrics"' in re.search(r"var TAB_IDS = \[[^\]]*\]", app_js).group(0))
     check(S, "page: END_METRICS is root-relative and the only query it adds is view=hour (a constant) and ?since=<a number it computed>",
-          'var END_METRICS = "/ui/api/metrics";' in html and html.count("fetch(END_METRICS") == 1
-          and 'query.push("view=hour")' in html and 'query.push("since=" + String(mx.seq))' in html
-          and 'fetch(END_METRICS + (query.length ? "?" + query.join("&") : ""),' in html
-          and "mx.seq = Math.floor(s.seq)" in html)
-    code = re.sub(r"<!--.*?-->", " ", re.sub(r"/\*.*?\*/", " ", html, flags=re.S), flags=re.S)   # outside comments
+          'var END_METRICS = "/ui/api/metrics";' in app_js and app_js.count("fetch(END_METRICS") == 1
+          and 'query.push("view=hour")' in app_js and 'query.push("since=" + String(mx.seq))' in app_js
+          and 'fetch(END_METRICS + (query.length ? "?" + query.join("&") : ""),' in app_js
+          and "mx.seq = Math.floor(s.seq)" in app_js)
+    code = re.sub(r"<!--.*?-->", " ", re.sub(r"/\*.*?\*/", " ", html + "\n" + all_js, flags=re.S), flags=re.S)   # outside comments
     check(S, "page: no HTML sink in the code (innerHTML, outerHTML, insertAdjacentHTML, DOMParser, srcdoc, createContextualFragment)",
           not re.search(r"\b(innerHTML|outerHTML|insertAdjacentHTML|DOMParser|srcdoc|createContextualFragment)\b", code))
-    check(S, "page: no inline event handler attributes set from script", not re.search(r"setAttribute\(\s*[\"']on", html)
-          and not re.search(r"\.on[a-z]+\s*=(?!=)", html))
+    check(S, "page: no inline event handler attributes set from script", not re.search(r"setAttribute\(\s*[\"']on", all_js)
+          and not re.search(r"\.on[a-z]+\s*=(?!=)", all_js))
     check(S, "page: SVG elements only through createElementNS(SVG_NS, ...), attributes from code, text via textContent",
-          html.count("createElementNS(") == 1 and "document.createElementNS(SVG_NS, tag)" in html)
-    mxjs = html[html.index("/* ------------------------------------- Metrics tab"):html.index("/* ---------------------------------- tabs & wiring")]
+          all_js.count("createElementNS(") == 1 and "document.createElementNS(SVG_NS, tag)" in app_js)
+    mxjs = app_js[app_js.index("/* ------------------------------------- Metrics tab"):app_js.index("/* ---------------------------------- tabs & wiring")]
     literals = re.findall(r'"((?:[^"\\\n]|\\.)*)"', mxjs)
     check(S, "page: the Metrics code builds no markup: no string literal with a tag, text set with textContent / el()",
           not [x for x in literals if re.search(r"<[A-Za-z/!]", x)] and "textContent" in mxjs and "nodeValue" not in mxjs,
           [x for x in literals if re.search(r"<[A-Za-z/!]", x)][:3])
     check(S, "page: polling only while the panel is shown and the browser tab visible (document.hidden, selectTab, visibilitychange)",
-          "return state.authed && !document.hidden && !!p && !p.hasAttribute(\"hidden\");" in html
-          and 'if (name === "metrics") { mxStart(); } else { mxStop(); }' in html
-          and "if (document.hidden) { stopPolling(); mxStop(); }" in html)
-    check(S, "page: Lock forgets the charts (resetMetrics in lockDown)", re.search(r"function lockDown\(\) \{[^}]*resetMetrics\(\);", html) is not None)
+          "return state.authed && !document.hidden && !!p && !p.hasAttribute(\"hidden\");" in app_js
+          and 'if (name === "metrics") { mxStart(); } else { mxStop(); }' in app_js
+          and "if (document.hidden) { stopPolling(); mxStop(); }" in app_js)
+    check(S, "page: Lock forgets the charts (resetMetrics in lockDown)", re.search(r"function lockDown\(\) \{[^}]*resetMetrics\(\);", app_js) is not None)
     dark = ["#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef", "#eb6263"]
     light = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
     slots_ok = all(("--mx-s%d: %s;" % (i + 1, dark[i])) in html for i in range(8)) and \
@@ -1825,25 +2540,26 @@ def sec_latency(work):
 
     # --- the page: charts, download, escaping
     html = open(INDEX, encoding="utf-8").read()
-    ids = re.findall(r'\{ id: "([a-z0-9]+)", title: ', html)
+    app_js = open(APP_JS, encoding="utf-8").read()
+    ids = re.findall(r'\{ id: "([a-z0-9]+)", title: ', app_js)
     for want_id in ("ttft", "itl", "e2e", "queue", "pfdec", "prefix", "accept", "rate", "ended", "plen", "glen", "temp"):
         check(S, "page: chart %s defined" % want_id, want_id in ids, ids)
     check(S, "page: 21 charts in all (the 9 of c583 + 12)", len(ids) == 21, len(ids))
     check(S, "page: requests started / ended and prefill speed are trailing-window averages and say so",
-          "function mxTrail(" in html and html.count("mxTrail(function") >= 3 and "smoothed as a trailing 30 s average" in html)
+          "function mxTrail(" in app_js and app_js.count("mxTrail(function") >= 3 and "smoothed as a trailing 30 s average" in app_js)
     check(S, "page: a Last 10 min / Last hour switch and CSV / JSON download buttons",
           all(x in html for x in ('id="mx-view-live"', 'id="mx-view-hour"', 'id="mx-dl-csv"', 'id="mx-dl-json"')))
     check(S, "page: the download is built in the page (Blob + object URL + download attribute), no fetch, no data: URL, no new network use",
-          "URL.createObjectURL(blob)" in html and "a.download =" in html and html.count("fetch(") == html.count("fetch(") and
-          "data:text" not in html and "window.open" not in html)
+          "URL.createObjectURL(blob)" in app_js and "a.download =" in app_js and
+          "data:text" not in app_js and "window.open" not in app_js)
     check(S, "page: the series colours of the new charts are the same 8 validated slots (no new colour in the Metrics code)",
           len(re.findall(r"--mx-s[1-8]:", html)) == 8 + 8 + 8 and "--mx-s9" not in html)
-    check(S, "page: the lat series are three (p50 / p90 / p99) so each of those charts has a legend and a table", "mxPct3" in html and 'q[0], q[1], q[2]' in html)
+    check(S, "page: the lat series are three (p50 / p90 / p99) so each of those charts has a legend and a table", "mxPct3" in app_js and 'q[0], q[1], q[2]' in app_js)
     import shutil
     if shutil.which("node") is None:
         print("SKIP  latency  page: CSV escaping in node (node is not installed here)")
         return
-    m = re.search(r"  function csvCell\(v\) \{.*?\n  \}\n", html, re.S)
+    m = re.search(r"  function csvCell\(v\) \{.*?\n  \}\n", app_js, re.S)
     code = m.group(0) + """
 var cases = [["=SUM(A1)", "'=SUM(A1)"], ["+1+1", "'+1+1"], ["-2", "'-2"], ["@x", "'@x"], ["a,b", '"a,b"'], ['q"r', '"q""r"'], ["l1\\nl2", '"l1\\nl2"'],
   ["plain", "plain"], [12.5, "12.5"], [null, ""], [undefined, ""], [NaN, ""], ["<img src=x onerror=alert(1)>", "<img src=x onerror=alert(1)>"], ["\\t=1", "'\\t=1"]];
@@ -1857,8 +2573,800 @@ console.log(JSON.stringify(bad));
           r.returncode == 0 and r.stdout.strip() == "[]", (r.stdout, r.stderr))
 
 
-SEC_FUNS = {"lib": sec_lib, "router": sec_router, "single": sec_single, "backend": sec_backend, "auditor": sec_auditor, "bench": sec_bench,
-            "metrics": sec_metrics, "latency": sec_latency}
+def sec_ux(work):
+    S = "ux"
+    import shutil
+    if shutil.which("node") is None:
+        print("SKIP  ux  DOM/JS checks in node (node is not installed here)")
+        return
+    for asset in (THEME_JS, APP_JS, CHAT_JS):
+        r = subprocess.run(["node", "--check", asset], capture_output=True, text=True, timeout=10)
+        check(S, "node --check %s" % os.path.basename(asset), r.returncode == 0, r.stderr[-200:])
+
+    harness = r"""
+const fs = require("fs");
+const realSetTimeout = setTimeout;
+const appCode = fs.readFileSync(process.argv[2], "utf8");
+const chatCode = fs.readFileSync(process.argv[3], "utf8");
+
+function makeStorage() {
+  const map = new Map();
+  return {
+    getItem(k) { return map.has(k) ? map.get(k) : null; },
+    setItem(k, v) { map.set(String(k), String(v)); },
+    removeItem(k) { map.delete(String(k)); },
+    _keys() { return [...map.keys()]; }
+  };
+}
+
+function makeFakeIndexedDB() {
+  const stores = { chats: new Map(), presets: new Map() };
+  function reqWrap(val) {
+    const ls = {};
+    const r = {
+      result: val,
+      addEventListener(ev, fn) { (ls[ev] = ls[ev] || []).push(fn); }
+    };
+    realSetTimeout(() => { for (const fn of (ls.success || [])) fn({ target: r }); }, 0);
+    return r;
+  }
+  function txWrap(name) {
+    const ls = {};
+    const store = stores[name];
+    const tx = {
+      objectStore() {
+        return {
+          getAll() { return reqWrap([...store.values()]); },
+          get(k) { return reqWrap(store.has(k) ? store.get(k) : undefined); },
+          put(v) { const k = name === "chats" ? v.id : v.key; store.set(k, v); return reqWrap(k); },
+          delete(k) { store.delete(k); return reqWrap(undefined); },
+          clear() { store.clear(); return reqWrap(undefined); }
+        };
+      },
+      addEventListener(ev, fn) { (ls[ev] = ls[ev] || []).push(fn); }
+    };
+    realSetTimeout(() => { for (const fn of (ls.complete || [])) fn({ target: tx }); }, 1);
+    return tx;
+  }
+  const db = {
+    objectStoreNames: { contains(n) { return Object.prototype.hasOwnProperty.call(stores, n); } },
+    createObjectStore(n) { if (!stores[n]) stores[n] = new Map(); },
+    transaction(n) { return txWrap(n); }
+  };
+  return {
+    _stores: stores,
+    open() {
+      const ls = {};
+      const r = { result: db, addEventListener(ev, fn) { (ls[ev] = ls[ev] || []).push(fn); } };
+      realSetTimeout(() => {
+        for (const fn of (ls.upgradeneeded || [])) fn({ target: r });
+        for (const fn of (ls.success || [])) fn({ target: r });
+      }, 0);
+      return r;
+    }
+  };
+}
+
+class FakeNode {
+  constructor(tag) {
+    this.tagName = String(tag || "").toUpperCase();
+    this.children = [];
+    this.attrs = {};
+    this.listeners = {};
+    this.style = {};
+    this.className = "";
+    this.value = "";
+    this.checked = false;
+    this.disabled = false;
+    this.parentNode = null;
+    this._text = "";
+    this.focused = false;
+  }
+  get firstChild() { return this.children[0] || null; }
+  get nextSibling() {
+    if (!this.parentNode) return null;
+    const i = this.parentNode.children.indexOf(this);
+    return i >= 0 && i + 1 < this.parentNode.children.length ? this.parentNode.children[i + 1] : null;
+  }
+  get textContent() {
+    if (this.tagName === "#TEXT") return this._text;
+    if (this.children.length === 0) return this._text;
+    return this.children.map(c => c.textContent).join("");
+  }
+  set textContent(v) {
+    this.children = [];
+    this._text = String(v == null ? "" : v);
+  }
+  get nodeValue() { return this._text; }
+  set nodeValue(v) { this._text = String(v == null ? "" : v); }
+  appendChild(c) {
+    if (c.tagName === "#FRAG") {
+      for (const ch of c.children.slice()) this.appendChild(ch);
+      c.children = [];
+      return c;
+    }
+    if (c.parentNode) c.parentNode.removeChild(c);
+    c.parentNode = this;
+    this.children.push(c);
+    if (this.tagName === "SELECT" && c.tagName === "OPTION" && !this.value) this.value = c.value || c.textContent;
+    return c;
+  }
+  insertBefore(c, ref) {
+    if (!ref) return this.appendChild(c);
+    const i = this.children.indexOf(ref);
+    if (i < 0) return this.appendChild(c);
+    if (c.parentNode) c.parentNode.removeChild(c);
+    c.parentNode = this;
+    this.children.splice(i, 0, c);
+    return c;
+  }
+  removeChild(c) {
+    const i = this.children.indexOf(c);
+    if (i >= 0) { this.children.splice(i, 1); c.parentNode = null; }
+    return c;
+  }
+  setAttribute(k, v) {
+    this.attrs[k] = String(v);
+    if (k === "value") this.value = String(v);
+  }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+  removeAttribute(k) { delete this.attrs[k]; }
+  hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }
+  addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
+  dispatch(ev, obj) {
+    for (const fn of (this.listeners[ev] || [])) fn(Object.assign({ currentTarget: this, target: this, preventDefault() {}, stopPropagation() {} }, obj));
+  }
+  click() { this.dispatch("click", {}); }
+  focus() { this.focused = true; }
+  findAll(pred, out) {
+    out = out || [];
+    if (pred(this)) out.push(this);
+    for (const c of this.children) c.findAll(pred, out);
+    return out;
+  }
+}
+
+const ids = [
+  "health-dot", "health-text", "theme-toggle", "lock-btn", "auth-gate", "key-input", "connect-btn", "gate-msg",
+  "copy-key-cmd", "app", "tab-chat", "tab-status", "tab-metrics", "tab-setup", "tab-models", "tab-bench",
+  "panel-chat", "panel-status", "panel-metrics", "panel-setup", "panel-models", "panel-bench",
+  "chat-shell", "chat-sidebar", "new-chat-btn", "chat-storage-badge", "chat-search-input", "chat-search-clear",
+  "chat-list", "import-chat-btn", "import-chat-input", "export-all-btn", "clear-history-btn",
+  "sidebar-toggle-btn", "chat-title-text", "ctx-meter", "ctx-meter-label", "ctx-meter-bar", "ctx-meter-fill",
+  "chat-settings-btn", "export-md-btn", "export-json-btn", "chat-settings-panel", "preset-select",
+  "save-preset-btn", "reset-preset-btn", "delete-preset-btn", "preset-save-row", "preset-name-input",
+  "preset-save-confirm", "preset-save-cancel", "system-prompt-input", "param-temperature", "param-top-p",
+  "param-max-tokens", "chat-log", "chat-composer", "composer-drop-hint", "model-select", "effort-select",
+  "attach-file-btn", "file-input", "attach-btn", "image-input", "vision-note", "attach-preview",
+  "agent-composer-slot", "prompt-input", "send-btn", "stop-btn", "composer-hint", "enter-send-chk", "chat-msg",
+  "img-lightbox", "lightbox-img", "lightbox-caption", "lightbox-close",
+  "summary-cards", "status-msg", "copy-cards", "gpu-cards",
+  "mx-view-live", "mx-view-hour", "mx-dl-csv", "mx-dl-json", "mx-tiles", "mx-msg", "mx-charts", "mx-cards",
+  "setup-meta", "setup-snippets", "hw-banner", "model-pills", "models-msg", "model-grid", "models-refresh",
+  "models-stamp", "model-list-wrap", "bench-start", "bench-stop", "bench-refresh", "bench-msg", "bench-log",
+  "bench-results"
+];
+const elems = {};
+for (const id of ids) {
+  const tag = id.endsWith("-select") ? "SELECT" : (id.endsWith("-chk") || id.endsWith("-input") ? "INPUT" : "DIV");
+  elems[id] = new FakeNode(tag);
+  elems[id].id = id;
+}
+
+const localStorage = makeStorage();
+const sessionStorage = makeStorage();
+const fakeIDB = makeFakeIndexedDB();
+let nowMs = 1000;
+const performance = { now: () => nowMs };
+
+let fakeChatStream = null;
+let lastChatReq = null;
+let fakeModelsPayload = [{
+  id: "qwen4-35b-a3b", owned_by: "xenithium", max_model_len: 262144,
+  architecture: { input_modalities: ["text"] }
+}];
+let fakeStatusCode = 200;
+let serverStorageMode = "disk";
+const serverChats = new Map();
+const serverMedia = new Map();
+const mediaFetchLog = [];
+let serverPresets = [];
+let serverPresetsRev = 0;
+let blobSeq = 0;
+const createdBlobUrls = [];
+const revokedBlobUrls = [];
+const nodeCrypto = require("crypto");
+
+function makeReader(chunks) {
+  let idx = 0;
+  return {
+    read() {
+      if (idx >= chunks.length) return Promise.resolve({ done: true, value: undefined });
+      const item = chunks[idx++];
+      if (item.advanceMs) nowMs += item.advanceMs;
+      return Promise.resolve({ done: false, value: new TextEncoder().encode(item.text) });
+    }
+  };
+}
+
+function fetch(url, opts) {
+  const method = (opts && opts.method) || "GET";
+  if (url === "/health") return Promise.resolve({ ok: true, status: 200 });
+  if (url === "/v1/models") {
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ data: fakeModelsPayload }) });
+  }
+  if (url === "/ui/api/status") {
+    if (fakeStatusCode !== 200) return Promise.resolve({ ok: false, status: fakeStatusCode, text: () => Promise.resolve("") });
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({
+      schema_version: 1, mode: "single", credit: "B-Line, built on Niluthon's Xenithium",
+      api_base_url: "http://127.0.0.1:8000/v1", key_file_path: "/home/u/.local/share/bline/api-key",
+      waiting: 0, total_decode_tps: 0, copies: [], gpus: []
+    }) });
+  }
+  if (url === "/ui/api/models") {
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({
+      hardware: { cards: [], ram_available_gib: 64, ram_total_gib: 64, disk_free_gib: 200 },
+      models: [{
+        id: "nanbeige43-33b-int4", name: "Nanbeige4.3-33B INT4", tier: "upstream", install_mode: "upstream_download",
+        fit: { status: "does-not-fit", reasons: ["no cards"] }, measured: false,
+        measured_speeds: { note: "No measured speed is published for this checkpoint.", source: "checked" }
+      }]
+    }) });
+  }
+  if (url.startsWith("/ui/api/chats")) {
+    if (serverStorageMode === "browser") {
+      if (method === "GET" && (url === "/ui/api/chats" || url.startsWith("/ui/api/chats?"))) {
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ schema_version: 1, storage: "browser", chats: [] }) });
+      }
+      return Promise.resolve({ ok: false, status: 403, json: () => Promise.resolve({ error: { message: "disabled" } }) });
+    }
+    if (url === "/ui/api/chats" || url.startsWith("/ui/api/chats?")) {
+      if (method === "GET") {
+        const qm = url.indexOf("?q=");
+        const q = qm >= 0 ? decodeURIComponent(url.slice(qm + 3)).toLowerCase() : "";
+        const list = [];
+        for (const c of serverChats.values()) {
+          const hay = (c.title + "\n" + c.system_prompt + "\n" + c.messages.map(m => m.content).join("\n")).toLowerCase();
+          if (q && hay.indexOf(q) < 0) continue;
+          list.push({ id: c.id, rev: c.rev, title: c.title, model: c.model, preset_id: c.preset_id,
+                      updated_at: c.updated_at, message_count: c.messages.length, preview: "", match_snippet: q ? c.title : undefined });
+        }
+        list.sort((a, b) => b.updated_at - a.updated_at);
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ schema_version: 1, storage: "disk", chats: list }) });
+      }
+      if (method === "POST") {
+        const d = JSON.parse(opts.body);
+        const id = d.id || ("c-" + String(serverChats.size + 1));
+        const doc = Object.assign({ schema_version: 1, created_at: Date.now() / 1000, updated_at: Date.now() / 1000,
+                                    preset_id: "default", system_prompt: "", params: {}, messages: [] }, d, { id, rev: 1 });
+        serverChats.set(id, doc);
+        return Promise.resolve({ ok: true, status: 201, json: () => Promise.resolve(JSON.parse(JSON.stringify(doc))) });
+      }
+      if (method === "DELETE") {
+        serverChats.clear();
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ deleted: 0 }) });
+      }
+    } else {
+      const id = decodeURIComponent(url.slice("/ui/api/chats/".length));
+      if (method === "GET") {
+        const c = serverChats.get(id);
+        return c ? Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(JSON.parse(JSON.stringify(c))) })
+                 : Promise.resolve({ ok: false, status: 404, json: () => Promise.resolve({ error: { message: "nf" } }) });
+      }
+      if (method === "PUT") {
+        const d = JSON.parse(opts.body);
+        const prev = serverChats.get(id);
+        const doc = Object.assign({}, prev || { id, created_at: Date.now() / 1000 }, d,
+                                  { id, rev: (prev ? prev.rev : 0) + 1, updated_at: Date.now() / 1000 });
+        serverChats.set(id, doc);
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(JSON.parse(JSON.stringify(doc))) });
+      }
+      if (method === "DELETE") {
+        serverChats.delete(id);
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ deleted: true, id }) });
+      }
+    }
+  }
+  if (url === "/ui/api/media" || url.startsWith("/ui/api/media/")) {
+    const auth = (opts && opts.headers && opts.headers.Authorization) || "";
+    mediaFetchLog.push({ method, url, hasBearer: auth === "Bearer fake-key-123", keyInUrl: url.indexOf("fake-key-123") >= 0 });
+    if (auth !== "Bearer fake-key-123") {
+      return Promise.resolve({ ok: false, status: 401, json: () => Promise.resolve({ error: { message: "unauth" } }) });
+    }
+    if (serverStorageMode === "browser") {
+      return Promise.resolve({ ok: false, status: 403, json: () => Promise.resolve({ error: { message: "disabled" } }) });
+    }
+    if (url === "/ui/api/media" && method === "POST") {
+      const buf = Buffer.from(opts.body);
+      const sha = nodeCrypto.createHash("sha256").update(buf).digest("hex");
+      const mime = (opts.headers && opts.headers["Content-Type"]) || "image/png";
+      const ext = mime === "image/jpeg" ? "jpg" : (mime === "image/webp" ? "webp" : "png");
+      const mediaFile = sha + "." + ext;
+      const dedup = serverMedia.has(mediaFile);
+      serverMedia.set(mediaFile, { bytes: new Uint8Array(buf), mime });
+      return Promise.resolve({
+        ok: true, status: dedup ? 200 : 201,
+        json: () => Promise.resolve({ schema_version: 1, media_file: mediaFile, sha256: sha, mime, size: buf.length, name: mediaFile, deduplicated: dedup })
+      });
+    }
+    if (url.startsWith("/ui/api/media/") && method === "GET") {
+      const name = url.slice("/ui/api/media/".length);
+      const rec = serverMedia.get(name);
+      if (!rec) return Promise.resolve({ ok: false, status: 404 });
+      return Promise.resolve({
+        ok: true, status: 200,
+        headers: { get: (k) => k.toLowerCase() === "content-type" ? rec.mime : null },
+        blob: () => Promise.resolve(new global.Blob([rec.bytes], { type: rec.mime })),
+        arrayBuffer: () => Promise.resolve(rec.bytes.buffer.slice(rec.bytes.byteOffset, rec.bytes.byteOffset + rec.bytes.byteLength))
+      });
+    }
+  }
+  if (url === "/ui/api/presets") {
+    if (method === "GET") {
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({
+        schema_version: 1, storage: serverStorageMode, rev: serverPresetsRev,
+        presets: serverStorageMode === "disk" ? serverPresets : []
+      }) });
+    }
+    if (method === "PUT") {
+      const d = JSON.parse(opts.body);
+      serverPresets = d.presets || [];
+      serverPresetsRev += 1;
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({
+        schema_version: 1, storage: "disk", rev: serverPresetsRev, presets: serverPresets
+      }) });
+    }
+  }
+  if (url === "/v1/chat/completions") {
+    lastChatReq = JSON.parse(opts.body);
+    return Promise.resolve({ ok: true, status: 200, body: { getReader: () => makeReader(fakeChatStream) } });
+  }
+  return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+}
+
+const document = {
+  readyState: "complete",
+  hidden: false,
+  documentElement: new FakeNode("HTML"),
+  body: new FakeNode("BODY"),
+  getElementById: (id) => elems[id] || null,
+  createElement: (tag) => new FakeNode(tag),
+  createElementNS: (ns, tag) => new FakeNode(tag),
+  createTextNode: (t) => { const n = new FakeNode("#TEXT"); n._text = String(t); return n; },
+  createDocumentFragment: () => new FakeNode("#FRAG"),
+  addEventListener() {}
+};
+const window = {
+  document,
+  addEventListener() {},
+  matchMedia: () => ({ matches: false }),
+  BLine: null,
+  BLineCore: null
+};
+global.window = window;
+global.document = document;
+global.localStorage = localStorage;
+global.sessionStorage = sessionStorage;
+global.indexedDB = fakeIDB;
+global.performance = performance;
+global.fetch = fetch;
+global.navigator = {};
+global.AbortController = class { constructor() { this.signal = {}; } abort() {} };
+global.TextDecoder = TextDecoder;
+global.Blob = class { constructor(parts, opts) { this.parts = parts; this.type = (opts && opts.type) || ""; } };
+global.URL = {
+  createObjectURL: () => { const u = "blob:fake-" + String(++blobSeq); createdBlobUrls.push(u); return u; },
+  revokeObjectURL: (u) => { revokedBlobUrls.push(u); }
+};
+global.setInterval = () => 0;
+global.setTimeout = (fn) => { return 0; };
+global.clearTimeout = () => {};
+
+eval(appCode);
+eval(chatCode);
+
+async function run() {
+  const B = window.BLine;
+  const out = {};
+
+  // 1. Unlock with Qwen4 (disk mode)
+  B.verifyAndUnlock("fake-key-123");
+  await new Promise(r => realSetTimeout(r, 40));
+  out.q4_efforts = elems["effort-select"].children.map(o => o.value);
+  out.q4_default = elems["effort-select"].value;
+  out.q4_vision_disabled = elems["attach-btn"].disabled === true && !elems["attach-btn"].hasAttribute("hidden");
+  out.q4_vision_note_visible = !elems["vision-note"].hasAttribute("hidden");
+  out.storage_disk = B.chatState.storageMode;
+  out.max_model_len = B.maxModelLenForModel("qwen4-35b-a3b");
+
+  // 2. Payload checks for off & xhigh on Qwen4
+  elems["effort-select"].value = "off";
+  out.q4_body_off = B.buildChatBody("qwen4-35b-a3b", [{ role: "user", content: "hi" }]);
+  elems["effort-select"].value = "xhigh";
+  out.q4_body_xhigh = B.buildChatBody("qwen4-35b-a3b", [{ role: "user", content: "hi" }]);
+
+  // 3. Per-model effort levels
+  out.q38_spec = B.effortsForModel({ id: "qwen38-flash-next" });
+  out.nb_spec = B.effortsForModel({ id: "nanbeige43-33b-int4" });
+  out.nb_body_on = (() => { elems["effort-select"].value = "on"; return B.buildChatBody("nanbeige43-33b-int4", []); })();
+  out.nb_body_off = (() => { elems["effort-select"].value = "off"; return B.buildChatBody("nanbeige43-33b-int4", []); })();
+  out.srv_spec = B.effortsForModel({ id: "custom-alias", reasoning_efforts: ["off", "low", "high", "xhigh"], default_reasoning_effort: "high" });
+  out.srv_toggle_spec = B.effortsForModel({ id: "custom-no-effort", reasoning_efforts: [] });
+  out.vision_true = B.modelSupportsVision({ id: "v", architecture: { input_modalities: ["text", "image"] } });
+  out.vision_false = B.modelSupportsVision({ id: "t", architecture: { input_modalities: ["text"] } });
+
+  // 4. Preset + system prompt + sampling controls + sticky_key order
+  B.applyPreset("coding");
+  elems["param-max-tokens"].value = "1024";
+  const bodyWithPreset = B.buildChatBody("qwen4-35b-a3b", [{ role: "user", content: "Write sort" }]);
+  out.preset_sys_first = bodyWithPreset.messages[0].role === "system" && bodyWithPreset.messages[0].content.indexOf("software engineer") >= 0
+    && bodyWithPreset.messages[1].role === "user" && bodyWithPreset.messages[1].content === "Write sort";
+  out.preset_sampling = { temperature: bodyWithPreset.temperature, top_p: bodyWithPreset.top_p, max_tokens: bodyWithPreset.max_tokens };
+
+  // Save custom preset & delete custom preset
+  const customP = await B.saveCustomPreset("My Custom");
+  out.custom_preset_saved = !!customP && serverPresets.length === 1 && serverPresets[0].name === "My Custom";
+  const builtinDel = await B.deleteCustomPreset("coding");
+  out.builtin_protected = builtinDel === false;
+  const customDel = await B.deleteCustomPreset(customP.id);
+  out.custom_preset_deleted = customDel === true && serverPresets.length === 0;
+  B.applyPreset("default");
+
+  // 5. Non-thinking reply: hidden <details>, Markdown (bold, code, table, safe link, blocked js: link, 0 XSS imgs), decode tok/s, context meter
+  elems["effort-select"].value = "off";
+  elems["prompt-input"].value = "Hello plain";
+  nowMs = 10000;
+  fakeChatStream = [
+    { advanceMs: 2000, text: 'data: {"choices":[{"delta":{"content":"**Hi** [safe](https://example.com) [bad](javascript:alert(1)) <img src=x onerror=alert(1)>\\n\\n| A | B |\\n| --- | --- |\\n| 1 | 2 |\\n\\n```python\\nprint(1)\\n```"}}]}\n\n' },
+    { advanceMs: 500, text: 'data: {"choices":[],"usage":{"prompt_tokens":32,"completion_tokens":50}}\n\ndata: [DONE]\n\n' }
+  ];
+  B.sendChat();
+  await new Promise(r => realSetTimeout(r, 40));
+  const arts = elems["chat-log"].findAll(n => n.className === "msg assistant");
+  const lastA = arts[arts.length - 1];
+  const det = lastA.findAll(n => n.tagName === "DETAILS")[0];
+  const links = lastA.findAll(n => n.tagName === "A");
+  const tables = lastA.findAll(n => n.tagName === "TABLE");
+  out.non_think_hidden = det.hasAttribute("hidden");
+  out.xss_imgs = lastA.findAll(n => n.tagName === "IMG").length;
+  out.md_bold = lastA.findAll(n => n.tagName === "STRONG").length === 1;
+  out.md_code_block = lastA.findAll(n => n.className === "md-code").length === 1;
+  out.md_safe_links = links.length === 1 && links[0].getAttribute("href") === "https://example.com" && links[0].getAttribute("rel") === "noopener noreferrer";
+  out.md_table = tables.length === 1;
+  out.non_think_stats = lastA.findAll(n => n.className === "turn-stats")[0].textContent;
+  out.ctx_meter_text = elems["ctx-meter-label"].textContent;
+
+  // 6. Thinking reply: <details> visible, thinking-only duration
+  elems["effort-select"].value = "xhigh";
+  elems["prompt-input"].value = "Think hard";
+  nowMs = 20000;
+  fakeChatStream = [
+    { advanceMs: 200, text: 'data: {"choices":[{"delta":{"reasoning":"step 1 "}}]}\n\n' },
+    { advanceMs: 1000, text: 'data: {"choices":[{"delta":{"reasoning":"step 2"}}]}\n\n' },
+    { advanceMs: 300, text: 'data: {"choices":[{"delta":{"content":"Answer 42"}}]}\n\n' },
+    { advanceMs: 3000, text: 'data: {"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":60}}\n\ndata: [DONE]\n\n' }
+  ];
+  B.sendChat();
+  await new Promise(r => realSetTimeout(r, 40));
+  const arts2 = elems["chat-log"].findAll(n => n.className === "msg assistant");
+  const thinkA = arts2[arts2.length - 1];
+  const det2 = thinkA.findAll(n => n.tagName === "DETAILS")[0];
+  out.think_visible = !det2.hasAttribute("hidden");
+  out.think_summary = thinkA.findAll(n => n.tagName === "SUMMARY")[0].textContent;
+
+  // 7. Sidebar rename, search, export/import scrubbing, delete, clear
+  const cid1 = B.chatState.activeChat.id;
+  await B.renameChat(cid1, "Renamed Chat");
+  out.renamed_ok = B.chatState.activeChat.title === "Renamed Chat" && elems["chat-title-text"].textContent === "Renamed Chat";
+
+  const mdExport = B.exportChatMarkdown({
+    title: "Test", model: "qwen4", system_prompt: "Key fake-key-123",
+    messages: [{ role: "user", content: "Check /home/alice/x with Bearer secret_token_12345 and sk_live_abcdef123456" }]
+  });
+  const jsonExport = B.exportChatsJson([B.chatState.activeChat]);
+  out.export_scrubbed = mdExport.indexOf("fake-key-123") === -1 && mdExport.indexOf("/home/alice") === -1
+    && mdExport.indexOf("secret_token_12345") === -1 && mdExport.indexOf("sk_live_") === -1 && mdExport.indexOf("<path>") >= 0;
+
+  // Import JSON roundtrip + prototype pollution resistance
+  const importPayload = JSON.stringify({
+    format: "bline-chat-export", schema_version: 1,
+    chats: [{ title: "Imported One", "__proto__": { polluted: true }, messages: [{ role: "user", content: "hello import" }, { role: "assistant", content: "imported reply" }] }]
+  });
+  const imported = await B.importChatsFromText(importPayload);
+  out.import_ok = imported.length === 1 && imported[0].title === "Imported One" && ({}).polluted === undefined;
+
+  // Search sidebar
+  await B.searchChats("imported");
+  out.search_ok = B.chatState.chats.length === 1 && B.chatState.chats[0].title === "Imported One";
+  await B.searchChats("");
+
+  // New chat clears active history while preserving saved chats
+  B.newChat();
+  out.after_new_history_len = B.state.history.length;
+  out.sidebar_count = B.chatState.chats.length;
+
+  // Restore saved chat keeps non-thinking <details> hidden and thinking visible
+  await B.selectSavedChat(cid1);
+  const restoredAs = elems["chat-log"].findAll(n => n.className === "msg assistant");
+  out.restored_turns = B.state.history.length;
+  out.restored_non_think_hidden = restoredAs[0].findAll(n => n.tagName === "DETAILS")[0].hasAttribute("hidden");
+  out.restored_think_visible = !restoredAs[1].findAll(n => n.tagName === "DETAILS")[0].hasAttribute("hidden");
+
+  // Delete single chat
+  await B.deleteChat(cid1);
+  out.after_delete_count = B.chatState.chats.length;
+
+  // Clear all chats
+  await B.clearChatHistory();
+  out.after_clear_count = B.chatState.chats.length;
+  out.ls_keys = localStorage._keys();
+
+  // 8. Non-loopback browser-only IndexedDB mode (zero API key in IDB or localStorage)
+  B.lockDown();
+  serverStorageMode = "browser";
+  B.verifyAndUnlock("fake-key-123");
+  await new Promise(r => realSetTimeout(r, 40));
+  out.browser_mode = B.chatState.storageMode;
+  elems["effort-select"].value = "off";
+  elems["prompt-input"].value = "Team browser chat";
+  fakeChatStream = [
+    { advanceMs: 100, text: 'data: {"choices":[{"delta":{"content":"Browser reply"}}]}\n\n' },
+    { advanceMs: 100, text: 'data: [DONE]\n\n' }
+  ];
+  B.sendChat();
+  await new Promise(r => realSetTimeout(r, 50));
+  const idbDump = JSON.stringify([...fakeIDB._stores.chats.values()]);
+  out.idb_persisted = fakeIDB._stores.chats.size === 1 && idbDump.indexOf("Browser reply") >= 0 && idbDump.indexOf("fake-key-123") === -1;
+
+  // 9. Setup snippets, Models tab, Status 500, Benchmark below, Ctrl+Enter hint
+  const snReal = B.buildSetupSnippets("http://127.0.0.1:8000/v1", "/home/u/.local/share/bline/api-key", "qwen4-35b-a3b");
+  const snPh = B.buildSetupSnippets("http://127.0.0.1:8000/v1", "<API_KEY_FROM_FILE>", "qwen4-35b-a3b");
+  out.curl_real_clean = snReal[0].text.indexOf("<API_KEY_FROM_FILE>") === -1 && snReal[0].text.indexOf("key_file_path above") >= 0 && snReal[0].text.indexOf("below") === -1;
+  out.curl_ph_above = snPh[0].text.indexOf("<API_KEY_FROM_FILE>") >= 0 && snPh[0].text.indexOf("key_file_path above") >= 0;
+  out.py_above = snReal[1].text.indexOf("key_file_path above") >= 0 && snReal[1].text.indexOf("below") === -1;
+  const modelText = elems["model-grid"].textContent;
+  out.models_no_measured_note = modelText.indexOf("measured note:") === -1 && modelText.indexOf("No measured speed") >= 0;
+  fakeStatusCode = 500;
+  B.checkStatusOnce();
+  await new Promise(r => realSetTimeout(r, 20));
+  out.status_err_clean = elems["status-msg"].textContent.indexOf("later subtask") === -1 && elems["status-msg"].textContent.indexOf("HTTP 500") >= 0;
+  B.renderBench({ state: "failed", exit_code: 2, available: true, log: ["err line"] });
+  out.bench_below = elems["bench-msg"].textContent.indexOf("below") >= 0 && elems["bench-msg"].textContent.indexOf("above") === -1;
+  out.hint_default = elems["composer-hint"].textContent;
+  elems["enter-send-chk"].checked = true;
+  elems["enter-send-chk"].dispatch("change", {});
+  out.hint_enter = elems["composer-hint"].textContent;
+
+  // 10. Task 2: Vision modality detection, magic-byte checks, UTF-8 text files, SHA-256 cache, data: URI forwarding, blob URL revocation
+  const pngBytes = new Uint8Array([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde
+  ]);
+  const jpgBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9]);
+  const webpBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x1a, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x4c, 0x00, 0x00]);
+  const svgBytes = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+  const gifBytes = new TextEncoder().encode("GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00");
+
+  // Re-unlock in disk mode with a text-only model + a vision model
+  B.lockDown();
+  serverStorageMode = "disk";
+  serverChats.clear();
+  serverMedia.clear();
+  mediaFetchLog.length = 0;
+  createdBlobUrls.length = 0;
+  revokedBlobUrls.length = 0;
+  fakeModelsPayload = [
+    { id: "text-only", owned_by: "xenithium", max_model_len: 131072, architecture: { input_modalities: ["text"] } },
+    { id: "vision-model", owned_by: "xenithium", max_model_len: 262144, architecture: { input_modalities: ["text", "image"] } }
+  ];
+  B.verifyAndUnlock("fake-key-123");
+  await new Promise(r => realSetTimeout(r, 40));
+
+  // On text-only model: image attach is refused with XEN_VISION=1, while UTF-8 text files work
+  const imgOffRes = B.addPendingImageBytes(pngBytes, "shot.png", "image/png");
+  const binRes = B.addPendingTextBytes(new Uint8Array([0x41, 0x00, 0x42]), "bin.dat", "application/octet-stream");
+  const badUtf8Res = B.addPendingTextBytes(new Uint8Array([0xff, 0xfe, 0xfd]), "bad.txt", "text/plain");
+  const bigTxtRes = B.addPendingTextBytes(new Uint8Array(512 * 1024 + 1).fill(65), "huge.txt", "text/plain");
+  const okTxtRes = B.addPendingTextBytes(new TextEncoder().encode("def hi():\n    return '<script>x</script> /home/alice/k fake-key-123'\n"), "/home/alice/app.py", "text/x-python");
+  out.text_file_guards = !imgOffRes.ok && imgOffRes.error.indexOf("XEN_VISION=1") >= 0
+    && !binRes.ok && !badUtf8Res.ok && !bigTxtRes.ok
+    && okTxtRes.ok && okTxtRes.item.name === "app.py" && okTxtRes.item.lines === 3;
+
+  // Switch to vision-model: attach-btn enabled, vision-note hidden
+  elems["model-select"].value = "vision-model";
+  elems["model-select"].dispatch("change", {});
+  out.vision_on_ui = elems["attach-btn"].disabled === false && elems["vision-note"].hasAttribute("hidden");
+
+  // Magic-byte sniffing & limits (SVG/GIF/>6 MiB/>4 images rejected; PNG/JPEG/WebP accepted)
+  const svgRej = B.addPendingImageBytes(svgBytes, "evil.svg", "image/png");
+  const gifRej = B.addPendingImageBytes(gifBytes, "anim.gif", "image/gif");
+  const bigImgRej = B.addPendingImageBytes(new Uint8Array(6 * 1024 * 1024 + 1), "big.png", "image/png");
+  const p1 = B.addPendingImageBytes(pngBytes, "one.png", "image/png");
+  const p2 = B.addPendingImageBytes(jpgBytes, "two.jpg", "image/jpeg");
+  const p3 = B.addPendingImageBytes(webpBytes, "three.webp", "image/webp");
+  const p4 = B.addPendingImageBytes(pngBytes, "four.png", "image/png");
+  const p5 = B.addPendingImageBytes(pngBytes, "five.png", "image/png");
+  out.img_guards = !svgRej.ok && !gifRej.ok && !bigImgRej.ok
+    && p1.ok && p2.ok && p3.ok && p4.ok && !p5.ok
+    && B.chatState.pendingImages.length === 4;
+
+  // Pure-JS sha256Hex matches Node crypto sha256 bit-for-bit
+  const expectedPngSha = nodeCrypto.createHash("sha256").update(Buffer.from(pngBytes)).digest("hex");
+  const gotJsSha = await B.sha256Hex(pngBytes);
+  out.sha256_match = gotJsSha === expectedPngSha;
+
+  // Trim to 2 images (PNG + WebP) + 1 text file (app.py) and send in disk mode
+  B.removePendingAttachment("image", p4.item.id);
+  B.removePendingAttachment("image", p2.item.id);
+  elems["effort-select"].value = "off";
+  elems["prompt-input"].value = "Check these attachments";
+  fakeChatStream = [
+    { advanceMs: 50, text: 'data: {"choices":[{"delta":{"content":"Looks good"}}]}\n\n' },
+    { advanceMs: 50, text: 'data: [DONE]\n\n' }
+  ];
+  await B.sendChat();
+  await new Promise(r => realSetTimeout(r, 40));
+
+  const lastUserMsg = lastChatReq && lastChatReq.messages[lastChatReq.messages.length - 1];
+  const savedVisionChat = [...serverChats.values()][0];
+  const savedChatJson = JSON.stringify(savedVisionChat);
+  const mdAttExport = B.exportChatMarkdown(savedVisionChat);
+  const userArts = elems["chat-log"].findAll(n => n.className === "msg user");
+  const fileDetails = userArts[0].findAll(n => n.className === "msg-file");
+  out.disk_vision_send = Array.isArray(lastUserMsg.content)
+    && lastUserMsg.content[0].type === "text" && lastUserMsg.content[0].text.indexOf("Attached file: app.py") >= 0
+    && lastUserMsg.content[1].type === "image_url" && lastUserMsg.content[1].image_url.url.indexOf("data:image/png;base64,") === 0
+    && lastUserMsg.content[2].type === "image_url" && lastUserMsg.content[2].image_url.url.indexOf("data:image/webp;base64,") === 0
+    && savedChatJson.indexOf("data:image/") === -1
+    && savedVisionChat.messages[0].attachments.length === 3
+    && fileDetails.length === 1
+    && userArts[0].findAll(n => n.tagName === "SCRIPT").length === 0
+    && mdAttExport.indexOf("/home/alice") === -1 && mdAttExport.indexOf("fake-key-123") === -1
+    && mdAttExport.indexOf("[Attached image: one.png") >= 0;
+
+  // Reload saved vision chat: fetches /ui/api/media/<sha>.<ext> via Bearer into blob: URL, NEVER sets raw /ui/api/media in <img src>
+  const mediaBeforeReload = mediaFetchLog.length;
+  await B.selectSavedChat(savedVisionChat.id);
+  await new Promise(r => realSetTimeout(r, 40));
+  const reloadImgs = elems["chat-log"].findAll(n => n.className === "msg-img");
+  const getLogs = mediaFetchLog.slice(mediaBeforeReload).filter(x => x.method === "GET");
+  out.reload_bearer_blob = reloadImgs.length === 2
+    && reloadImgs.every(im => (im.getAttribute("src") || "").indexOf("blob:") === 0)
+    && getLogs.length === 2 && getLogs.every(x => x.hasBearer && !x.keyInUrl)
+    && mediaFetchLog.every(x => x.hasBearer && !x.keyInUrl);
+
+  // Follow-up turn on reloaded vision chat rehydrates prior image data: URIs when vision is ON,
+  // and gracefully omits image_url parts (avoiding 400) when switched to text-only model
+  const wireVis = await B.buildWireMessageFromDoc(savedVisionChat.messages[0], true);
+  const wireTextOnly = await B.buildWireMessageFromDoc(savedVisionChat.messages[0], false);
+  const badImp = B.parseImportJson(JSON.stringify({
+    chats: [{ title: "Evil import", messages: [{ role: "user", content: "hi", attachments: [
+      { kind: "image", name: "../../api-key", mime: "image/svg+xml", media_file: "../../api-key" }
+    ] }] }]
+  }));
+  const badImpAtt = badImp[0].messages[0].attachments[0];
+  out.rehydrate_and_import_safe = Array.isArray(wireVis.content)
+    && wireVis.content.filter(p => p.type === "image_url").length === 2
+    && typeof wireTextOnly.content === "string" && wireTextOnly.content.indexOf("omitted") >= 0
+    && badImpAtt.media_file === undefined && badImpAtt.mime === undefined && badImpAtt.name === "api-key";
+
+  // Lock revokes all created blob: URLs
+  const createdBeforeLock = createdBlobUrls.slice();
+  B.lockDown();
+  const revokedSet = new Set(revokedBlobUrls);
+  out.blobs_revoked_on_lock = createdBeforeLock.length > 0 && createdBeforeLock.every(u => revokedSet.has(u));
+
+  // Non-loopback browser mode: stores images in IndexedDB "media" (zero server /ui/api/media requests, zero API key)
+  serverStorageMode = "browser";
+  mediaFetchLog.length = 0;
+  B.verifyAndUnlock("fake-key-123");
+  await new Promise(r => realSetTimeout(r, 40));
+  elems["model-select"].value = "vision-model";
+  elems["model-select"].dispatch("change", {});
+  B.addPendingImageBytes(pngBytes, "lan.png", "image/png");
+  elems["prompt-input"].value = "LAN vision";
+  fakeChatStream = [
+    { advanceMs: 50, text: 'data: {"choices":[{"delta":{"content":"LAN ok"}}]}\n\n' },
+    { advanceMs: 50, text: 'data: [DONE]\n\n' }
+  ];
+  await B.sendChat();
+  await new Promise(r => realSetTimeout(r, 40));
+  const idbMediaDump = JSON.stringify([...fakeIDB._stores.media.values()]);
+  out.browser_vision_idb = mediaFetchLog.length === 0
+    && fakeIDB._stores.media.size >= 1
+    && idbMediaDump.indexOf("fake-key-123") === -1
+    && Array.isArray(lastChatReq.messages[lastChatReq.messages.length - 1].content)
+    && lastChatReq.messages[lastChatReq.messages.length - 1].content[1].image_url.url.indexOf("data:image/png;base64,") === 0;
+
+  console.log(JSON.stringify(out));
+}
+run().catch(e => { console.error(e); process.exit(1); });
+"""
+    harness_path = os.path.join(work, "ui_harness.js")
+    open(harness_path, "w", encoding="utf-8").write(harness)
+    r = subprocess.run(["node", harness_path, APP_JS, CHAT_JS], capture_output=True, text=True, timeout=30)
+    check(S, "node DOM harness ran cleanly", r.returncode == 0, r.stderr[-400:])
+    if r.returncode != 0:
+        return
+    d = json.loads(r.stdout)
+    check(S, "Qwen4 dropdown shows only real levels [off, low, high, xhigh], default high; disk mode detected",
+          d["q4_efforts"] == ["off", "low", "high", "xhigh"] and d["q4_default"] == "high"
+          and d["storage_disk"] == "disk" and d["max_model_len"] == 262144, d["q4_efforts"])
+    check(S, "Qwen4 off / xhigh chat payloads match template",
+          d["q4_body_off"]["enable_thinking"] is False and d["q4_body_off"]["reasoning_effort"] == "off"
+          and d["q4_body_xhigh"]["enable_thinking"] is True and d["q4_body_xhigh"]["reasoning_effort"] == "xhigh",
+          (d["q4_body_off"], d["q4_body_xhigh"]))
+    check(S, "Qwen3.8 / Nanbeige / server-declared effort levels match real model capabilities",
+          d["q38_spec"]["levels"] == ["off", "low", "medium", "xhigh"] and d["q38_spec"]["def"] == "xhigh"
+          and d["nb_spec"]["levels"] == ["off", "on"] and d["nb_body_on"]["enable_thinking"] is True
+          and "reasoning_effort" not in d["nb_body_on"] and d["nb_body_off"]["enable_thinking"] is False
+          and "reasoning_effort" not in d["nb_body_off"]
+          and d["srv_spec"]["levels"] == ["off", "low", "high", "xhigh"]
+          and d["srv_toggle_spec"]["mode"] == "toggle",
+          (d["q38_spec"], d["nb_spec"], d["srv_spec"], d["srv_toggle_spec"]))
+    check(S, "vision attach disabled with XEN_VISION=1 note on text-only model, enabled when image modality is declared",
+          d["q4_vision_disabled"] is True and d["q4_vision_note_visible"] is True
+          and d["vision_true"] is True and d["vision_false"] is False
+          and d["vision_on_ui"] is True,
+          (d["q4_vision_disabled"], d["q4_vision_note_visible"], d["vision_on_ui"]))
+    check(S, "presets & sampling: system prompt prepended before first user (sticky_key), temp/top_p/max_tokens sent",
+          d["preset_sys_first"] is True and d["preset_sampling"] == {"temperature": 0.2, "top_p": 0.9, "max_tokens": 1024},
+          d["preset_sampling"])
+    check(S, "custom preset save/delete works and built-in presets are protected",
+          d["custom_preset_saved"] is True and d["builtin_protected"] is True and d["custom_preset_deleted"] is True)
+    check(S, "non-thinking reply hides <details class='reasoning'> (no empty Thought for box)",
+          d["non_think_hidden"] is True, d["non_think_hidden"])
+    check(S, "Markdown renders bold, code block, table, safe https link; blocks javascript: link and XSS <img>",
+          d["md_bold"] is True and d["md_code_block"] is True and d["md_table"] is True
+          and d["md_safe_links"] is True and d["xss_imgs"] == 0,
+          (d["md_bold"], d["md_code_block"], d["md_table"], d["md_safe_links"], d["xss_imgs"]))
+    check(S, "decode tok/s computed from first token time (100.0 tok/s) and context meter shows max_model_len",
+          "100.0 tok/s" in d["non_think_stats"] and "TTFT 2.00s" in d["non_think_stats"]
+          and "82 / 262,144" in d["ctx_meter_text"], (d["non_think_stats"], d["ctx_meter_text"]))
+    check(S, "thinking reply shows <details> with thinking-only duration (1.3s, not 4.5s total)",
+          d["think_visible"] is True and d["think_summary"] == "Thought for 1.3s", (d["think_visible"], d["think_summary"]))
+    check(S, "sidebar rename, search, export scrubbing, and prototype-safe JSON import work",
+          d["renamed_ok"] is True and d["export_scrubbed"] is True and d["import_ok"] is True and d["search_ok"] is True,
+          (d["renamed_ok"], d["export_scrubbed"], d["import_ok"], d["search_ok"]))
+    check(S, "New chat clears state.history while keeping saved chats in sidebar",
+          d["after_new_history_len"] == 0 and d["sidebar_count"] == 2,
+          (d["after_new_history_len"], d["sidebar_count"]))
+    check(S, "restored saved chat restores turns and keeps non-thinking <details> hidden",
+          d["restored_turns"] == 4 and d["restored_non_think_hidden"] is True and d["restored_think_visible"] is True,
+          (d["restored_turns"], d["restored_non_think_hidden"], d["restored_think_visible"]))
+    check(S, "single delete and Clear all remove chats; localStorage holds zero API key or chat data",
+          d["after_delete_count"] == 1 and d["after_clear_count"] == 0 and set(d["ls_keys"]) <= {"bline_theme"},
+          (d["after_delete_count"], d["after_clear_count"], d["ls_keys"]))
+    check(S, "non-loopback browser mode persists to IndexedDB and never stores API key",
+          d["browser_mode"] == "browser" and d["idb_persisted"] is True,
+          (d["browser_mode"], d["idb_persisted"]))
+    check(S, "Setup snippets say 'key_file_path above' and drop <API_KEY_FROM_FILE> comment when real path is set",
+          d["curl_real_clean"] is True and d["curl_ph_above"] is True and d["py_above"] is True,
+          (d["curl_real_clean"], d["curl_ph_above"], d["py_above"]))
+    check(S, "Models tab renders unmeasured note without 'measured note:' prefix",
+          d["models_no_measured_note"] is True)
+    check(S, "Status error banner has no dev TODO text; Benchmark failure says 'below'",
+          d["status_err_clean"] is True and d["bench_below"] is True)
+    check(S, "Ctrl+Enter hint visible by default and updates when Enter sends is checked",
+          "Ctrl+Enter" in d["hint_default"] and "Shift+Enter" in d["hint_enter"],
+          (d["hint_default"], d["hint_enter"]))
+    check(S, "UTF-8 text/code file attachments enforce <=512 KiB and reject binary/NUL/invalid UTF-8; vision off refuses images with XEN_VISION=1",
+          d["text_file_guards"] is True, d["text_file_guards"])
+    check(S, "image attachment guards accept PNG/JPEG/WebP up to 4/msg and reject SVG, GIF, >6 MiB, and 5th image",
+          d["img_guards"] is True and d["sha256_match"] is True, (d["img_guards"], d["sha256_match"]))
+    check(S, "disk vision send forwards data: URIs, stores only SHA-256 media_file in chat JSON, renders text file without XSS, scrubs export",
+          d["disk_vision_send"] is True, d["disk_vision_send"])
+    check(S, "saved vision chat fetches /ui/api/media/<sha>.<ext> via Bearer into blob: URL (zero key in URL) and revokes all blob: URLs on Lock",
+          d["reload_bearer_blob"] is True and d["blobs_revoked_on_lock"] is True and d["rehydrate_and_import_safe"] is True,
+          (d["reload_bearer_blob"], d["blobs_revoked_on_lock"], d["rehydrate_and_import_safe"]))
+    check(S, "non-loopback browser mode stores images in IndexedDB media store (zero server media calls, zero API key in IDB)",
+          d["browser_vision_idb"] is True, d["browser_vision_idb"])
+
+
+SEC_FUNS = {"lib": sec_lib, "chat": sec_chat, "router": sec_router, "single": sec_single, "backend": sec_backend,
+            "auditor": sec_auditor, "bench": sec_bench, "metrics": sec_metrics, "latency": sec_latency, "ux": sec_ux}
 
 
 def main():

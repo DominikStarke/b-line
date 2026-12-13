@@ -418,10 +418,14 @@ def section5():
     cli = importlib.util.module_from_spec(spec); spec.loader.exec_module(cli)
     line = cli.sizes({"download_gib": None, "disk_need_gib": None})
     check("sizes(): null download/disk never prints None", "None" not in line and "?" in line, line)
-    html = open(os.path.join(REPO, "scripts/ui/index.html"), encoding="utf-8").read()
+    ui_src = (
+        open(os.path.join(REPO, "scripts/ui/index.html"), encoding="utf-8").read()
+        + "\n"
+        + open(os.path.join(REPO, "scripts/ui/app.js"), encoding="utf-8").read()
+    )
     check("Fits-my-box filter excludes needs-disk and does-not-fit",
-          'fit.status === "fits" || fit.status === "fits-slower"' in html)
-    check("copy-install text names the repo folder", "cd <your B-Line folder> && scripts/bline-ctl.sh models install" in html)
+          'fit.status === "fits" || fit.status === "fits-slower"' in ui_src)
+    check("copy-install text names the repo folder", "cd <your B-Line folder> && scripts/bline-ctl.sh models install" in ui_src)
 
 def main():
     missing = [rel for rel in REQUIRED if not os.path.exists(os.path.join(REPO, rel))]

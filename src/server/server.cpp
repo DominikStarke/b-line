@@ -1163,6 +1163,19 @@ struct Server::Impl final : core::EventSink {
     std::string vwhy;
     if (cfg.media && cfg.media->video_on(vwhy)) s += ",\"video\"";
     s += "]}";
+    if (chat_fmt) {
+      const auto efforts = chat_fmt->reasoning_efforts();
+      s += ",\"reasoning_efforts\":[";
+      for (size_t i = 0; i < efforts.size(); ++i) {
+        if (i) s += ",";
+        json::write_string(efforts[i], s);
+      }
+      s += "]";
+      if (const std::string_view def = chat_fmt->default_reasoning_effort(); !def.empty()) {
+        s += ",\"default_reasoning_effort\":";
+        json::write_string(def, s);
+      }
+    }
     // The KV the requests running at once share, read live (qwen35's auto pool is re-sized after the warm-up). A shared
     // pool: its tokens (a request takes pages as it grows; slots x max_model_len may exceed it). Fixed per slot: every
     // slot owns max_model_len tokens. slots 0 (a stub without a limit): no slot or pool fields.

@@ -25,6 +25,7 @@
 #
 # GET /health on the router: 200 when at least one copy is healthy, else 503 (no key needed).
 # GET /router/status (key needed): the copies' state as JSON.
+# GET / (no key, when UI is enabled): 302 redirect to /ui (with the UI security headers).
 # GET /ui and /ui/ (no key): the dashboard shell from --ui-path, with the UI security headers.
 # GET /ui/api/status (key needed): the section 2.4 status JSON, built by bline_ui_lib.py.
 # GET /ui/api/models (key needed): the model picker's hardware + fit JSON (bline_ui_lib.build_models_payload).
@@ -76,6 +77,21 @@ def load_ui_lib():
 
 
 UI = load_ui_lib()
+
+
+def load_chat_store_lib():
+    """Load scripts/bline_chat_store.py from this script's own directory via importlib.util
+    (works under `python3 -I`). Never called when --no-ui is set."""
+    sys.dont_write_bytecode = True
+    path = os.path.join(HERE, "bline_chat_store.py")
+    if not os.path.isfile(path):
+        return None
+    spec = importlib.util.spec_from_file_location("bline_chat_store", path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 class Backend:
@@ -250,6 +266,22 @@ def make_handler(pool, key, args, tracker=None):
                                     idle_s=getattr(args, "metrics_idle", None) or UI.METRICS_IDLE_S,
                                     coarse_s=getattr(args, "metrics_coarse", None) or UI.COARSE_INTERVAL_S)
 
+    chat_store_mod = None
+    chat_store = None
+    chat_storage_mode = "browser"
+    if ui_on:
+        chat_store_mod = load_chat_store_lib()
+        listen_host = (getattr(args, "listen", None) or "127.0.0.1:8000").rpartition(":")[0]
+        storage_req = getattr(args, "chat_storage", None) or "auto"
+        if storage_req == "disk":
+            chat_storage_mode = "disk"
+        elif storage_req == "browser":
+            chat_storage_mode = "browser"
+        else:
+            chat_storage_mode = "disk" if UI.is_loopback_host(listen_host) else "browser"
+        if chat_store_mod is not None and chat_storage_mode == "disk":
+            chat_store = chat_store_mod.ChatStore(getattr(args, "bline_home", None), api_key=key)
+
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         # TCP_NODELAY towards the client: a stream is many small writes, and Nagle's algorithm held some of them back
@@ -352,8 +384,295 @@ def make_handler(pool, key, args, tracker=None):
             self._send(200, payload, extra=dict(UI.UI_SECURITY_HEADERS))
             return self._log(200, None, t0)
 
+        def _serve_ui_asset(self, name, t0):
+            # Static JS assets served only from UI.UI_ASSET_ALLOWLIST next to --ui-path (O_NOFOLLOW, zero traversal).
+            try:
+                raw = UI.load_ui_asset(args.ui_path, name)
+            except OSError:
+                self._err(404, "not found", "NotFoundError")
+                return self._log(404, None, t0)
+            self._send(200, raw=raw, ctype="text/javascript; charset=utf-8", extra=dict(UI.UI_SECURITY_HEADERS))
+            return self._log(200, None, t0)
+
+        def _send_store_error(self, exc, t0):
+            sec = dict(UI.UI_SECURITY_HEADERS)
+            body = {"error": {"message": exc.message, "type": exc.error_type, "code": exc.status}}
+            for k, v in exc.extra.items():
+                body[k] = v
+            self._send(exc.status, body, extra=sec)
+            return self._log(exc.status, None, t0)
+
+        def _read_json_body(self, n, max_bytes, keep_close, t0):
+            sec = dict(UI.UI_SECURITY_HEADERS)
+            if n > max_bytes:
+                self._send(413, {"error": {"message": "request body exceeds size limit", "type": "invalid_request_error", "code": 413}}, extra=sec)
+                self._log(413, None, t0)
+                return None, False
+            if n <= 0:
+                self._send(400, {"error": {"message": "JSON object body required", "type": "invalid_request_error", "code": 400}}, extra=sec)
+                self._log(400, None, t0)
+                return None, False
+            raw = self.rfile.read(n)
+            if len(raw) != n:
+                self.close_connection = True
+                self._log("client-gone", None, t0)
+                return None, False
+            self.close_connection = keep_close
+            try:
+                obj = json.loads(raw.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                self._send(400, {"error": {"message": "invalid JSON body", "type": "invalid_request_error", "code": 400}}, extra=sec)
+                self._log(400, None, t0)
+                return None, False
+            if not isinstance(obj, dict):
+                self._send(400, {"error": {"message": "JSON object expected", "type": "invalid_request_error", "code": 400}}, extra=sec)
+                self._log(400, None, t0)
+                return None, False
+            return obj, True
+
+        def _serve_chats(self, path, t0, n, keep_close):
+            # Auth is always checked before any body is read or any path/file is touched.
+            if not self._authorized():
+                self._err(401, "invalid or missing API key", "authentication_error", {"WWW-Authenticate": "Bearer"})
+                return self._log(401, None, t0)
+            sec = dict(UI.UI_SECURITY_HEADERS)
+            if path == "/ui/api/chats":
+                if self.command in ("GET", "HEAD"):
+                    if chat_store is None:
+                        self._send(200, {
+                            "schema_version": chat_store_mod.SCHEMA_VERSION,
+                            "storage": "browser",
+                            "chats": [],
+                            "reason": "non-loopback bind defaults to browser-local storage so users do not share chats",
+                        }, extra=sec)
+                        return self._log(200, None, t0)
+                    qs = urllib.parse.parse_qs(self.path.partition("?")[2], keep_blank_values=False)
+                    q = qs.get("q", [None])[0]
+                    try:
+                        chats = chat_store.list_chats(query=q)
+                    except chat_store_mod.StoreError as e:
+                        return self._send_store_error(e, t0)
+                    except OSError as e:
+                        sys.stderr.write("bline-router: /ui/api/chats failed: %s\n" % type(e).__name__)
+                        self._err(500, "chat store read failed", "server_error", extra=sec)
+                        return self._log(500, None, t0)
+                    self._send(200, {
+                        "schema_version": chat_store_mod.SCHEMA_VERSION,
+                        "storage": "disk",
+                        "chats": chats,
+                    }, extra=sec)
+                    return self._log(200, None, t0)
+                if self.command == "POST":
+                    if chat_store is None:
+                        self._err(403, "server-side chat storage is disabled on this bind (chats are kept in your browser)",
+                                  "storage_disabled", extra=sec)
+                        return self._log(403, None, t0)
+                    obj, ok = self._read_json_body(n, chat_store_mod.MAX_CHAT_BODY_BYTES, keep_close, t0)
+                    if not ok:
+                        return
+                    try:
+                        created = chat_store.create_chat(obj)
+                    except chat_store_mod.StoreError as e:
+                        return self._send_store_error(e, t0)
+                    except OSError as e:
+                        sys.stderr.write("bline-router: POST /ui/api/chats failed: %s\n" % type(e).__name__)
+                        self._err(500, "chat store write failed", "server_error", extra=sec)
+                        return self._log(500, None, t0)
+                    self._send(201, created, extra=sec)
+                    return self._log(201, None, t0)
+                if self.command == "DELETE":
+                    if chat_store is None:
+                        self._err(403, "server-side chat storage is disabled on this bind (chats are kept in your browser)",
+                                  "storage_disabled", extra=sec)
+                        return self._log(403, None, t0)
+                    try:
+                        res = chat_store.clear_chats()
+                    except chat_store_mod.StoreError as e:
+                        return self._send_store_error(e, t0)
+                    except OSError as e:
+                        sys.stderr.write("bline-router: DELETE /ui/api/chats failed: %s\n" % type(e).__name__)
+                        self._err(500, "chat store clear failed", "server_error", extra=sec)
+                        return self._log(500, None, t0)
+                    self._send(200, res, extra=sec)
+                    return self._log(200, None, t0)
+                sec["Allow"] = "GET, HEAD, POST, DELETE"
+                self._err(405, "method not allowed", "invalid_request_error", extra=sec)
+                return self._log(405, None, t0)
+
+            # /ui/api/chats/<id>
+            raw_id = path[len("/ui/api/chats/"):]
+            if "/" in raw_id or "%" in raw_id or not chat_store_mod.is_valid_id(raw_id):
+                self._err(400, "invalid chat id", "invalid_request_error", extra=sec)
+                return self._log(400, None, t0)
+            if chat_store is None:
+                self._err(403, "server-side chat storage is disabled on this bind (chats are kept in your browser)",
+                          "storage_disabled", extra=sec)
+                return self._log(403, None, t0)
+            if self.command in ("GET", "HEAD"):
+                try:
+                    doc = chat_store.get_chat(raw_id)
+                except chat_store_mod.StoreError as e:
+                    return self._send_store_error(e, t0)
+                except OSError as e:
+                    sys.stderr.write("bline-router: GET /ui/api/chats/<id> failed: %s\n" % type(e).__name__)
+                    self._err(500, "chat store read failed", "server_error", extra=sec)
+                    return self._log(500, None, t0)
+                self._send(200, doc, extra=sec)
+                return self._log(200, None, t0)
+            if self.command == "PUT":
+                obj, ok = self._read_json_body(n, chat_store_mod.MAX_CHAT_BODY_BYTES, keep_close, t0)
+                if not ok:
+                    return
+                try:
+                    saved = chat_store.put_chat(raw_id, obj)
+                except chat_store_mod.StoreError as e:
+                    return self._send_store_error(e, t0)
+                except OSError as e:
+                    sys.stderr.write("bline-router: PUT /ui/api/chats/<id> failed: %s\n" % type(e).__name__)
+                    self._err(500, "chat store write failed", "server_error", extra=sec)
+                    return self._log(500, None, t0)
+                self._send(200, saved, extra=sec)
+                return self._log(200, None, t0)
+            if self.command == "DELETE":
+                try:
+                    res = chat_store.delete_chat(raw_id)
+                except chat_store_mod.StoreError as e:
+                    return self._send_store_error(e, t0)
+                except OSError as e:
+                    sys.stderr.write("bline-router: DELETE /ui/api/chats/<id> failed: %s\n" % type(e).__name__)
+                    self._err(500, "chat store delete failed", "server_error", extra=sec)
+                    return self._log(500, None, t0)
+                self._send(200, res, extra=sec)
+                return self._log(200, None, t0)
+            sec["Allow"] = "GET, HEAD, PUT, DELETE"
+            self._err(405, "method not allowed", "invalid_request_error", extra=sec)
+            return self._log(405, None, t0)
+
+        def _serve_presets(self, t0, n, keep_close):
+            if not self._authorized():
+                self._err(401, "invalid or missing API key", "authentication_error", {"WWW-Authenticate": "Bearer"})
+                return self._log(401, None, t0)
+            sec = dict(UI.UI_SECURITY_HEADERS)
+            if self.command in ("GET", "HEAD"):
+                if chat_store is None:
+                    self._send(200, {
+                        "schema_version": chat_store_mod.SCHEMA_VERSION,
+                        "storage": "browser",
+                        "rev": 0,
+                        "builtins": [dict(p) for p in chat_store_mod.BUILTIN_PRESETS],
+                        "presets": [],
+                    }, extra=sec)
+                    return self._log(200, None, t0)
+                try:
+                    payload = chat_store.get_presets()
+                except chat_store_mod.StoreError as e:
+                    return self._send_store_error(e, t0)
+                except OSError as e:
+                    sys.stderr.write("bline-router: GET /ui/api/presets failed: %s\n" % type(e).__name__)
+                    self._err(500, "presets read failed", "server_error", extra=sec)
+                    return self._log(500, None, t0)
+                self._send(200, payload, extra=sec)
+                return self._log(200, None, t0)
+            if self.command == "PUT":
+                if chat_store is None:
+                    self._err(403, "server-side preset storage is disabled on this bind (presets are kept in your browser)",
+                              "storage_disabled", extra=sec)
+                    return self._log(403, None, t0)
+                obj, ok = self._read_json_body(n, chat_store_mod.MAX_PRESETS_BODY_BYTES, keep_close, t0)
+                if not ok:
+                    return
+                try:
+                    payload = chat_store.put_presets(obj)
+                except chat_store_mod.StoreError as e:
+                    return self._send_store_error(e, t0)
+                except OSError as e:
+                    sys.stderr.write("bline-router: PUT /ui/api/presets failed: %s\n" % type(e).__name__)
+                    self._err(500, "presets write failed", "server_error", extra=sec)
+                    return self._log(500, None, t0)
+                self._send(200, payload, extra=sec)
+                return self._log(200, None, t0)
+            sec["Allow"] = "GET, HEAD, PUT"
+            self._err(405, "method not allowed", "invalid_request_error", extra=sec)
+            return self._log(405, None, t0)
+
+        def _serve_media(self, path, t0, n, keep_close):
+            # Auth is always checked BEFORE reading any upload bytes or touching disk.
+            if not self._authorized():
+                self._err(401, "invalid or missing API key", "authentication_error", {"WWW-Authenticate": "Bearer"})
+                return self._log(401, None, t0)
+            sec = dict(UI.UI_SECURITY_HEADERS)
+            if path == "/ui/api/media":
+                if self.command != "POST":
+                    sec["Allow"] = "POST"
+                    self._err(405, "method not allowed", "invalid_request_error", extra=sec)
+                    return self._log(405, None, t0)
+                if chat_store is None:
+                    self._err(403, "server-side media storage is disabled on this bind (media stays in your browser)",
+                              "storage_disabled", extra=sec)
+                    return self._log(403, None, t0)
+                if n <= 0:
+                    self._err(400, "image body required", "invalid_request_error", extra=sec)
+                    return self._log(400, None, t0)
+                if n > chat_store_mod.MAX_MEDIA_BYTES:
+                    self._err(413, "image exceeds maximum size (6 MiB)", "invalid_request_error", extra=sec)
+                    return self._log(413, None, t0)
+                ctype = self.headers.get("Content-Type", "")
+                ct_base = ctype.split(";", 1)[0].strip().lower()
+                if ct_base in chat_store_mod._DISALLOWED_UPLOAD_MIMES:
+                    self._err(415, "only PNG, JPEG, and WebP images are supported", "unsupported_media_type", extra=sec)
+                    return self._log(415, None, t0)
+                raw = self.rfile.read(n)
+                if len(raw) != n:
+                    self.close_connection = True
+                    return self._log("client-gone", None, t0)
+                self.close_connection = keep_close
+                raw_name = self.headers.get("X-Filename", "")
+                if raw_name:
+                    try:
+                        raw_name = urllib.parse.unquote(raw_name)
+                    except Exception:
+                        raw_name = ""
+                try:
+                    meta = chat_store.put_media(raw, claimed_mime=ctype, name=raw_name)
+                except chat_store_mod.StoreError as e:
+                    return self._send_store_error(e, t0)
+                except OSError as e:
+                    sys.stderr.write("bline-router: POST /ui/api/media failed: %s\n" % type(e).__name__)
+                    self._err(500, "media store write failed", "server_error", extra=sec)
+                    return self._log(500, None, t0)
+                st_code = 200 if meta.get("deduplicated") else 201
+                self._send(st_code, meta, extra=sec)
+                return self._log(st_code, None, t0)
+
+            # GET/HEAD /ui/api/media/<sha256>.<ext>
+            if self.command not in ("GET", "HEAD"):
+                sec["Allow"] = "GET, HEAD"
+                self._err(405, "method not allowed", "invalid_request_error", extra=sec)
+                return self._log(405, None, t0)
+            raw_name = path[len("/ui/api/media/"):]
+            if "/" in raw_name or "\\" in raw_name or "%" in raw_name or not chat_store_mod.is_valid_media_filename(raw_name):
+                self._err(400, "invalid media filename", "invalid_request_error", extra=sec)
+                return self._log(400, None, t0)
+            if chat_store is None:
+                self._err(403, "server-side media storage is disabled on this bind (media stays in your browser)",
+                          "storage_disabled", extra=sec)
+                return self._log(403, None, t0)
+            try:
+                data, mime = chat_store.get_media(raw_name)
+            except chat_store_mod.StoreError as e:
+                return self._send_store_error(e, t0)
+            except OSError as e:
+                sys.stderr.write("bline-router: GET /ui/api/media/<name> failed: %s\n" % type(e).__name__)
+                self._err(500, "media store read failed", "server_error", extra=sec)
+                return self._log(500, None, t0)
+            extra_hdrs = UI.media_security_headers(raw_name) if hasattr(UI, "media_security_headers") else sec
+            self._send(200, raw=data, ctype=mime, extra=extra_hdrs)
+            return self._log(200, None, t0)
+
         def do_GET(self): self._handle()
         def do_POST(self): self._handle()
+        def do_PUT(self): self._handle()
+        def do_DELETE(self): self._handle()
         def do_HEAD(self): self._handle()
         def do_OPTIONS(self): self._handle()
 
@@ -381,7 +700,17 @@ def make_handler(pool, key, args, tracker=None):
                 self._send(200 if up else 503, {"status": "ok" if up else "no healthy copy"})
                 return self._log(200 if up else 503, None, t0)
             if self.command == "OPTIONS" and not path.startswith("/v1/"):
-                return self._send(204, raw=b"", extra={"Allow": "GET, POST, HEAD, OPTIONS"})
+                allow = ("GET, POST, PUT, DELETE, HEAD, OPTIONS"
+                         if (path == "/ui/api/chats" or path.startswith("/ui/api/chats/") or path == "/ui/api/presets")
+                         else "GET, POST, HEAD, OPTIONS")
+                return self._send(204, raw=b"", extra={"Allow": allow})
+            if path == "/" and ui_on and self.command in ("GET", "HEAD"):
+                hdrs = dict(UI.UI_SECURITY_HEADERS)
+                hdrs["Location"] = "/ui"
+                self._send(302, raw=b"", ctype="text/plain; charset=utf-8", extra=hdrs)
+                return self._log(302, None, t0)
+            if path.startswith("/ui/assets/") and ui_on and self.command in ("GET", "HEAD"):
+                return self._serve_ui_asset(path[len("/ui/assets/"):], t0)
             if path in ("/ui", "/ui/", "/ui/api/status", "/ui/api/models") and ui_on and self.command in ("GET", "HEAD"):
                 if path == "/ui/api/status" or path == "/ui/api/models":
                     if not self._authorized():   # both JSON payloads stay behind the key (status names the
@@ -390,6 +719,12 @@ def make_handler(pool, key, args, tracker=None):
                         return self._log(401, None, t0)
                     return (self._serve_status if path == "/ui/api/status" else self._serve_models)(t0)
                 return self._serve_ui(t0)        # before the key check: the shell itself holds no secrets
+            if (path == "/ui/api/chats" or path.startswith("/ui/api/chats/")) and ui_on and chat_store_mod is not None:
+                return self._serve_chats(path, t0, n, keep_close)
+            if (path == "/ui/api/media" or path.startswith("/ui/api/media/")) and ui_on and chat_store_mod is not None:
+                return self._serve_media(path, t0, n, keep_close)
+            if path == "/ui/api/presets" and ui_on and chat_store_mod is not None:
+                return self._serve_presets(t0, n, keep_close)
             if path == "/ui/api/bench" and bench is not None and self.command in ("GET", "HEAD", "POST"):
                 if not self._authorized():
                     self._err(401, "invalid or missing API key", "authentication_error", {"WWW-Authenticate": "Bearer"})
@@ -578,9 +913,12 @@ def main():
                     help="seconds after the last read of /ui/api/metrics before its sampling stops (default 30; 1-3600)")
     ap.add_argument("--metrics-coarse", type=float, default=None,
                     help="seconds per reading of the Metrics tab's last-hour view (default 10; never below --metrics-interval)")
-    ap.add_argument("--no-ui", action="store_true", help="do not serve /ui and its /ui/api routes (status, models, bench, metrics)")
+    ap.add_argument("--no-ui", action="store_true", help="do not serve /ui and its /ui/api routes (status, models, bench, metrics, chats, media, presets)")
     ap.add_argument("--bench-bin", default=None, help="the xenithium-bench binary the Benchmark tab runs (default <repo>/build/xenithium-bench)")
     ap.add_argument("--bench-runs", default=None, help="where its runs go (default $XEN_BENCH_RUNS, else ~/.xenithium/bench/runs)")
+    ap.add_argument("--bline-home", default=None, help="B-Line state folder for chats/ and presets.json (default $BLINE_HOME, else ~/.local/share/bline)")
+    ap.add_argument("--chat-storage", choices=("auto", "disk", "browser"), default="auto",
+                    help="chat persistence mode: auto (disk on loopback, browser-local on non-loopback), disk, or browser")
     args = ap.parse_args()
     if args.key_file_display is None:
         args.key_file_display = args.key_file

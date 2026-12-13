@@ -144,11 +144,11 @@ for n in 1 2 3 5 8; do
   echo "$OUT" > "$W/plan-$n.txt"
 done
 machine dry1 1; inst --dry-run --port $BP
-chk "1 card: one copy on card 0, port $BP, no router" bash -c "grep -q 'copy1: card(s) 0  port $BP' <<<\"\$1\" && ! grep -q 'router: port' <<<\"\$1\"" _ "$OUT"
+chk "1 card: one copy on card 0 behind single-port UI on $BP, no router" bash -c "grep -q 'copy1: card(s) 0  port $((BP+1))' <<<\"\$1\" && grep -q 'web ui + api: port $BP' <<<\"\$1\" && ! grep -q 'router: port' <<<\"\$1\"" _ "$OUT"
 chk "1 card: serve-1card plan" has "serve-1card.sh --api-key-file KEY"
 chk "1 card: measured speed shown (334)" has "1 user 334 tok/s"
 machine dry2 2; inst --dry-run --port $BP
-chk "2 cards: one 2-card copy 0,1, no router" bash -c "grep -q 'copy1: card(s) 0,1  port $BP' <<<\"\$1\" && ! grep -q 'router: port' <<<\"\$1\"" _ "$OUT"
+chk "2 cards: one 2-card copy 0,1 behind single-port UI on $BP, no router" bash -c "grep -q 'copy1: card(s) 0,1  port $((BP+1))' <<<\"\$1\" && grep -q 'web ui + api: port $BP' <<<\"\$1\" && ! grep -q 'router: port' <<<\"\$1\"" _ "$OUT"
 chk "2 cards: serve-2card plan" has "serve-2card.sh --api-key-file KEY"
 machine dry3 3; inst --dry-run --port $BP
 chk "3 cards: copy1 0,1 + copy2 card 2, router on $BP" bash -c "grep -q 'copy1: card(s) 0,1  port $((BP+1))' <<<\"\$1\" && grep -q 'copy2: card(s) 2  port $((BP+2))' <<<\"\$1\" && grep -q 'router: port $BP' <<<\"\$1\"" _ "$OUT"
@@ -278,12 +278,14 @@ chk "router still answers after the restart" bash -c "curl -fsS -m 5 -H @'$A' ht
 # --- the web UI, router-served: several copies here, so /ui lives on the router's own port ---
 for _ in $(seq 1 20); do curl -s -m 5 -H @"$A" -o "$W/e2e-ui.json" "http://127.0.0.1:$((BP+10))/ui/api/status" 2>/dev/null && python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if len(d.get("copies",[]))==2 and all(c.get("up") for c in d["copies"]) else 1)' "$W/e2e-ui.json" 2>/dev/null && break; sleep 1; done
 chk "router /ui serves the dashboard shell: 200, the title, the security headers" bash -c "curl -s -m 5 -D '$W/e2e-ui.head' -o '$W/e2e-ui.body' 'http://127.0.0.1:$((BP+10))/ui' && head -1 '$W/e2e-ui.head' | grep -qE '^HTTP/[0-9.]+ 200' && grep -q '<title>B-Line' '$W/e2e-ui.body' && grep -qi '^content-security-policy:' '$W/e2e-ui.head' && grep -qi '^x-content-type-options: nosniff' '$W/e2e-ui.head' && grep -qi '^cache-control: no-store' '$W/e2e-ui.head'"
+chk "router GET / redirects 302 to /ui" bash -c "curl -s -m 5 -D '$W/e2e-root.head' -o /dev/null 'http://127.0.0.1:$((BP+10))/' && head -1 '$W/e2e-root.head' | grep -qE '^HTTP/[0-9.]+ 302' && grep -qi '^location: /ui' '$W/e2e-root.head'"
+chk "ctl ui prints router dashboard URL and key file path, never the key" bash -c "uout=\$($CTL ui) && grep -q 'http://127.0.0.1:$((BP+10))/ui' <<<\"\$uout\" && grep -q 'key file: $K' <<<\"\$uout\" && ! grep -qF \"\$(cat '$K')\" <<<\"\$uout\""
 chk "router /ui/api/status without the key: 401 with a Bearer challenge" bash -c "code=\$(curl -s -m 5 -D '$W/e2e-ui401.head' -o /dev/null -w '%{http_code}' 'http://127.0.0.1:$((BP+10))/ui/api/status'); [ \$code = 401 ] && grep -qi '^www-authenticate: bearer' '$W/e2e-ui401.head'"
 chk "router /ui/api/status with the key: schema 1, mode router, copy1 and copy2 up" bash -c "python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d[\"schema_version\"]==1 and d[\"mode\"]==\"router\" and {x[\"name\"]:x[\"up\"] for x in d[\"copies\"]}=={\"copy1\":True,\"copy2\":True} else 1)' '$W/e2e-ui.json'"
 chk "router /ui/api/status: names the key file and the api base, never the key itself" bash -c "python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d[\"key_file_path\"]==sys.argv[2] and d[\"api_base_url\"]==\"http://127.0.0.1:%s/v1\" % sys.argv[3] else 1)' '$W/e2e-ui.json' '$K' $((BP+10))"
 chk "the /ui shell and the status JSON never contain the key" bash -c "! grep -qF \"\$(cat '$K')\" '$W/e2e-ui.body' && ! grep -qF \"\$(cat '$K')\" '$W/e2e-ui.json'"
 chk "the multi-copy layout: router line, no ui port, no UI process" bash -c "grep -q '^router $((BP+10))$' '$D/home/.bline/layout' && ! grep -q '^ui_port=' '$D/home/.bline/layout' && [ ! -e '$D/home/.bline/run/ui.pid' ]"
-chk "the finished run says where the web UI is (the router's port)" has "Web UI  http://127.0.0.1:$((BP+10))/ui (enter the key from $D/home/.bline/api-key once; kept in this tab only)"
+chk "the finished run says where the web UI is (the router's port)" has "Web UI  http://127.0.0.1:$((BP+10))/ui (or http://127.0.0.1:$((BP+10))/ ; enter the key from $D/home/.bline/api-key once; kept in this tab only)"
 chk "the logs hint lists ui only when a UI process exists (none here)" hasnt '|ui|'
 
 # a copy that dies right at its start: retried after a growing pause, not in a tight loop
@@ -304,7 +306,7 @@ chk "rerun with nothing changed and every copy healthy: nothing restarted" bash 
 inst --yes --port $((BP+10)) --copies-of 1
 chk "rerun with --copies-of 1: three 1-card copies run" bash -c "[ $RC = 0 ] && tail -n 3 '$D/calls.log' | grep -q '^serve-1card CARD=2 PORT=$((BP+13)) ' && curl -fsS -m 2 http://127.0.0.1:$((BP+13))/health"
 WAIT=5 inst --yes --port $((BP+10)) --cards 1
-chk "rerun with --cards 1: the old router is stopped and the single copy takes the port" bash -c "[ $RC = 0 ] && tail -n 1 '$D/calls.log' | grep -q '^serve-1card CARD=0 PORT=$((BP+10)) ' && curl -fsS -m 2 http://127.0.0.1:$((BP+10))/health"
+chk "rerun with --cards 1: the old router is stopped, single-port UI takes $BP+10 and copy1 takes $BP+11" bash -c "[ $RC = 0 ] && tail -n 1 '$D/calls.log' | grep -q '^serve-1card CARD=0 PORT=$((BP+11)) ' && curl -fsS -m 2 http://127.0.0.1:$((BP+10))/health && curl -fsS -m 2 http://127.0.0.1:$((BP+11))/health"
 chk "rerun with --cards 1: copies of the old layout are gone" bash -c "! curl -fsS -m 2 http://127.0.0.1:$((BP+12))/health && ! curl -fsS -m 2 http://127.0.0.1:$((BP+13))/health && [ ! -e '$D/home/.bline/run/router.pid' ]"
 chk "a single copy gets no XEN_OTHER_SERVER_OK" bash -c "tail -n 1 '$D/calls.log' | grep -q ' OK= '"
 inst --yes --port $((BP+10))
@@ -317,25 +319,34 @@ chk "uninstall: servers stopped (router, both copies, supervisor)" bash -c "! cu
 chk "uninstall: added driver folder, build dir, state, key removed" bash -c "[ ! -e '$D/home/neo-26.44.40734.8' ] && [ ! -e '$D/build' ] && [ ! -e '$D/home/.bline' ]"
 chk "uninstall: model files kept (baked, source, drafter)" bash -c "[ -f '$D/home/models/qwen4-35b-a3b-w4/config.json' ] && [ -f '$D/home/models-src/Qwen4-35B-A3B/config.json' ] && [ -f '$D/home/models-src/Qwen4-35B-A3B-Dflash2/model.safetensors' ]"
 
-echo "== the web UI: a single copy gets its own port; --no-ui starts none; uninstall stops it"
+echo "== the web UI: single-port default; --ui-port split override; --no-ui starts none; uninstall stops it"
 machine ui1 1; K=$D/home/.bline/api-key; inst --yes --port $((BP+140))
 chk "single copy: the run completes" bash -c "[ $RC = 0 ]"
-chk "single copy: the summary points at its own UI port" has "Web UI  http://127.0.0.1:$((BP+141))/ui (enter the key from $D/home/.bline/api-key once; kept in this tab only)"
-chk "single copy: the layout records ui_port and no router line" bash -c "grep -q '^ui_port=$((BP+141))$' '$D/home/.bline/layout' && ! grep -q '^router ' '$D/home/.bline/layout'"
+chk "single copy: the summary points at the single-port UI on --port" has "Web UI  http://127.0.0.1:$((BP+140))/ui (or http://127.0.0.1:$((BP+140))/ ; enter the key from $D/home/.bline/api-key once; kept in this tab only)"
+chk "single copy: the layout records single-port ui_port=--port, copy1 on --port+1, and no router line" bash -c "grep -q '^ui_port=$((BP+140))$' '$D/home/.bline/layout' && grep -q '^copy copy1 0 $((BP+141))' '$D/home/.bline/layout' && ! grep -q '^router ' '$D/home/.bline/layout'"
 chk "single copy: the logs hint lists ui" has '|ui|'
 A2=$(authfile)
-code=000; for _ in $(seq 1 30); do code=$(curl -s -m 3 -o "$W/ui1.body" -w '%{http_code}' "http://127.0.0.1:$((BP+141))/ui"); [ "$code" = 200 ] && break; sleep 1; done
-chk "single copy: /ui answers on its own port (200, the title)" bash -c "[ $code = 200 ] && grep -q '<title>B-Line' '$W/ui1.body'"
-chk "single copy: /ui/api/status is 401 without the key, 200 with it, mode single" bash -c "[ \$(curl -s -m 5 -o /dev/null -w '%{http_code}' 'http://127.0.0.1:$((BP+141))/ui/api/status') = 401 ] && [ \$(curl -s -m 5 -H @'$A2' -o '$W/ui1.json' -w '%{http_code}' 'http://127.0.0.1:$((BP+141))/ui/api/status') = 200 ] && python3 -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))[\"mode\"]==\"single\" else 1)' '$W/ui1.json'"
+code=000; for _ in $(seq 1 30); do code=$(curl -s -m 3 -o "$W/ui1.body" -w '%{http_code}' "http://127.0.0.1:$((BP+140))/ui"); [ "$code" = 200 ] && break; sleep 1; done
+chk "single copy: GET / redirects 302 to /ui on --port" bash -c "curl -s -m 5 -D '$W/ui1-root.head' -o /dev/null 'http://127.0.0.1:$((BP+140))/' && head -1 '$W/ui1-root.head' | grep -qE '^HTTP/[0-9.]+ 302' && grep -qi '^location: /ui' '$W/ui1-root.head'"
+chk "single copy: /ui answers on --port (200, the title)" bash -c "[ $code = 200 ] && grep -q '<title>B-Line' '$W/ui1.body'"
+chk "single copy: /v1/models works on the same port as /ui" bash -c "curl -fsS -m 5 -H @'$A2' 'http://127.0.0.1:$((BP+140))/v1/models' | grep -q qwen4-35b-a3b"
+chk "single copy: /ui/api/status is 401 without the key, 200 with it, mode single, api_base on --port" bash -c "[ \$(curl -s -m 5 -o /dev/null -w '%{http_code}' 'http://127.0.0.1:$((BP+140))/ui/api/status') = 401 ] && [ \$(curl -s -m 5 -H @'$A2' -o '$W/ui1.json' -w '%{http_code}' 'http://127.0.0.1:$((BP+140))/ui/api/status') = 200 ] && python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d[\"mode\"]==\"single\" and d[\"api_base_url\"]==\"http://127.0.0.1:%s/v1\" % sys.argv[2] else 1)' '$W/ui1.json' $((BP+140))"
 chk "single copy: the supervisor runs the UI (pid file, log line, ui.log)" bash -c "[ -s '$D/home/.bline/run/ui.pid' ] && kill -0 \$(cat '$D/home/.bline/run/ui.pid') 2>/dev/null && grep -q 'started ui (port' '$D/home/.bline/logs/supervisor.log' && [ -e '$D/home/.bline/logs/ui.log' ]"
-chk "single copy: ctl status points at the dashboard" bash -c "env BLINE_HOME='$D/home/.bline' BLINE_TICK=1 BLINE_STAGGER=0 '$RR/scripts/bline-ctl.sh' status | grep -q 'the web dashboard: http://127.0.0.1:$((BP+141))/ui (loopback only)'"
+chk "single copy: ctl status points at the single-port API + dashboard" bash -c "env BLINE_HOME='$D/home/.bline' BLINE_TICK=1 BLINE_STAGGER=0 '$RR/scripts/bline-ctl.sh' status | grep -q 'the one to use (API + web dashboard: http://127.0.0.1:$((BP+140))/ui)'"
+chk "single copy: ctl ui prints single-port URL and key file path, never the key" bash -c "uout=\$(env BLINE_HOME='$D/home/.bline' '$RR/scripts/bline-ctl.sh' ui) && grep -q 'http://127.0.0.1:$((BP+140))/ui' <<<\"\$uout\" && grep -q 'key file: $K' <<<\"\$uout\" && ! grep -qF \"\$(cat '$K')\" <<<\"\$uout\""
 chk "single copy: the UI shell and the status JSON never contain the key" bash -c "! grep -qF \"\$(cat '$K')\" '$W/ui1.body' && ! grep -qF \"\$(cat '$K')\" '$W/ui1.json'"
 inst --uninstall --yes
-chk "uninstall stops the UI too: its port closes and .bline is gone" bash -c "! curl -fsS -m 2 'http://127.0.0.1:$((BP+141))/ui' && [ ! -e '$D/home/.bline' ]"
+chk "uninstall stops the UI too: its port closes and .bline is gone" bash -c "! curl -fsS -m 2 'http://127.0.0.1:$((BP+140))/ui' && ! curl -fsS -m 2 'http://127.0.0.1:$((BP+141))/health' && [ ! -e '$D/home/.bline' ]"
+machine uisplit 1; K=$D/home/.bline/api-key; inst --yes --port $((BP+144)) --ui-port $((BP+146))
+chk "explicit --ui-port override: copy1 keeps --port, UI listens on loopback --ui-port" bash -c "[ $RC = 0 ] && grep -q '^ui_port=$((BP+146))$' '$D/home/.bline/layout' && grep -q '^copy copy1 0 $((BP+144))' '$D/home/.bline/layout' && env BLINE_HOME='$D/home/.bline' '$RR/scripts/bline-ctl.sh' status | grep -q 'the web dashboard: http://127.0.0.1:$((BP+146))/ui (loopback only)'"
+code=000; for _ in $(seq 1 30); do code=$(curl -s -m 3 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$((BP+146))/ui"); [ "$code" = 200 ] && break; sleep 1; done
+chk "explicit --ui-port override: /ui answers 200 on --ui-port" test "$code" = 200
+inst --uninstall --yes
 machine uino 1; inst --yes --port $((BP+142)) --no-ui
-chk "--no-ui single copy: RC 0, the copy serves, no UI process, no ui_port and no no_ui line" bash -c "[ $RC = 0 ] && curl -fsS -m 5 'http://127.0.0.1:$((BP+142))/health' >/dev/null && [ ! -e '$D/home/.bline/run/ui.pid' ] && ! grep -q '^ui_port=' '$D/home/.bline/layout' && ! grep -q '^no_ui=1' '$D/home/.bline/layout'"
-chk "--no-ui: nothing listens where a UI would be" bash -c "! curl -fsS -m 2 'http://127.0.0.1:$((BP+143))/ui'"
+chk "--no-ui single copy: RC 0, the copy serves directly on --port, no UI process, no ui_port and no no_ui line" bash -c "[ $RC = 0 ] && curl -fsS -m 5 'http://127.0.0.1:$((BP+142))/health' >/dev/null && [ ! -e '$D/home/.bline/run/ui.pid' ] && ! grep -q '^ui_port=' '$D/home/.bline/layout' && ! grep -q '^no_ui=1' '$D/home/.bline/layout'"
+chk "--no-ui: nothing listens where a UI would be, and ctl ui exits non-zero" bash -c "! curl -fsS -m 2 'http://127.0.0.1:$((BP+143))/ui' && ! env BLINE_HOME='$D/home/.bline' '$RR/scripts/bline-ctl.sh' ui >/dev/null 2>&1"
 chk "--no-ui: neither the summary nor the logs hint mention the web UI" bash -c "! grep -qF 'Web UI' <<<\"\$1\" && ! grep -qF '|ui|' <<<\"\$1\"" _ "$OUT"
+BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 
 machine pr 2; BLINE_PROBE_CMD="printf 'card 0: x\n'" inst --yes --port $((BP+50))
 chk "probe without PCI addresses: warned, PCI order used, still serves" bash -c "[ $RC = 0 ] && grep -q 'xenithium-probe gave no PCI addresses (it shows 1 device(s))' <<<\"\$1\"" _ "$OUT"
@@ -345,8 +356,8 @@ machine sha 1; echo "00000000000000000000000000000000000000000000000000000000000
 inst --yes --port $((BP+20))
 chk "wrong sha256 stops with what to do" bash -c "[ $RC != 0 ] && grep -q 'does not match its sha256\|do(es)\? not match\|a file does not match its sha256' <<<\"\$1\"" _ "$OUT"
 machine one 1; inst --yes --port $((BP+30))
-chk "1-card real run: single copy, no router, smoke test ok" bash -c "[ $RC = 0 ] && grep -q 'one copy: no router needed' <<<\"\$1\" && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
-chk "1-card run: serve-1card CARD=0 on the port itself" grep -q "^serve-1card CARD=0 PORT=$((BP+30)) " "$D/calls.log"
+chk "1-card real run: single copy behind single-port UI, smoke test ok" bash -c "[ $RC = 0 ] && grep -q 'web UI + API proxy is up (port $((BP+30)); single-port)' <<<\"\$1\" && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
+chk "1-card run: serve-1card CARD=0 on internal port $((BP+31))" grep -q "^serve-1card CARD=0 PORT=$((BP+31)) " "$D/calls.log"
 mkdir -p "$D/home/keepme"; : > "$D/home/keepme/mine"
 inst --uninstall --yes --purge-models
 chk "purge: downloaded and baked model files removed" bash -c "[ ! -e '$D/home/models-src/Qwen4-35B-A3B' ] && [ ! -e '$D/home/models/qwen4-35b-a3b-w4' ] && [ ! -e '$D/home/models-src/Qwen4-35B-A3B-Dflash2' ]"
@@ -378,10 +389,12 @@ machine host3 3; inst --yes --port $((BP+70)) --host 127.0.0.2
 chk "--host 127.0.0.2, 3 cards: router on 127.0.0.2, copies on 127.0.0.1, smoke test ok" bash -c "[ $RC = 0 ] && curl -fsS -m 2 http://127.0.0.2:$((BP+70))/health && ! grep '^serve-' '$D/calls.log' | grep -qv ' HOST=127.0.0.1 ' && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 machine host1 1; inst --yes --port $((BP+74)) --host 127.0.0.2
-chk "--host 127.0.0.2, 1 card: the copy listens there and is checked there" bash -c "[ $RC = 0 ] && grep -q '^serve-1card CARD=0 PORT=$((BP+74)) HOST=127.0.0.2 ' '$D/calls.log'" _ "$OUT"
+chk "--host 127.0.0.2, 1 card: single-port UI listens on 127.0.0.2 and copy1 stays on 127.0.0.1" bash -c "[ $RC = 0 ] && curl -fsS -m 2 http://127.0.0.2:$((BP+74))/health && grep -q '^serve-1card CARD=0 PORT=$((BP+75)) HOST=127.0.0.1 ' '$D/calls.log'" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 machine hostany1 1; inst --dry-run --port $((BP+78)) --host 0.0.0.0
-chk "--host 0.0.0.0, 1 card (dry-run): the copy itself listens on 0.0.0.0 (not 127.0.0.1), the dashboard stays on 127.0.0.1 and reaches the copy at 127.0.0.1" bash -c "[ $RC = 0 ] && grep -q 'copy1: CARD=0 PORT=$((BP+78)) HOST=0.0.0.0 ' <<<\"\$1\" && grep -q 'bline-ui.py --listen 127.0.0.1:[0-9]* --backend http://127.0.0.1:$((BP+78)) ' <<<\"\$1\"" _ "$OUT"
+chk "--host 0.0.0.0, 1 card (dry-run): single-port UI listens on 0.0.0.0 and copy1 stays on 127.0.0.1" bash -c "[ $RC = 0 ] && grep -q 'copy1: CARD=0 PORT=$((BP+79)) HOST=127.0.0.1 ' <<<\"\$1\" && grep -q 'bline-ui.py --listen 0.0.0.0:$((BP+78)) --backend http://127.0.0.1:$((BP+79)) ' <<<\"\$1\"" _ "$OUT"
+inst --dry-run --port $((BP+78)) --host 0.0.0.0 --ui-port $((BP+79))
+chk "--host 0.0.0.0, 1 card with explicit --ui-port (dry-run): copy1 on 0.0.0.0, UI on 127.0.0.1" bash -c "[ $RC = 0 ] && grep -q 'copy1: CARD=0 PORT=$((BP+78)) HOST=0.0.0.0 ' <<<\"\$1\" && grep -q 'bline-ui.py --listen 127.0.0.1:$((BP+79)) --backend http://127.0.0.1:$((BP+78)) ' <<<\"\$1\"" _ "$OUT"
 # pid files that name someone else's process (after a reboot pids are reused): never signalled
 machine stale 1; inst --yes --port $((BP+76)); BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 setsid sleep 300 </dev/null >/dev/null 2>&1 & other=$!; sleep 0.3
@@ -481,7 +494,7 @@ chk "the fake sudo was never asked for anything but tee into a fake machine" bas
 
 echo "== --pci, busy cards, --share-host, --no-serve, several --model-dir"
 machine pci4 4; inst --dry-run --port $BP --pci 05:00.0,0000:03:00.0
-chk "--pci: exactly the cards given, in that order (PCI places 2,0: one 2-card copy)" bash -c "grep -q 'using 2 of the 4 cards (--pci, in this order): 0000:05:00.0 0000:03:00.0' <<<\"\$1\" && grep -q 'copy1: card(s) 2,0  port $BP' <<<\"\$1\" && ! grep -q 'copy2' <<<\"\$1\"" _ "$OUT"
+chk "--pci: exactly the cards given, in that order (PCI places 2,0: one 2-card copy behind single-port UI)" bash -c "grep -q 'using 2 of the 4 cards (--pci, in this order): 0000:05:00.0 0000:03:00.0' <<<\"\$1\" && grep -q 'copy1: card(s) 2,0  port $((BP+1))' <<<\"\$1\" && grep -q 'web ui + api: port $BP' <<<\"\$1\" && ! grep -q 'copy2' <<<\"\$1\"" _ "$OUT"
 inst --dry-run --port $BP --pci 06:00.0,04:00.0 --copies-of 1
 chk "--pci --copies-of 1: two 1-card copies on the given cards behind the router" bash -c "grep -q 'copy1: card(s) 3  port $((BP+1))' <<<\"\$1\" && grep -q 'copy2: card(s) 1  port $((BP+2))' <<<\"\$1\" && grep -q 'router: port $BP' <<<\"\$1\"" _ "$OUT"
 inst --dry-run --port $BP --pci 09:00.0
@@ -505,8 +518,8 @@ inst --yes --port $((BP+90)) --pci 04:00.0,05:00.0
 chk "serving while the card is still busy: stops again" bash -c "[ $RC != 0 ] && grep -q 'in use by another program' <<<\"\$1\" && ! grep -q '^serve-' '$D/calls.log'" _ "$OUT"
 kill "$H1"; wait "$H1" 2>/dev/null
 inst --yes --port $((BP+90)) --pci 04:00.0,05:00.0
-chk "card free again: serves on the given cards, nothing built or baked again" bash -c "[ $RC = 0 ] && grep -q '^serve-2card CARDS=1,2 PORT=$((BP+90)) ' '$D/calls.log' && [ '$(calls build)' = 1 ] && [ '$(calls bake)' = 1 ] && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
-chk "the layout names each copy's render nodes" grep -qxF "copy copy1 1,2 $((BP+90)) $D/dev/dri/renderD130,$D/dev/dri/renderD129" "$D/home/.bline/layout"
+chk "card free again: serves on the given cards, nothing built or baked again" bash -c "[ $RC = 0 ] && grep -q '^serve-2card CARDS=1,2 PORT=$((BP+91)) ' '$D/calls.log' && [ '$(calls build)' = 1 ] && [ '$(calls bake)' = 1 ] && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
+chk "the layout names each copy's render nodes" grep -qxF "copy copy1 1,2 $((BP+91)) $D/dev/dri/renderD130,$D/dev/dri/renderD129" "$D/home/.bline/layout"
 hold "$D/dev/dri/renderD130" "$D/home/.bline:copy1"; inst --yes --port $((BP+90)) --pci 04:00.0,05:00.0
 chk "a card open in one of our own copies is not 'busy' (rerun with the copies up)" bash -c "[ $RC = 0 ] && ! grep -q 'in use by another program' <<<\"\$1\"" _ "$OUT"
 kill "$HP"; BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
@@ -516,11 +529,11 @@ inst --yes --port $((BP+92)) --pci 04:00.0,05:00.0
 chk "another program on another card, no --share-host: stops and points to --share-host" bash -c "[ $RC != 0 ] && grep -q 'other GPU programs run on this machine (pid $H2 (sleep))' <<<\"\$1\" && grep -q 'pass --share-host' <<<\"\$1\"" _ "$OUT"
 inst --yes --port $((BP+92)) --pci 04:00.0,05:00.0 --share-host
 chk "--share-host: warned (what is shared, what can happen), serves on its own cards" bash -c "[ $RC = 0 ] && grep -q -- '--share-host: other GPU programs run on this machine (pid $H2 (sleep))' <<<\"\$1\" && grep -q 'a card or PCIe fault can stop every program' <<<\"\$1\" && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
-chk "--share-host: the single copy starts with XEN_OTHER_SERVER_OK=1, the layout says share_host=1" bash -c "tail -n 1 '$D/calls.log' | grep -q '^serve-2card CARDS=1,2 PORT=$((BP+92)) .* OK=1 ' && grep -qx share_host=1 '$D/home/.bline/layout'"
+chk "--share-host: the single copy starts with XEN_OTHER_SERVER_OK=1, the layout says share_host=1" bash -c "tail -n 1 '$D/calls.log' | grep -q '^serve-2card CARDS=1,2 PORT=$((BP+93)) .* OK=1 ' && grep -qx share_host=1 '$D/home/.bline/layout'"
 CTLB="env BLINE_HOME=$D/home/.bline BLINE_TICK=1 BLINE_STAGGER=0 BLINE_QUICK_DEATH=2 BLINE_STOP_WAIT=3 $RR/scripts/bline-ctl.sh"
 $CTLB stop >/dev/null 2>&1; hold "$D/dev/dri/renderD129"; H3=$HP; $CTLB start >/dev/null 2>&1
 for _ in $(seq 1 10); do grep -q 'copy1 not started' "$D/home/.bline/logs/supervisor.log" 2>/dev/null && break; sleep 0.5; done
-chk "bline-ctl: a copy is not started while another program has its card open (supervisor log names the pid)" bash -c "grep -q 'copy1 not started: its card(s) are open in another program (pid $H3 sleep' '$D/home/.bline/logs/supervisor.log' && ! curl -fsS -m 2 http://127.0.0.1:$((BP+92))/health"
+chk "bline-ctl: a copy is not started while another program has its card open (supervisor log names the pid)" bash -c "grep -q 'copy1 not started: its card(s) are open in another program (pid $H3 sleep' '$D/home/.bline/logs/supervisor.log' && ! curl -fsS -m 2 http://127.0.0.1:$((BP+93))/health"
 $CTLB stop >/dev/null 2>&1; kill "$H2" "$H3" 2>/dev/null
 # a xenithium-server B-Line did not start (a process named xenithium-serve)
 RENDER=1 machine xs 3; mkdir -p "$W/xs-bin"; cp "$(command -v sleep)" "$W/xs-bin/xenithium-serve"; "$W/xs-bin/xenithium-serve" 300 & XS=$!; echo "$XS" >> "$W/holders.pid"; sleep 0.3
@@ -543,11 +556,11 @@ chk "--model-dir twice: the source in one folder, the drafter in the other, no d
 # --pci: the probe looks at the chosen cards only when the PCI order guess holds; else at every card
 machine pm 4; PROBE_LOG=$D/probe.log
 BLINE_PROBE_CMD="PROBE_LOG=$PROBE_LOG; $(declare -f probe_out probe_mask); probe_mask 0000:03:00.0 0000:04:00.0 0000:05:00.0 0000:06:00.0" inst --yes --port $((BP+96)) --pci 06:00.0,04:00.0
-chk "--pci: probe run with ZE_AFFINITY_MASK=1,3 only (the other cards not opened), copy on Level Zero 3,1" bash -c "[ $RC = 0 ] && [ \"\$(cat '$PROBE_LOG')\" = 1,3 ] && grep -q '^serve-2card CARDS=3,1 PORT=$((BP+96)) ' '$D/calls.log' && grep -q 'the other cards were not opened' <<<\"\$1\"" _ "$OUT"
+chk "--pci: probe run with ZE_AFFINITY_MASK=1,3 only (the other cards not opened), copy on Level Zero 3,1" bash -c "[ $RC = 0 ] && [ \"\$(cat '$PROBE_LOG')\" = 1,3 ] && grep -q '^serve-2card CARDS=3,1 PORT=$((BP+97)) ' '$D/calls.log' && grep -q 'the other cards were not opened' <<<\"\$1\"" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 machine pm2 4; PROBE_LOG=$D/probe.log
 BLINE_PROBE_CMD="PROBE_LOG=$PROBE_LOG; $(declare -f probe_out probe_mask); probe_mask 0000:00:02.0 0000:03:00.0 0000:04:00.0 0000:05:00.0 0000:06:00.0" inst --yes --port $((BP+96)) --pci 06:00.0,04:00.0
-chk "--pci with an iGPU first in Level Zero: the masked guess is caught, every card asked, copy on 4,2" bash -c "[ $RC = 0 ] && [ \"\$(paste -sd' ' '$PROBE_LOG')\" = '1,3 all' ] && grep -q '^serve-2card CARDS=4,2 PORT=$((BP+96)) ' '$D/calls.log' && grep -q 'asking about every card' <<<\"\$1\"" _ "$OUT"
+chk "--pci with an iGPU first in Level Zero: the masked guess is caught, every card asked, copy on 4,2" bash -c "[ $RC = 0 ] && [ \"\$(paste -sd' ' '$PROBE_LOG')\" = '1,3 all' ] && grep -q '^serve-2card CARDS=4,2 PORT=$((BP+97)) ' '$D/calls.log' && grep -q 'asking about every card' <<<\"\$1\"" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 # a oneAPI in a conda environment (bin/icpx, lib/libdnnl.so, no oneDNN headers): XEN_ONEAPI finds it, XEN_DNNL_ROOT the headers
 machine cond 1; mkdir -p "$D/conda/bin" "$D/conda/lib" "$D/dnnl/lib" "$D/dnnl/include/oneapi/dnnl"
@@ -566,7 +579,7 @@ kill -9 "$TP" 2>/dev/null; wait "$TP" 2>/dev/null
 # BLINE_RETRY_MIN: a copy that ran a while and died is started again only after that many seconds
 CTLR="env BLINE_HOME=$D/home/.bline BLINE_TICK=1 BLINE_STAGGER=0 BLINE_QUICK_DEATH=2 BLINE_RETRY_MIN=4 BLINE_STOP_WAIT=3 $RR/scripts/bline-ctl.sh"
 rm -f "$D/home/.bline/logs/supervisor.log"; $CTLR start >/dev/null 2>&1
-for _ in $(seq 1 20); do curl -fsS -m 2 http://127.0.0.1:$((BP+99))/health >/dev/null 2>&1 && break; sleep 0.5; done; sleep 3
+for _ in $(seq 1 20); do curl -fsS -m 2 http://127.0.0.1:$((BP+100))/health >/dev/null 2>&1 && break; sleep 0.5; done; sleep 3
 pid=$(cat "$D/home/.bline/run/copy1.pid"); kill -9 -- "-$pid" 2>/dev/null || kill -9 "$pid"; t0=$(date +%s)
 for _ in $(seq 1 30); do [ "$(grep -c 'started copy1' "$D/home/.bline/logs/supervisor.log")" = 2 ] && break; sleep 0.5; done; t1=$(date +%s)
 chk "BLINE_RETRY_MIN=4: a copy that died after running is started again only after 4 s, and says why" bash -c "grep -q 'copy1 is down (next try in 4s: BLINE_RETRY_MIN' '$D/home/.bline/logs/supervisor.log' && [ $((t1 - t0)) -ge 3 ] && [ \$(grep -c 'started copy1' '$D/home/.bline/logs/supervisor.log') = 2 ]"
@@ -595,7 +608,7 @@ chk "--share-host, probe without PCI addresses: stops before serving" bash -c "[
 # a probe that ignores ZE_AFFINITY_MASK (prints every card): the masked check must not pass by chance
 machine pig 4; PROBE_LOG=$D/probe.log
 BLINE_PROBE_CMD="PROBE_LOG=$PROBE_LOG; $(declare -f probe_out); echo \${ZE_AFFINITY_MASK:-all} >> $PROBE_LOG; probe_out 0000:05:00.0 0000:06:00.0 0000:03:00.0 0000:04:00.0" inst --yes --port $((BP+102)) --pci 05:00.0,06:00.0
-chk "--pci, probe that ignores the mask: not taken as checked, every card asked, copy on Level Zero 0,1" bash -c "[ $RC = 0 ] && [ \"\$(paste -sd' ' '$PROBE_LOG')\" = '2,3 all' ] && grep -q '^serve-2card CARDS=0,1 PORT=$((BP+102)) ' '$D/calls.log'" _ "$OUT"
+chk "--pci, probe that ignores the mask: not taken as checked, every card asked, copy on Level Zero 0,1" bash -c "[ $RC = 0 ] && [ \"\$(paste -sd' ' '$PROBE_LOG')\" = '2,3 all' ] && grep -q '^serve-2card CARDS=0,1 PORT=$((BP+103)) ' '$D/calls.log'" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 # --share-host needs each card's render node (the only guard of B-Line's cards beside other programs)
 machine nrn 2; inst --dry-run --port $BP --share-host
@@ -728,7 +741,7 @@ chk "--bits 4 run: bakes into -w4 without BITS=8" bash -c "[ $RC = 0 ] && grep -
 machine b8one 1; inst --dry-run --bits 8 --port $BP
 chk "--bits 8 on 1 card (dry-run): plans one 1-card copy, warns with the measured speeds (152 / 186, 171 for 16 users), writes nothing" bash -c "[ $RC = 0 ] && grep -q 'copy1: card(s) 0 ' <<<\"\$1\" && ! grep -q 'copy2' <<<\"\$1\" && grep -q 'about 152 tok/s for one user' <<<\"\$1\" && grep -q '171 for 16 users' <<<\"\$1\" && [ -z \"\$(find '$D/home' '$D/build' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
 inst --yes --bits 8 --port $((BP+136))
-chk "--bits 8 on 1 card (real run): serve-1card with XEN_W8_ONE_CARD=1 on the w8 model, the smoke test and summary use qwen4-35b-a3b-w8" bash -c "[ $RC = 0 ] && grep -q '^serve-1card CARD=0 PORT=$((BP+136)) .* MODEL=$D/home/models/qwen4-35b-a3b-w8 .*W8ONE=1 ' '$D/calls.log' && ! grep -q '^serve-2card' '$D/calls.log' && grep -q 'smoke test: the model answered: \"hello from 1c-0-' <<<\"\$1\" && grep -q 'model name: qwen4-35b-a3b-w8;' <<<\"\$1\" && grep -q 'models/qwen4-35b-a3b-w8.env' '$D/home/.bline/added.list'" _ "$OUT"
+chk "--bits 8 on 1 card (real run): serve-1card with XEN_W8_ONE_CARD=1 on the w8 model, the smoke test and summary use qwen4-35b-a3b-w8" bash -c "[ $RC = 0 ] && grep -q '^serve-1card CARD=0 PORT=$((BP+137)) .* MODEL=$D/home/models/qwen4-35b-a3b-w8 .*W8ONE=1 ' '$D/calls.log' && ! grep -q '^serve-2card' '$D/calls.log' && grep -q 'smoke test: the model answered: \"hello from 1c-0-' <<<\"\$1\" && grep -q 'model name: qwen4-35b-a3b-w8;' <<<\"\$1\" && grep -q 'models/qwen4-35b-a3b-w8.env' '$D/home/.bline/added.list'" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 machine b8c1 2; inst --dry-run --bits 8 --cards 1 --port $BP
 chk "--bits 8 --cards 1 on a 2-card machine: one 1-card copy" bash -c "[ $RC = 0 ] && grep -q 'copy1: card(s) 0 ' <<<\"\$1\" && grep -q 'serve-1card.sh' <<<\"\$1\"" _ "$OUT"
@@ -758,7 +771,7 @@ machine b8ram6 3 79; inst --dry-run --bits 8 --port $BP
 chk "--bits 8 on 3 cards with 79 GiB RAM: the 2-card copy fits, the 1-card copy (needs 51 more) does not: said plainly" bash -c "[ $RC = 0 ] && grep -q 'copy1: card(s) 0,1' <<<\"\$1\" && ! grep -q 'copy2' <<<\"\$1\" && grep -q 'RAM allows only 1 of 2 copies' <<<\"\$1\"" _ "$OUT"
 # --bits 8 with a placeholder BAKED8_REV (BREV8 unset in these tests) falls back to from-source with BITS=8
 machine b8fb 2; inst --yes --bits 8 --port $((BP+132))
-chk "--bits 8 with placeholder BAKED8_REV: plain message, falls back to from-source with BITS=8, serves -w8" bash -c "[ $RC = 0 ] && grep -q 'pre-baked model download is not available in this version yet' <<<\"\$1\" && grep -q 'hf download Qwen/Qwen4-35B-A3B --revision 849378c8db0d4537b7c6731738147378729d8920' '$D/calls.log' && ! grep -q 'B-Line-int8' '$D/calls.log' && grep -q '^bake BITS=8 SRC=$D/home/models-src/Qwen4-35B-A3B OUT=$D/home/models/qwen4-35b-a3b-w8 BUILD=$D/build$' '$D/calls.log' && grep -q '^serve-2card CARDS=0,1 PORT=$((BP+132)) .* MODEL=$D/home/models/qwen4-35b-a3b-w8 ' '$D/calls.log' && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
+chk "--bits 8 with placeholder BAKED8_REV: plain message, falls back to from-source with BITS=8, serves -w8" bash -c "[ $RC = 0 ] && grep -q 'pre-baked model download is not available in this version yet' <<<\"\$1\" && grep -q 'hf download Qwen/Qwen4-35B-A3B --revision 849378c8db0d4537b7c6731738147378729d8920' '$D/calls.log' && ! grep -q 'B-Line-int8' '$D/calls.log' && grep -q '^bake BITS=8 SRC=$D/home/models-src/Qwen4-35B-A3B OUT=$D/home/models/qwen4-35b-a3b-w8 BUILD=$D/build$' '$D/calls.log' && grep -q '^serve-2card CARDS=0,1 PORT=$((BP+133)) .* MODEL=$D/home/models/qwen4-35b-a3b-w8 ' '$D/calls.log' && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
 chk "--bits 8: the smoke test and the summary use the -w8 preset's served name (qwen4-35b-a3b-w8)" bash -c "grep -q 'smoke test: the model answered: \"hello from 2c-0,1-' <<<\"\$1\" && grep -q 'model name: qwen4-35b-a3b-w8;' <<<\"\$1\" && grep -q 'models/qwen4-35b-a3b-w8.env' '$D/home/.bline/added.list'" _ "$OUT"
 inst --yes --bits 8 --port $((BP+132))
 chk "--bits 8 rerun: idempotent (no second download or bake, server kept running)" bash -c "[ $RC = 0 ] && [ '$(calls bake)' = 1 ] && [ \$(grep -c '^hf ' '$D/calls.log') = 2 ] && grep -q 'already serving with this layout' <<<\"\$1\"" _ "$OUT"
@@ -810,17 +823,17 @@ chk "1x B60 dry-run: exit 0, accepted as Arc Pro B60 (24 GB), writes nothing" ba
 chk "1x B60 dry-run: plain note (smaller KV pool, fewer hot experts) and measured speeds (201 / 273 / 332)" bash -c "grep -q 'smaller KV pool' <<<\"\$1\" && grep -q 'fewer hot experts' <<<\"\$1\" && grep -q '1x B60 201 tok/s' <<<\"\$1\" && grep -q '2x B60 332 tok/s' <<<\"\$1\" && grep -q '1 user 201 tok/s; 16 users together 273 tok/s' <<<\"\$1\" && grep -q 'serve-1card.sh --api-key-file KEY' <<<\"\$1\"" _ "$OUT"
 chk "1x B60 dry-run: warns and names the 24 GB preset" bash -c "grep -q 'Arc Pro B60 (24 GB) found' <<<\"\$1\" && grep -q 'XEN_CONTEXT=131072, XEN_SLOTS=4, XEN_KV_POOL_TOKENS=262144, XEN_RESERVE=1.6, XEN_VISION=0' <<<\"\$1\"" _ "$OUT"
 inst --yes --port $((BP+130))
-chk "1x B60 real run: serves with serve-1card CARD=0, smoke test ok" bash -c "[ $RC = 0 ] && grep -q '^serve-1card CARD=0 PORT=$((BP+130)) ' '$D/calls.log' && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
+chk "1x B60 real run: serves with serve-1card CARD=0, smoke test ok" bash -c "[ $RC = 0 ] && grep -q '^serve-1card CARD=0 PORT=$((BP+131)) ' '$D/calls.log' && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
 chk "1x B60 real run: copies.env holds the 24 GB preset" bash -c "grep -qx 'XEN_CONTEXT=131072' '$D/home/.bline/copies.env' && grep -qx 'XEN_SLOTS=4' '$D/home/.bline/copies.env' && grep -qx 'XEN_KV_POOL_TOKENS=262144' '$D/home/.bline/copies.env' && grep -qx 'XEN_RESERVE=1.6' '$D/home/.bline/copies.env' && grep -qx 'XEN_VISION=0' '$D/home/.bline/copies.env'"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 
 CARD_DEV_ID=0xe211 machine b60_2 2
 inst --dry-run --port $BP
-chk "2x B60 dry-run: exit 0, one 2-card copy, measured speed (332), writes nothing" bash -c "[ $RC = 0 ] && grep -q 'cards: 2 found' <<<\"\$1\" && grep -q 'copy1: card(s) 0,1  port $BP' <<<\"\$1\" && grep -q 'serve-2card.sh --api-key-file KEY' <<<\"\$1\" && grep -q '1 user 332 tok/s' <<<\"\$1\" && [ -z \"\$(find '$D/home' '$D/build' '$RR/models' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
+chk "2x B60 dry-run: exit 0, one 2-card copy behind single-port UI, measured speed (332), writes nothing" bash -c "[ $RC = 0 ] && grep -q 'cards: 2 found' <<<\"\$1\" && grep -q 'copy1: card(s) 0,1  port $((BP+1))' <<<\"\$1\" && grep -q 'web ui + api: port $BP' <<<\"\$1\" && grep -q 'serve-2card.sh --api-key-file KEY' <<<\"\$1\" && grep -q '1 user 332 tok/s' <<<\"\$1\" && [ -z \"\$(find '$D/home' '$D/build' '$RR/models' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
 inst --dry-run --port $BP --copies-of 1
 chk "2x B60 --copies-of 1 dry-run: two 1-card copies behind router" bash -c "[ $RC = 0 ] && grep -q 'copy1: card(s) 0  port $((BP+1))' <<<\"\$1\" && grep -q 'copy2: card(s) 1  port $((BP+2))' <<<\"\$1\" && grep -q 'router: port $BP' <<<\"\$1\"" _ "$OUT"
 inst --yes --port $((BP+132))
-chk "2x B60 real run: serves with serve-2card CARDS=0,1, smoke test ok" bash -c "[ $RC = 0 ] && grep -q '^serve-2card CARDS=0,1 PORT=$((BP+132)) ' '$D/calls.log' && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
+chk "2x B60 real run: serves with serve-2card CARDS=0,1, smoke test ok" bash -c "[ $RC = 0 ] && grep -q '^serve-2card CARDS=0,1 PORT=$((BP+133)) ' '$D/calls.log' && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 
 CARD_DEV_ID=0xe222 machine b65_1 1
@@ -965,7 +978,7 @@ QDREV=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 PCI_RCS=00,00,00,00 SHARED_SW=1 machine q38_e2e 4 256
 echo "USER_Q38=1" > "$RR/models/qwen38-w4a16-intel.env"
 Q38REV=$QREV Q38DREV=$QDREV inst --model qwen38 --yes --port $((BP+150))
-chk "qwen38 e2e 4-card real run: exit 0, downloads at pinned rev, no bake, serves on 4 cards" bash -c "[ $RC = 0 ] && grep -q 'hf download Intel/Qwen3.8-Flash-Next-W4A16-AutoRound --revision $QREV --local-dir $D/home/models/qwen38-w4a16-intel.part' '$D/calls.log' && grep -q 'hf download incoai/Qwen3.8-Flash-Next-DFlash2 --revision $QDREV --local-dir $D/home/models/qwen38-flash-next-dflash2' '$D/calls.log' && [ '$(calls bake)' = 0 ] && grep -q '^serve-qwen38 CARDS=0,1,2,3 P2P=peer SLOTS=64 .* PORT=$((BP+150)) .* MODEL=$D/home/models/qwen38-w4a16-intel DRAFTER=$D/home/models/qwen38-flash-next-dflash2 ' '$D/calls.log'" _ "$OUT"
+chk "qwen38 e2e 4-card real run: exit 0, downloads at pinned rev, no bake, serves on 4 cards" bash -c "[ $RC = 0 ] && grep -q 'hf download Intel/Qwen3.8-Flash-Next-W4A16-AutoRound --revision $QREV --local-dir $D/home/models/qwen38-w4a16-intel.part' '$D/calls.log' && grep -q 'hf download incoai/Qwen3.8-Flash-Next-DFlash2 --revision $QDREV --local-dir $D/home/models/qwen38-flash-next-dflash2' '$D/calls.log' && [ '$(calls bake)' = 0 ] && grep -q '^serve-qwen38 CARDS=0,1,2,3 P2P=peer SLOTS=64 .* PORT=$((BP+151)) .* MODEL=$D/home/models/qwen38-w4a16-intel DRAFTER=$D/home/models/qwen38-flash-next-dflash2 ' '$D/calls.log'" _ "$OUT"
 chk "qwen38 e2e: .part renamed, .cache cleaned, smoke test + 401 pass, served name qwen38-flash-next-w4a16-intel" bash -c "[ -f '$D/home/models/qwen38-w4a16-intel/config.json' ] && [ ! -e '$D/home/models/qwen38-w4a16-intel.part' ] && [ ! -e '$D/home/models/qwen38-w4a16-intel/.cache' ] && grep -q 'smoke test: the model answered: \"hello from q38-0,1,2,3-' <<<\"\$1\" && grep -q 'no key -> refused (401)' <<<\"\$1\" && grep -q 'model name: qwen38-flash-next-w4a16-intel;' <<<\"\$1\"" _ "$OUT"
 chk "qwen38 e2e: layout records model_kind=qwen38, p2p_mode=peer, slots=64, and user models/qwen38-w4a16-intel.env backed up" bash -c "grep -qx 'model_kind=qwen38' '$D/home/.bline/layout' && grep -qx 'p2p_mode=peer' '$D/home/.bline/layout' && grep -qx 'slots=64' '$D/home/.bline/layout' && grep -qx 'USER_Q38=1' '$RR/models/qwen38-w4a16-intel.env.before-bline'"
 n0=$(calls serve-qwen38)
@@ -1002,11 +1015,11 @@ inst --dry-run --port $BP
 chk "1x B580 without --small-cards: not used, says how to turn it on, stops (no supported card)" bash -c "[ $RC != 0 ] && grep -q 'Arc B580 (12 GB)' <<<\"\$1\" && grep -q -- '--small-cards' <<<\"\$1\" && grep -q 'no Arc Pro B70 / B65 / B60 card found' <<<\"\$1\"" _ "$OUT"
 inst --dry-run --small-cards --port $BP
 chk "1x B580 --small-cards dry-run: accepted as Arc B580 (12 GB), experimental warning, 12 GB preset, no files written" bash -c "[ $RC = 0 ] && grep -q 'cards: 1 found' <<<\"\$1\" && grep -q 'Arc B580 (12 GB)' <<<\"\$1\" && grep -q 'EXPERIMENTAL' <<<\"\$1\" && grep -q 'the 12 GB preset' <<<\"\$1\" && grep -q 'not measured on a native 12 GB card' <<<\"\$1\" && [ -z \"\$(find '$D/home' '$D/build' '$RR/models' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
-chk "1x B580 --small-cards dry-run: the plan runs serve-smallcard.sh with SMALL=12, not serve-1card.sh" bash -c "grep -q 'SMALL=12 PORT=$BP .*serve-smallcard.sh --api-key-file KEY' <<<\"\$1\" && ! grep -q 'serve-1card.sh' <<<\"\$1\"" _ "$OUT"
+chk "1x B580 --small-cards dry-run: the plan runs serve-smallcard.sh with SMALL=12, not serve-1card.sh" bash -c "grep -q 'SMALL=12 PORT=$((BP+1)) .*serve-smallcard.sh --api-key-file KEY' <<<\"\$1\" && ! grep -q 'serve-1card.sh' <<<\"\$1\"" _ "$OUT"
 inst --dry-run --small-cards --bits 8 --port $BP
 chk "--small-cards --bits 8: refused plainly" bash -c "[ $RC != 0 ] && grep -q '4-bit model only' <<<\"\$1\"" _ "$OUT"
 inst --yes --small-cards --port $((BP+140))
-chk "1x B580 --small-cards real run: serves with serve-smallcard SMALL=12 CARD=0, smoke test ok" bash -c "[ $RC = 0 ] && grep -q '^serve-smallcard CARD=0 SMALL=12 PORT=$((BP+140)) ' '$D/calls.log' && ! grep -q '^serve-1card' '$D/calls.log' && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
+chk "1x B580 --small-cards real run: serves with serve-smallcard SMALL=12 CARD=0, smoke test ok" bash -c "[ $RC = 0 ] && grep -q '^serve-smallcard CARD=0 SMALL=12 PORT=$((BP+141)) ' '$D/calls.log' && ! grep -q '^serve-1card' '$D/calls.log' && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
 chk "1x B580 real run: the layout names the class; the 24 GB copies.env preset is not written" bash -c "grep -qx 'smallcard=12' '$D/home/.bline/layout' && ! grep -q 'XEN_RESERVE=1.6' '$D/home/.bline/copies.env'"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 CARD_DEV_ID=0xe212 machine sc16 2

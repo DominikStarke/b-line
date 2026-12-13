@@ -5140,6 +5140,10 @@ void test_server(const std::string &tokdir) {
       const json::Value *ims = arch ? arch->get_array("input_modalities") : nullptr;
       expect(ims && ims->arr.size() == 1 && ims->arr[0].str == "text",
              "server: /v1/models declares text-only input without the media hook (image and video parts are refused there)");
+      const json::Value *effs = e.get_array("reasoning_efforts");
+      expect(effs && effs->arr.size() == 4 && effs->arr[0].str == "off" && effs->arr[1].str == "low" && effs->arr[2].str == "medium" &&
+                 effs->arr[3].str == "xhigh" && e.get_string("default_reasoning_effort") && *e.get_string("default_reasoning_effort") == "xhigh",
+             "server: /v1/models declares Qwen3.8 reasoning_efforts (off, low, medium, xhigh) and default xhigh");
       const json::Value *tp = e.get("tensor_parallel"), *devs = e.get_array("devices");
       expect(tp && tp->num == 2 && devs && devs->arr.size() == 2 && devs->arr[0].get_string("name") && *devs->arr[0].get_string("name") == "Card A" &&
                  devs->arr[0].get("memory_bytes") && devs->arr[0].get("memory_bytes")->num == 1073741824.0 && devs->arr[0].get_string("pci") &&
@@ -5193,6 +5197,34 @@ void test_server(const std::string &tokdir) {
       const json::Value *mims = march ? march->get_array("input_modalities") : nullptr;
       expect(mims && mims->arr.size() == 2 && mims->arr[0].str == "text" && mims->arr[1].str == "image",
              "server: /v1/models declares text and image, not video, when the hook has no ffmpeg (video parts are refused there)");
+    }
+    {
+      std::string q4dir = __FILE__;
+      q4dir = q4dir.substr(0, q4dir.find_last_of('/')) + "/data/qwen4";
+      auto chat_q4 = text::open_chat_format("qwen38", q4dir, "builtin", nullptr);
+      core::StubEngine stub_q4(sc);
+      Running rq4;
+      start_server(rq4, stub_q4, tok, chat_q4.get(), 0, {}, 2, nullptr, 0, nullptr);
+      json::Value mq4;
+      json::parse(xenithium::http::request("GET", rq4.base + "/v1/models", "", 10).body, mq4);
+      const json::Value *dq4 = mq4.get_array("data");
+      const json::Value *eq4 = (dq4 && dq4->arr.size() == 1) ? dq4->arr[0].get_array("reasoning_efforts") : nullptr;
+      expect(eq4 && eq4->arr.size() == 4 && eq4->arr[0].str == "off" && eq4->arr[1].str == "low" && eq4->arr[2].str == "high" &&
+                 eq4->arr[3].str == "xhigh" && dq4->arr[0].get_string("default_reasoning_effort") &&
+                 *dq4->arr[0].get_string("default_reasoning_effort") == "high",
+             "server: /v1/models declares Qwen4 reasoning_efforts (off, low, high, xhigh) and default high");
+    }
+    {
+      auto chat_nb = text::open_chat_format("llama");
+      core::StubEngine stub_nb(sc);
+      Running rnb;
+      start_server(rnb, stub_nb, tok, chat_nb.get(), 0, {}, 2, nullptr, 0, nullptr);
+      json::Value mnb;
+      json::parse(xenithium::http::request("GET", rnb.base + "/v1/models", "", 10).body, mnb);
+      const json::Value *dnb = mnb.get_array("data");
+      const json::Value *enb = (dnb && dnb->arr.size() == 1) ? dnb->arr[0].get_array("reasoning_efforts") : nullptr;
+      expect(enb && enb->arr.empty() && !dnb->arr[0].get_string("default_reasoning_effort"),
+             "server: /v1/models declares empty reasoning_efforts for templates without effort tiers");
     }
     {
       // The merged 400 when both decoders refuse: the native decoder's "PNG and JPEG are accepted" would understate
