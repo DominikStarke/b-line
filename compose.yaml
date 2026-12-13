@@ -1,9 +1,13 @@
 # Xenithium with Docker Compose, safe defaults (README.md, "Run with Docker Compose"):
 #
-#   scripts/docker.sh build                     # the image (first build ~6 min on 32 cores); same as `docker compose build`
+#   scripts/docker.sh pull                      # the prebuilt image ghcr.io/nxtlvlyt/b-line:v1.0.0 (no local compile;
+#                                               # XEN_IMAGE overrides the image name)
 #   scripts/docker.sh up -d server              # the OpenAI-compatible server, settings from ./server.env
+#   scripts/docker.sh --profile ui up -d        # the server + the Web UI on 127.0.0.1:8001 (XEN_UI_PORT moves it)
 #   scripts/docker.sh logs -f server            # load progress; "serving on http://..." when ready
 #   scripts/docker.sh down                      # stop it (releases the cards)
+#   scripts/docker.sh build                     # opt-in: build the image here instead of pulling it (first build
+#                                               # ~6 min on 32 cores); same as `docker compose build`
 #   scripts/docker.sh run --rm tools xenithium-inspect ~/models/flint-int4    # any tool / script in the image
 #
 # What the container gets, and what it does NOT get (GitHub issue #9, item 4):
@@ -14,11 +18,16 @@
 #   "Authorization: Bearer <contents of ./api-key>");
 # - NOT the docker socket, NOT the host's process table, NOT the host's network, NOT your home folder.
 # The launcher TUI (it stops servers started natively) needs those; it lives in compose.dev.yaml, development only.
+# The optional `ui` service (profiles: ["ui"]) is the Web UI + API proxy in front of the server: one browser port,
+# published on this machine's loopback only, same hardening as the server (cap_drop ALL, no-new-privileges, your
+# user, the API key read-only). Start it with: scripts/docker.sh --profile ui up -d   (docs/docker.md).
 # Variables (set by scripts/docker.sh; plain `docker compose` takes them from the shell or ./.env): XEN_UID, XEN_GID,
-# XEN_RENDER_GID, XEN_VIDEO_GID, XEN_PORT, XEN_SETTINGS, XEN_API_KEY_FILE.
+# XEN_RENDER_GID, XEN_VIDEO_GID, XEN_PORT, XEN_UI_PORT, XEN_IMAGE, XEN_SETTINGS, XEN_API_KEY_FILE.
 
 x-xenithium: &xenithium
-  image: xenithium:beta
+  # the prebuilt image by default (scripts/docker.sh pull fetches it; XEN_IMAGE overrides the name); the build:
+  # block stays for the opt-in local build (scripts/docker.sh build)
+  image: ${XEN_IMAGE:-ghcr.io/nxtlvlyt/b-line:v1.0.0}
   build:
     context: .
     dockerfile: docker/Dockerfile
@@ -79,3 +88,16 @@ services:
     command: ["bash"]
     stdin_open: true
     tty: true
+
+  ui:
+    <<: *xenithium
+    profiles: ["ui"]
+    # the Web UI + API proxy (scripts/bline-ui.py) in front of the server: it serves /ui and proxies /v1 to the
+    # server over the compose network, reading the same API key read-only; the port is published on loopback only
+    command: ["python3", "-I", "scripts/bline-ui.py", "--listen", "0.0.0.0:${XEN_UI_PORT:-8001}",
+              "--backend", "http://server:${XEN_PORT:-8000}", "--key-file", "/run/xen/api-key",
+              "--api-base", "http://127.0.0.1:${XEN_PORT:-8000}/v1"]
+    depends_on:
+      - server
+    ports:
+      - "127.0.0.1:${XEN_UI_PORT:-8001}:${XEN_UI_PORT:-8001}"

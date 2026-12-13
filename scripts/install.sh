@@ -1327,6 +1327,7 @@ fi
 if [ -e "$ZE_LOADER_DIR/lib/libze_loader.so.1" ]; then skip "Level Zero loader in $ZE_LOADER_DIR"
 elif sys_has_lib libze_loader.so.1 && sys_has_hdr level_zero/ze_api.h; then
   skip "Level Zero loader: the system one (libze1 + libze-dev) is installed. We measured with 1.34.0; a different version is untested."
+elif [ $USE_PREBUILT = 1 ] && sys_has_lib libze_loader.so.1; then skip "Level Zero loader: runtime library (libze_loader.so.1) is installed"
 elif [ $USE_PREBUILT = 1 ] && [ -n "$missing" ]; then
   hard "the Level Zero loader (libze_loader.so.1) is not installed and the compile tools that would build it are missing:$missing. The pinned prebuilt engine needs that loader at run time: install the runtime package (sudo apt install libze1) or the compile tools, then run again."
 else

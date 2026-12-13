@@ -25,6 +25,21 @@ longer pauses every user. Everything else is opt-in or only for new setups: WSL2
 `XEN_WSL=1`), the installer installs what it installed before unless you pick another row, and the new presets are used
 only by name.
 
+- **Prebuilt Docker image and release CI (`docs/docker.md`)**: `compose.yaml` uses the prebuilt image
+  `ghcr.io/nxtlvlyt/b-line:v1.0.0` by default (`XEN_IMAGE` overrides the name); `scripts/docker.sh pull` fetches it
+  with no local compile, and `scripts/docker.sh --profile ui up -d` adds the Web UI (`ui` profile service: one
+  loopback-only port, the same hardening as the server, the API key read-only). `build` stays opt-in.
+  `docker/Dockerfile` ships `LICENSE` and `NOTICE` and the OCI labels in the runtime stage (`org.xenithium=1` kept) and
+  runs every host test as a hard gate. The release CI (`.github/workflows/release-artifacts.yml`, on `v*` tags and
+  manual runs) packs the bmg (`e223,e222,e211`) and b60 (`e211`) engine tarballs, checks `SHA256SUMS` and the
+  manifests, builds the runtime image and pushes `ghcr.io/nxtlvlyt/b-line:<tag>` (and `:latest` on
+  non-prerelease tags) with the runner's own `GITHUB_TOKEN` - nothing is stored in the repository, and nothing is
+  published from this branch. Tests: `tests/install/test-docker.py`. `docs/wsl.md` now starts from the pull route.
+- **Installer: runtime-only Level Zero hosts** (`scripts/install.sh`, step 2): a host that has the `libze1` runtime
+  (`libze_loader.so.1`) but no `libze-dev` headers is no longer forced to compile the loader when the pinned prebuilt
+  engine fits this host; the installer skips it and says the runtime library is installed. Hosts without the prebuilt
+  path build the loader from source exactly as before.
+
 - **Engine, opt-in: 17 to 32 slots on one or two cards (`XEN_SLOTS_WIDE=1`, off by default).** More total throughput with
   many users, slower per user above 16 streams because drafting turns off. Needs `XEN_STEP_ROWS=32`; refused with a 16-row step,
   and above 32. Measured (12 Dec, Arc Pro B70, rc9 against the flag): 2 cards 1,178 to 1,248 tok/s in all at 32 users (+5.9 %), 1

@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 # `docker compose` for this project (compose.yaml) with the host's ids and folders filled in:
-#   scripts/docker.sh build | up -d server | logs -f server | down | run --rm tools CMD ...
+#   scripts/docker.sh pull | up -d server | logs -f server | down | run --rm tools CMD ...
+#   scripts/docker.sh --profile ui up -d        # the server + the Web UI (127.0.0.1:8001 by default; XEN_UI_PORT moves it)
+# compose.yaml runs the prebuilt image ghcr.io/nxtlvlyt/b-line:v1.0.0 by default: `pull` fetches it (no local
+# compile), XEN_IMAGE overrides the image name (any tag or registry), and `build` stays opt-in: it compiles the
+# image here (first build ~6 min on 32 cores). Every argument goes to `docker compose` unchanged.
 # Sets XEN_UID / XEN_GID (you), XEN_RENDER_GID / XEN_VIDEO_GID (the groups of /dev/dri/renderD*), makes ./api-key once
 # (random, mode 600, never printed; the server in the container requires it), and mounts the folders of XEN_MODELS_DIR,
 # XEN_MODEL and XEN_DRAFTER_MODEL (from the settings file and the model's settings file) read-only at the same path.
-# compose.yaml (the default) has no docker socket, no host pid/network and no $HOME mount (issue #9 item 4).
+# compose.yaml (the default) has no docker socket, no host pid/network and no $HOME mount (issue #9 item 4); its
+# optional `ui` service (profiles: ["ui"]) publishes the Web UI on 127.0.0.1 only (docs/docker.md).
 # XEN_COMPOSE_DEV=1 uses compose.dev.yaml instead: DEVELOPMENT ONLY, it has all four (see its warning). A variable already set in the shell
 # wins. Settings file: XEN_SETTINGS (a path inside the container, /work/... = this folder) or ./server.env.
 # Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
