@@ -44,6 +44,8 @@ serve::Options resolve(serve::Options o, std::string_view arch_id) {
   o.kv_vrot = o.kv_vrot || v4h;
   if (o.kv == "int8-v4" && (llama || flint))  // the 4-bit V cache: qwen38's QSA kernels + the 27B's
     throw serve::OptionError("--kv int8-v4: K int8 + V int4 is built for qwen38's and the dense 27B's attention; arch " + std::string(arch_id) + " takes int8|bf16");
+  if (o.moe_topk != 0 || (!o.moe_topk_norm.empty() && o.moe_topk_norm != "none"))
+    throw serve::OptionError("--moe-topk / --moe-topk-norm: the test-time top-k override is built for qwen38's MoE; arch " + std::string(arch_id) + " does not take it");
   if (o.kv_split != "heads")  // qwen38's QSA kernels on four cards
     throw serve::OptionError("--kv-split tokens: the KV split by tokens is built for qwen38 on four cards; arch " + std::string(arch_id) + " takes heads");
   const bool kv8 = o.kv != "bf16";  // int8 K codes (int8 or int8-v4)

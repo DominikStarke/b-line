@@ -19,6 +19,7 @@ kernels::MoeBlobLayout moe_blob_layout(const ExpertLayout &lay) {
 MoeSet MoeSet::from(const load::DenseStore &dense, const Config &cfg, int cards, bool tp) {
   MoeSet m;
   m.shape = kernels::MoeShape{cfg.hidden, cfg.moe_inter, cfg.experts, cfg.topk, cfg.shared_inter, cards, 0};
+  m.shape.norm_k = cfg.norm_k;  // token_alpha (opt-in); 0 = the stock route
   m.shape.tp = tp;
   m.shape.wfmt = moe_wfmt(cfg);  // the blob the gate_up / down bodies read
   const auto blob = tp ? expert_tp_layout(cfg, cards, nullptr) : moe_blob_layout(ExpertLayout::of(cfg));

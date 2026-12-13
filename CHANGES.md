@@ -50,6 +50,34 @@ variables.
 
 - The opt-in `XEN_MAX_OUTPUT_TOKENS` / `--max-output-tokens` setting caps generated tokens, including reasoning, for Chat Completions, Responses and Completions. The launcher exposes it as **Max output**. `0` disables the cap. (PR #19, TanWeiXuan)
 - Docker: `docker/Dockerfile` exposes the `XEN_DEPS_DEBS` build-arg in `deps` and `runtime` for pre-fetched locked PPA `.deb` files (covers only the locked PPA `.deb` files; the Ubuntu and Intel apt packages still need network access or a local apt mirror, and `--volume` is Podman-only). (PR #24, nilo85)
+## Unreleased: rows by the drafts' confidence at 9-16 streams, logit(q) bins (both opt-in, environment only)
+
+Off unless set; with both unset the engine behaves as rc10 (same decisions, same tokens). Answers are the same either
+way: the target sampler still decides every token, only how many guesses each stream checks per step changes.
+
+- **`XEN_CONF_ROWS_WIDE=1`** (with `--conf-rows` on, DFlash drafter alone, `--step-rows 32`): at 9-16 streams every
+  stream drafts 3 and the step's 32 rows go to the guesses most likely accepted, as k streams on 3 or 4 rows and the rest
+  on 1 or 2 (today: 1 guess each from 11 streams). The layouts are fixed per stream count (`core/conf_rows.hpp`
+  `wide_layouts`: today's n x 2 and {3, 4} / {1, 2} rows with k near the budget; 7-13 per count (90 in all), step graphs recorded at
+  warm-up after the default ones, only recorded layouts are taken). The pick is the existing one (most expected tokens
+  per ms of the update, `conf::pick`); `XEN_CONF_EXTRA_MS` (default 0.5) is the estimate of the second drafter pass these
+  steps run. Replay: +4 to +10 % tokens per second at 9-16 streams; unmeasured on cards.
+- **`XEN_CONF_LOGIT_BINS=1`**: the per-position acceptance table is binned on logit(q) (16 bins over [-4, 9]) instead
+  of q (10 bins). Also applies to the 7-8 stream layouts.
+- Host tests: new gate `conf-rows-host` (bins vs the simulator's table, layout tables and 80 picks vs the simulator,
+  row-budget invariants, the default path against the old loop on 4,000 random cases) and `test-server` cases at 16 slots
+  (off / wide / wide + logit bins == each request alone, token for token).
+
+## Unreleased (c587): opt-in test-time MoE top-k with per-token norm calibration (qwen38)
+
+Off by default; unset, the route and every output are as before. `XEN_MOE_TOPK` / `--moe-topk N` (1..16) runs the router
+with N routed experts per token instead of the checkpoint's, and `XEN_MOE_TOPK_NORM` / `--moe-topk-norm token_alpha`
+rescales the renormalised weights per token by `sum(p of the top-r) / sum(p of the top-k_train)` (Ebing and Glavas,
+arXiv 2612.13386, Eq. 4; reported on Qwen4-35B-A3B in sgl-project/sglang#57122). `k_train` comes from the checkpoint. Works in
+decode, prompt reading, the drafter verify steps and on one and two cards. See `docs/server-env.md`. Host tests:
+`moe-topk-host` (the routing math against a full-softmax double-precision Eq. 4 reference on random logits, the lane
+algorithm, default-path bit identity, bounds and refusals) and `moe-topk-env-host` (flags and environment). The GPU gate
+`test-moe` runs the route and prompt path at 4 / 12 / 16 experts with and without calibration. No card result yet.
 
 ## 1.0 candidate (rc11) (Dec 2026, Eastern, unreleased): no more pauses while the spill index is written, Windows 11 + WSL2 mode, a model table with measured speeds in the installer, Benchmark and Metrics tabs in the web page, a 24 GB card preset, the optional DBlaze-FT drafter
 

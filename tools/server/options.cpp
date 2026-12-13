@@ -278,6 +278,7 @@
 #include "xenithium/server/thinking_budget.hpp"
 #include "xenithium/server/fast_preset.hpp"
 #include "xenithium/rt/launch_profile.hpp"
+#include "xenithium/kernels/moe/moe_topk_norm.hpp"  // pure C++: the opt-in test-time MoE top-k names and bounds
 #include "xenithium/util/cards.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/wsl.hpp"
@@ -413,6 +414,12 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       {"--q38-drafter-int4", "0|1", i32(o.q38_drafter_int4)},
       {"--drafter-feat-shift", "0|1", i32(o.drafter_feat_shift)},
       {"--drafter-feat-tap", "0|1", i32(o.drafter_feat_tap)},
+      {"--moe-topk", "0|1..16", [&o](const std::string &v) {  // strict: a typo must not read as 0 (= the stock top-k) in an A/B
+         char *end = nullptr;
+         const long n = std::strtol(v.c_str(), &end, 10);
+         o.moe_topk = (!v.empty() && end && *end == '\0' && n >= -1000 && n <= 1000) ? static_cast<int>(n) : -1;
+       }},
+      {"--moe-topk-norm", "none|token_alpha", str(o.moe_topk_norm)},
       {"--adaptive-depth", "0|1", i32(o.adaptive_depth)},
       {"--unequal-segments", "0|1", i32(o.unequal_segments)},
       {"--lookup", "0|2..8", i32(o.lookup)},
@@ -563,6 +570,11 @@ int validate(const serve::Options &o) {
   if (o.q38_drafter_int4 != 0 && o.q38_drafter_int4 != 1) return bad("--q38-drafter-int4 takes 0 or 1");
   if (o.drafter_feat_shift != 0 && o.drafter_feat_shift != 1) return bad("--drafter-feat-shift takes 0 or 1");
   if (o.drafter_feat_tap != 0 && o.drafter_feat_tap != 1) return bad("--drafter-feat-tap takes 0 or 1");
+  if (o.moe_topk < 0 || o.moe_topk > kernels::kMoeTopkLanes)
+    return bad("--moe-topk / XEN_MOE_TOPK takes 0 (the checkpoint's) or 1..16 routed experts per token");
+  if (kernels::moe_topk_norm_parse(o.moe_topk_norm) < 0) return bad("--moe-topk-norm / XEN_MOE_TOPK_NORM takes none or token_alpha");
+  if (kernels::moe_topk_norm_parse(o.moe_topk_norm) != 0 && o.moe_topk == 0)
+    return bad("--moe-topk-norm token_alpha rescales a changed expert count: give --moe-topk N too");
   if (o.w4_mse != 0 && o.w4_mse != 1) return bad("--w4-mse takes 0 or 1");
   if (o.w4_rot != 0 && o.w4_rot != 1) return bad("--w4-rot takes 0 or 1");
   if (o.rows32_from != 0 && (o.rows32_from < 2 || o.rows32_from > 6)) return bad("--rows32-from takes 0 (the default, 6) or 2..6");
@@ -739,6 +751,11 @@ int parse(int argc, char **argv, serve::Options &o) {
       if (const char *v = util::env_value("XEN_DRAFTER_FEAT_TAP")) o.drafter_feat_tap = bit(v);
     if (!given("--drafter-feat-shift"))
       if (const char *v = util::env_value("XEN_DRAFTER_FEAT_SHIFT")) o.drafter_feat_shift = bit(v);
+    // Opt-in test-time MoE top-k the same way (flags win, also an explicit 0 / none). A non-integer is refused by validate().
+    if (!given("--moe-topk"))
+      if (const char *v = std::getenv("XEN_MOE_TOPK"); v && v[0] != '\0') o.moe_topk = parse_nonnegative_int(v);
+    if (!given("--moe-topk-norm"))
+      if (const char *v = std::getenv("XEN_MOE_TOPK_NORM"); v && v[0] != '\0') o.moe_topk_norm = v;
     // XEN_STEP_ROWS when --step-rows was not passed on the command line (CLI wins, including --step-rows 0).
     // Raw getenv so "0" stays valid and non-integers / out-of-set values are refused cleanly by validate().
     if (!given("--step-rows")) {

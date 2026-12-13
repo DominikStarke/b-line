@@ -2984,6 +2984,21 @@ int main() {
         test_cards(f, tp, "qwen4 dims, TP");
       }
       for (int M : {1, 37, 300}) test_rows(f, q4, "qwen4 dims, moe_rows", M);
+      // c587: the opt-in test-time top-k with token_alpha (moe_topk_norm.hpp): the route's picks and weights against the host
+      // reference (moe_route_row_ref, itself checked against Eq. 4 by test-moe-topk-host) in decode, the wide steps, two cards and
+      // the prompt path (moe_rows), at 4 / 12 / 16 experts per token (norm_k = k_train 8) and 16 plain.
+      const int topk_cases[4][2] = {{4, 8}, {12, 8}, {16, 8}, {16, 0}};  // {experts per token, norm_k (k_train for token_alpha, else 0)}
+      for (const auto &tc : topk_cases) {
+        const int r = tc[0], nk = tc[1];
+        Model v = q4;
+        v.s.topk = r;
+        v.s.norm_k = nk;
+        const std::string tag = "qwen4 dims, top-" + std::to_string(r) + (nk ? " token_alpha" : " plain");
+        test_one(f, v, tag.c_str());
+        test_wide(f, v, tag.c_str());
+        if (two) test_cards(f, v, tag.c_str());
+        test_rows(f, v, tag.c_str(), 37);
+      }
     }
     test_w8_all(f, two);
     if (loader.size() >= static_cast<size_t>(k::kWireCardsMax)) {  // TP4 (160 columns per card, the four-card wires)

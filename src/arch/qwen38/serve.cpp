@@ -84,8 +84,13 @@ serve::VisionPlan vision_plan(const serve::Options &o, const model::ModelConfig 
 ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cfg) {
   if (o.prefill_gemm == "onednn-all")  // (qwen35's int4 trunk only; this arch's trunk is int8)
     throw serve::OptionError("--prefill-gemm onednn-all: every int4 prefill GEMM on oneDNN is built for the dense 27B (qwen35); arch qwen38 takes onednn|esimd");
-  const Config tc0 = Config::parse(cfg);
+  Config tc0 = Config::parse(cfg);
   check_expert_forms(o, tc0);
+  try {  // the opt-in test-time top-k against this checkpoint's k_train and expert count (refused here, before any card work)
+    tc0.apply_moe_topk(o.moe_topk, kernels::moe_topk_norm_parse(o.moe_topk_norm));
+  } catch (const std::invalid_argument &e) {
+    throw serve::OptionError(e.what());
+  }
   ModelOptions mo;
   mo.slots = o.slots;
   const int sr = step_rows_of(o);
@@ -160,6 +165,8 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
     mo.dflash_feat_tap = o.drafter_feat_tap;
     mo.dflash_dense_bytes = o.q38_drafter_int4 != 0 ? 4 : 1;  // opt-in int4 g128 RTN + fused w4a16 swiglu (default int8)
   }
+  mo.moe_topk = o.moe_topk;  // opt-in test-time top-k (0 = the checkpoint's); validated above
+  mo.moe_topk_norm = kernels::moe_topk_norm_parse(o.moe_topk_norm);
   // a KV pool shared by the slots; auto = at least min(slots, 4) contexts, each counted at most at the trained
   // positions, and at least one whole context (past the trained positions the max context runs on YaRN)
   mo.kv_pool_tokens = o.kv_pool_tokens >= 0 ? o.kv_pool_tokens : serve::shared_pool_auto(o.slots, o.context, Config::parse(cfg).max_positions);
@@ -229,7 +236,8 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   serve::Options oo = o;
   oo.hot_rank.clear();  // the ranking does not move the counts
   const ModelOptions mo = model_options(oo, cfg);
-  const auto c = Config::parse(cfg);
+  auto c = Config::parse(cfg);
+  c.apply_moe_topk(mo.moe_topk, mo.moe_topk_norm);  // sv.moe_topk below sizes the step scratch by the test-time count
   const int sr = step_rows_of(o);
   double step128_extra_gib = 0.0;
   if (sr > kernels::kStepRows64) {
@@ -369,6 +377,9 @@ class Backend final : public serve::Backend {
     if (ls.w4_overrides > 0)  // --w4-tensors / --gdn-w4 int4*
       std::fprintf(stderr, "server: %d dense matrices as int4 g128 (%s%s)\n", ls.w4_overrides,
                    o_.w4_tensors.empty() ? ("--gdn-w4 " + o_.gdn_w4).c_str() : ("--w4-tensors " + o_.w4_tensors).c_str(), (std::string(o_.w4_mse ? ", MSE clip" : "") + (o_.w4_rot ? ", Hadamard-128 basis (--w4-rot 1)" : "")).c_str());
+    if (o_.moe_topk != 0)  // opt-in test-time MoE top-k (--moe-topk): never printed on the default path
+      std::fprintf(stderr, "server: MoE top-k %d routed experts per token instead of the checkpoint's, weights %s (--moe-topk / --moe-topk-norm; Ebing and Glavas 2026, Eq. 4)\n",
+                   o_.moe_topk, o_.moe_topk_norm.empty() ? "none" : o_.moe_topk_norm.c_str());
     if (m.has_dflash() && o_.drafter_feat_shift != 0) std::fprintf(stderr, "server: DFlash feature taps one layer earlier (--drafter-feat-shift 1)\n");
     if (m.has_dflash()) std::fprintf(stderr, "server: DFlash features = %s\n", o_.drafter_feat_tap ? "the attention input (HC mix) of the next layer (--drafter-feat-tap 1)" : "the mean of the HC streams");
     if (ls.hot_asked >= 0)
@@ -410,6 +421,12 @@ class Backend final : public serve::Backend {
     std::fprintf(stderr, "server: steps of up to %d rows (%s)\n", adapter_->max_rows(),
                  format_step_vram_line(ls.step_vram, ls.step_vram_64, ls.host_staged, ls.pair_direct).c_str());
     if (o_.conf_rows != 0 && m.has_dflash()) model_->dflash()->keep_draft_probs(true);  // --conf-rows: what the steps rank by
+    if (o_.conf_rows != 0 && m.has_dflash() && xenithium::util::env_flag("XEN_CONF_ROWS_WIDE")) {  // opt-in: 9-16 streams on 32-row steps
+      const double extra = core::conf::parse_extra_ms(std::getenv("XEN_CONF_EXTRA_MS"), StepModelAdapter::kConfWideExtraMs);
+      adapter_->set_conf_wide(true, extra);
+      std::fprintf(stderr, "server: rows by the drafts' confidence at %d-%d streams (XEN_CONF_ROWS_WIDE; %s, +%.2f ms per step in the pick)\n", StepModelAdapter::kConfWideFrom,
+                   StepModelAdapter::kConfWideTo, adapter_->max_rows() == kernels::kStepRows32 ? "32-row steps" : "needs --step-rows 32: no effect on this budget", extra);
+    }
     std::fprintf(stderr, "server: KV %s, %lld tokens (%.2f / %.2f GiB on the cards); one request up to %lld tokens (max_model_len)\n",
                  m.kv_shared() ? "pool shared by the slots" : "fixed per slot", static_cast<long long>(m.kv_pool_tokens()), m.kv_bytes(0) / 1073741824.0,
                  m.kv_bytes(m.cards() - 1) / 1073741824.0, static_cast<long long>(m.capacity()));
