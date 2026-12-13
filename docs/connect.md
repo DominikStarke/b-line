@@ -33,6 +33,44 @@ export BLINE_API_KEY="$(cat ~/.local/share/bline/api-key)"
 
 ---
 
+## Quick CLI (`bline-ctl.sh connect`)
+
+One command prints the exact snippet and the launch line for a tool, reading your live `layout` (base URL, served
+model ID, key file) instead of the defaults in the table above. It works before `install.sh` has written a layout
+too (then it uses the defaults and says so).
+
+```bash
+scripts/bline-ctl.sh connect list               # every supported tool, and whether --write applies to it
+scripts/bline-ctl.sh connect codex              # dry run (the default): snippet + launch command, no file touched
+scripts/bline-ctl.sh connect opencode --dry-run
+scripts/bline-ctl.sh connect continue --write   # back up the old file, then replace it atomically
+scripts/bline-ctl.sh connect codex --check      # live /health + authenticated /v1/models check
+scripts/bline-ctl.sh connect aider --json       # machine-readable output (never contains the key)
+```
+
+`--write` applies only to the file-backed tools: `codex` (`~/.codex/config.toml`), `opencode`
+(`~/.config/opencode/opencode.json`) and `continue` (`~/.continue/config.yaml`). `cline`, `aider` and `openwebui`
+are UI/environment setups: they print the values to paste or run, and say so instead of writing anything.
+
+Security properties you can rely on:
+
+- Every generated config references the key **by name** (`env_key = "BLINE_API_KEY"`, `"{env:BLINE_API_KEY}"`,
+  `${{ secrets.BLINE_API_KEY }}`) or reads the key file at launch time (`$(cat <keyfile>)`). The raw API key is
+  never printed, never logged, never put in a URL, and never written into a config file.
+- `--write` creates missing parent folders, **refuses a symlink target**, and saves a timestamped
+  `<target>.bak-<YYYYMMDDTHHMMSSZ>` backup before the atomic `tmp` + rename replace.
+- `opencode` merges `provider.bline` into your existing `opencode.json`, keeps every other provider and top-level
+  key, and fails loudly rather than clobbering a corrupt file. `codex` rewrites only its own
+  `# --- bline-connect begin ---` / `# --- bline-connect end ---` managed block, so your other providers and
+  profiles survive, and re-running is idempotent. `continue` inserts its model entry under `models:` the same way.
+- `--check` talks to the running server (`GET /health`, then `GET /v1/models` with `Authorization: Bearer <key>`),
+  confirms the model ID is actually served, exits non-zero with a plain fix when it is not, and still never prints
+  the key.
+- `--target PATH` writes a specific file instead of the tool's default, and `--bline-home DIR` reads another
+  install's layout (handy for a second B-Line home or a test folder).
+
+---
+
 ## Codex CLI
 
 B-Line implements the stateless OpenAI Responses API (`/v1/responses`), which Codex CLI uses directly. Add a provider and

@@ -24,6 +24,10 @@
 #                                         allow DIR... | revoke DIR... | disable (OFF by default)
 #   scripts/bline-ctl.sh doctor [--live|--json]  read-only host & server diagnostics (driver, cards, VRAM, ports,
 #                                         key file, /health, common fixes); works with or without a layout
+#   scripts/bline-ctl.sh connect [TOOL]     wire a coding tool to this B-Line: connect list | codex | opencode |
+#                                         continue | cline | aider | openwebui, with --dry-run (default), --write or
+#                                         --check; prints the snippet and launch command, and never prints or writes
+#                                         the raw API key; works with or without a layout (docs/connect.md)
 #   scripts/bline-ctl.sh unit             print a systemd --user unit that runs the supervisor (optional; see docs/install.md)
 #   scripts/bline-ctl.sh update [options] the transactional day-2 upgrade (bline-update.py: --check, --dry-run, --yes,
 #                                         --from-tarball, --tarball-sha256=HEX, --build-from-source, --no-restart, ...)
@@ -49,13 +53,13 @@ LOGS=$BLINE_HOME/logs
 if [ "$(id -u)" = 0 ] && [ "${BLINE_ALLOW_ROOT:-0}" != 1 ]; then echo "bline-ctl: run it as the user that installed B-Line, not as root" >&2; exit 2; fi
 cmd=${1:-status}
 # stop works from the pid files alone (also after the layout is gone); models, agent, doctor and the update/settings
-# commands work without a layout too (the repo is then this script's folder); everything else needs the layout
-USAGE="usage: bline-ctl.sh start|stop [--restore-clocks]|restore-clocks|restart|status [--watch]|ui|logs [NAME]|models|agent|doctor [--live|--json]|launch [--dry-run] [ARGS...]|unit|update|check-settings|reset-settings|supervise"
+# commands work without a layout too (the repo is then this script's folder); connect does as well; everything else needs the layout
+USAGE="usage: bline-ctl.sh start|stop [--restore-clocks]|restore-clocks|restart|status [--watch]|ui|logs [NAME]|models|agent|doctor [--live|--json]|connect [TOOL] [--dry-run|--write|--check]|launch [--dry-run] [ARGS...]|unit|update|check-settings|reset-settings|supervise"
 case $cmd in
   -h|--help|help) echo "$USAGE"; exit 0 ;;
   start|restart|status|ui|logs|launch|unit|supervise)
     [ -f "$LAYOUT" ] || { echo "bline-ctl: no $LAYOUT: run scripts/install.sh first" >&2; exit 1; } ;;
-  stop|restore-clocks|models|agent|doctor|update|check-settings|reset-settings) ;;
+  stop|restore-clocks|models|agent|doctor|connect|update|check-settings|reset-settings) ;;
   *) echo "$USAGE" >&2; exit 2 ;;
 esac
 
@@ -87,6 +91,8 @@ done < <(cat "$LAYOUT" 2>/dev/null)
 [ -n "$REPO" ] || REPO=$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")
 if [ "$cmd" = models ]; then shift; exec python3 -I "$REPO/scripts/bline-models.py" "$@"; fi
 if [ "$cmd" = doctor ]; then shift; exec python3 -I "$REPO/scripts/bline-doctor.py" --bline-home "$BLINE_HOME" --repo "$REPO" "$@"; fi
+# connect: the coding-tool wiring command (scripts/bline-connect.py); no layout needed, it falls back to clean defaults
+if [ "$cmd" = connect ]; then shift; exec python3 -I "$REPO/scripts/bline-connect.py" --bline-home "$BLINE_HOME" "$@"; fi
 if [ "$cmd" = agent ]; then
   shift
   agent_args=(--bline-home "$BLINE_HOME")
