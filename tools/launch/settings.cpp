@@ -4345,4 +4345,145 @@ std::vector<std::string> complete_path(const std::string &typed, const std::stri
   return cands;
 }
 
+// ---- B-Line unified mode (scripts/bline-ctl.sh) ------------------------------------------------
+
+namespace {
+// A layout's integer field: "" / a non-number / a negative is 0 (the field is then "not set", as in the script).
+int bline_int(std::string_view s) {
+  size_t i = 0;
+  while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+  if (i >= s.size() || !(std::isdigit(static_cast<unsigned char>(s[i])) || (s[i] == '-' && i + 1 < s.size()))) return 0;
+  char *end = nullptr;
+  const long v = std::strtol(std::string(s.substr(i)).c_str(), &end, 10);
+  if (end == nullptr || *end != '\0' || v <= 0) return 0;
+  return static_cast<int>(v);
+}
+// A field's value with the spaces around it removed (the layout's lines are written without them, but a hand edit
+// may add some; scripts/bline-ctl.sh takes the raw text, so only the launcher trims here).
+std::string bline_trim(std::string_view s) {
+  size_t a = 0, b = s.size();
+  while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+  while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+  return std::string(s.substr(a, b - a));
+}
+}  // namespace
+
+BlineLayout load_bline_layout(const std::string &bline_home) {
+  BlineLayout l;
+  l.home = bline_home;
+  l.layout_path = join_path(bline_home, "layout");
+  l.copies_env_path = join_path(bline_home, "copies.env");
+  std::string text;
+  if (!read_text(l.layout_path, text)) return l;
+  l.valid = true;
+  std::istringstream in(text);
+  std::string line;
+  while (std::getline(in, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    // "copy NAME CARDS PORT [RENDER_NODES]" and "router PORT": the script reads them with `read -r a b c d`, so the
+    // fields are runs of spaces and anything past the fourth stays in the last one.
+    if (line.rfind("copy ", 0) == 0) {
+      BlineCopy cp;
+      std::istringstream cs(line.substr(5));
+      std::string rest;
+      if (!(cs >> cp.name >> cp.cards >> cp.port)) continue;
+      std::getline(cs, rest);
+      cp.render_nodes = bline_trim(rest);
+      if (!cp.name.empty()) l.copies.push_back(cp);
+      continue;
+    }
+    if (line.rfind("router ", 0) == 0) {
+      l.router_port = bline_int(bline_trim(line.substr(7)));
+      continue;
+    }
+    // `key=value`: the script's `case $line in key=*)` matches from the first character, so a line with leading
+    // whitespace or `export ` is not one of its keys and is not one of ours either.
+    if (line.empty() || line[0] == '#') continue;
+    const size_t eq = line.find('=');
+    if (eq == std::string::npos || eq == 0) continue;
+    const std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+    if (k == "repo") l.repo = v;
+    else if (k == "scripts") l.scripts = v;
+    else if (k == "model_kind") l.model_kind = v;
+    else if (k == "model") l.model = v;
+    else if (k == "drafter") l.drafter = v;
+    else if (k == "served_name") l.served_name = v;
+    else if (k == "keyfile") l.keyfile = v;
+    else if (k == "host") l.host = v;
+    else if (k == "copy_host") l.copy_host = v;
+    else if (k == "spill_gib") l.spill_gib = v;
+    else if (k == "port") l.port = bline_int(v);
+    else if (k == "slots") l.slots = bline_int(v);
+    else if (k == "ui_port") l.ui_port = bline_int(v);
+  }
+  if (l.scripts.empty()) l.scripts = join_path(l.repo, "scripts");
+  if (l.copy_host.empty()) l.copy_host = l.router_port > 0 ? "127.0.0.1" : l.host;
+  return l;
+}
+
+int bline_api_port(const BlineLayout &l) {
+  if (l.router_port > 0) return l.router_port;
+  if (l.port > 0) return l.port;
+  if (!l.copies.empty() && l.copies[0].port > 0) return l.copies[0].port;
+  return 8000;
+}
+
+void bline_overlay_settings(const BlineLayout &l, Values &v) {
+  if (!l.model.empty()) v["XEN_MODEL"] = l.model;
+  if (!l.drafter.empty()) v["XEN_DRAFTER_MODEL"] = l.drafter;
+  if (!l.served_name.empty()) v["XEN_SERVED_NAME"] = l.served_name;
+  if (!l.host.empty()) v["XEN_HOST"] = l.host;
+  v["XEN_PORT"] = std::to_string(bline_api_port(l));
+  if (l.slots > 0) v["XEN_SLOTS"] = std::to_string(l.slots);
+}
+
+std::string bline_home_for(const std::string &bline_home, bool live) {
+  if (!bline_home.empty()) return bline_home;
+  if (!live) return "";
+  const char *env = std::getenv("BLINE_HOME");
+  if (env && *env) return env;
+  return join_path(home_dir(), ".local/share/bline");
+}
+
+bool update_bline_layout(const std::string &layout_path, const std::map<std::string, std::string> &updates, std::string *err) {
+  std::string out;
+  read_text(layout_path, out);
+  for (const auto &[k, v] : updates) {
+    const std::string line = k + "=" + v;
+    bool found = false;
+    size_t pos = 0;
+    while (pos <= out.size()) {
+      const size_t nl = out.find('\n', pos);
+      const size_t end = nl == std::string::npos ? out.size() : nl;
+      if (end > pos + k.size() && out.compare(pos, k.size(), k) == 0 && out[pos + k.size()] == '=') {
+        out.replace(pos, end - pos, line);  // the line's own text is replaced, the rest of the file is untouched
+        found = true;
+        break;
+      }
+      if (nl == std::string::npos) break;
+      pos = nl + 1;
+    }
+    if (!found) {
+      if (!out.empty() && out.back() != '\n') out += "\n";
+      out += line + "\n";
+    }
+  }
+  return write_text_atomic(layout_path, out, err);
+}
+
+std::map<std::string, std::string> bline_layout_updates(const Values &vals) {
+  const auto get = [&vals](const char *k) {
+    const auto it = vals.find(k);
+    return it == vals.end() ? std::string() : it->second;
+  };
+  std::map<std::string, std::string> up;
+  up["model"] = get("XEN_MODEL");
+  up["drafter"] = get("XEN_DRAFTER_MODEL");
+  up["served_name"] = get("XEN_SERVED_NAME");
+  up["host"] = get("XEN_HOST");
+  up["port"] = get("XEN_PORT");
+  up["slots"] = get("XEN_SLOTS");
+  return up;
+}
+
 }  // namespace xenithium:launch

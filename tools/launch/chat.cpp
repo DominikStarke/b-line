@@ -209,6 +209,11 @@ std::string read_api_key_file(const std::string &path) {
   while (lead < key.size() && is_ws(key[lead])) ++lead;
   key.erase(0, lead);
   while (!key.empty() && is_ws(key.back())) key.pop_back();
+  // A key file that holds more than one line must never inject a second header: the key rides
+  // "Authorization: Bearer <key>", so a \r or a \n left inside would end that header and start another.
+  // The first line break ends the key (the server reads one line too); what follows is dropped.
+  const size_t br = key.find_first_of("\r\n");
+  if (br != std::string::npos) key.resize(br);
   return key;
 }
 

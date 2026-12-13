@@ -22,6 +22,9 @@ namespace xenithium::launch {
 // The API key file's content: the file's bytes with a leading UTF-8 BOM and leading / trailing
 // whitespace (\r, \n, space, tab) stripped - exactly how the server reads its own --api-key-file
 // (tools/server/main.cpp), so a launcher and a server pointed at the same file agree on the key.
+// A key file that holds more than one line gives its first line only (everything from the first \r
+// or \n on is dropped): the key rides "Authorization: Bearer <key>", so a line break inside it
+// would end that header and inject another one.
 // "" when the file is missing, unreadable, or holds nothing but whitespace. Never log or print the
 // result: it is a secret and only ever rides the Authorization header.
 std::string read_api_key_file(const std::string &path);

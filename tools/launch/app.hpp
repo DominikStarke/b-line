@@ -24,6 +24,11 @@ struct AppConfig {
   std::string api_key_file;  // the Chat tab's Bearer key file (--api-key-file; the same file the
                              // server's --api-key-file reads; empty = XEN_API_KEY_FILE and B-Line's
                              // home are tried next, their env / file lookups live mode only)
+  std::string bline_home;  // B-Line's home for the unified mode (--bline-home DIR; empty = $BLINE_HOME or
+                           // ~/.local/share/bline, live mode only). When <home>/layout exists the launcher reads
+                           // and writes that layout and <home>/copies.env instead of server.env (bline-ctl.sh mode).
+  bool standalone = false;  // --standalone: never the unified mode, always the server.env / profiles mode
+  bool env_forced = false;  // --env FILE was passed: that file is the one to edit, so the unified mode stays off
   bool live = true;  // watch processes, launch and stop servers (off in tests)
 };
 

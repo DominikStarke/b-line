@@ -11,8 +11,12 @@
 #                                         the values install.sh saved (clocks.saved, aspm.saved); needs root (sudo), once
 #   scripts/bline-ctl.sh restore-clocks   only that last part, without stopping anything
 #   scripts/bline-ctl.sh restart
-#   scripts/bline-ctl.sh status           what runs, and whether each answers /health
+#   scripts/bline-ctl.sh status [--watch] what runs, and whether each answers /health; --watch redraws it every
+#                                         ${BLINE_WATCH_INTERVAL:-2} s (BLINE_WATCH_COUNT=N stops after N refreshes)
 #   scripts/bline-ctl.sh logs [NAME]      follow a log (NAME: copy1, copy2, ..., router, ui, supervisor; default all)
+#   scripts/bline-ctl.sh launch ARGS...   the interactive launcher against this B-Line home (passes --root and
+#                                         --bline-home, then ARGS: --check, --render WxH, ...; --dry-run prints
+#                                         the command it would run and exits, even without a build)
 #   scripts/bline-ctl.sh models ARGS...   the model picker: models list | models info ID | models install ID;
 #                                         works even before install.sh has written a layout
 #   scripts/bline-ctl.sh unit             print a systemd --user unit that runs the supervisor (optional; see docs/install.md)
@@ -73,6 +77,21 @@ done < <(cat "$LAYOUT" 2>/dev/null)
 # no layout (models, update, check-settings, reset-settings, stop): the repo is the one this script lives in (BASH_SOURCE, symlink-resolved)
 [ -n "$REPO" ] || REPO=$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")
 if [ "$cmd" = models ]; then shift; exec python3 -I "$REPO/scripts/bline-models.py" "$@"; fi
+# launch: the interactive launcher against this B-Line home (the layout above is required, like start and status)
+if [ "$cmd" = launch ]; then
+  shift
+  if [ "${1:-}" = --dry-run ]; then
+    shift
+    printf '%q ' "$REPO/build/xenithium-launch" --root "$REPO" --bline-home "$BLINE_HOME" "$@"
+    printf '\n'
+    exit 0
+  fi
+  if [ ! -x "$REPO/build/xenithium-launch" ]; then
+    echo "bline-ctl: $REPO/build/xenithium-launch is missing or not executable; run scripts/build-host.sh xenithium-launch" >&2
+    exit 1
+  fi
+  exec "$REPO/build/xenithium-launch" --root "$REPO" --bline-home "$BLINE_HOME" "$@"
+fi
 # behind a router the copies listen on 127.0.0.1 only; a single copy listens on the host you chose
 if [ -z "$COPY_HOST" ]; then if [ -n "$ROUTER_PORT" ]; then COPY_HOST=127.0.0.1; else COPY_HOST=$HOST_L; fi; fi
 reach() { case $1 in 0.0.0.0|localhost|"") echo 127.0.0.1 ;; *) echo "$1" ;; esac; }
@@ -280,6 +299,47 @@ settings_check() {
   [ -f "$REPO/scripts/bline-update.py" ] || return 0
   python3 -I "$REPO/scripts/bline-update.py" check-settings --bline-home "$BLINE_HOME" --repo "$REPO" --quiet-ok 2>/dev/null || true
 }
+# status once: what runs, and whether each answers /health; the exit status is 0 only when every entry is healthy
+status_once() {
+  rc=0
+  if alive supervisor; then echo "supervisor: running (pid $(cat "$RUN/supervisor.pid"))"; else echo "supervisor: not running"; rc=1; fi
+  for c in "${COPIES[@]}"; do
+    read -r name cards port _ <<<"$c"
+    st=down; alive "$name" && st=process-up
+    health "$port" "$(reach "$COPY_HOST")" && st=healthy
+    printf '%-8s cards %-7s port %-5s %s\n' "$name" "$cards" "$port" "$st"
+    [ "$st" = healthy ] || rc=1
+  done
+  if [ -n "$ROUTER_PORT" ]; then
+    st=down; alive router && st=process-up; health "$ROUTER_PORT" "$(reach "$HOST_L")" && st=healthy
+    printf '%-8s port %-7s %s   <- the one to use\n' router "$ROUTER_PORT" "$st"
+    [ "$st" = healthy ] || rc=1
+  fi
+  if [ -n "$UI_PORT" ]; then
+    st=down; alive ui && st=process-up; health "$UI_PORT" 127.0.0.1 && st=healthy
+    printf '%-8s port %-5s %s   <- the web dashboard: http://127.0.0.1:%s/ui (loopback only)\n' ui "$UI_PORT" "$st" "$UI_PORT"
+    [ "$st" = healthy ] || rc=1
+  fi
+  settings_check
+  return $rc
+}
+# status --watch: print the status once, then redraw it every BLINE_WATCH_INTERVAL seconds (default 2; the value
+# must be a positive integer, anything else falls back to the default). BLINE_WATCH_COUNT=N (a positive integer)
+# makes it finite: N refreshes, then the exit status of a plain status run. SIGINT / SIGTERM exit 0, cleanly.
+watch_status() {
+  local interval=${BLINE_WATCH_INTERVAL:-2} count=${BLINE_WATCH_COUNT:-} n=0 rc=0
+  [[ $interval =~ ^[1-9][0-9]*$ ]] || interval=2
+  [[ $count =~ ^[1-9][0-9]*$ ]] || count=
+  trap 'exit 0' INT TERM
+  while :; do
+    if [ -t 1 ]; then printf '\033[H\033[2J'; fi
+    rc=0
+    status_once || rc=$?
+    n=$((n + 1))
+    if [ -n "$count" ] && [ "$n" -ge "$count" ]; then return "$rc"; fi
+    sleep "$interval"
+  done
+}
 case $cmd in
   supervise) need_key; supervise ;;
   start)
@@ -307,25 +367,7 @@ case $cmd in
   restart) "$0" stop; "$0" start ;;
   status)
     rc=0
-    if alive supervisor; then echo "supervisor: running (pid $(cat "$RUN/supervisor.pid"))"; else echo "supervisor: not running"; rc=1; fi
-    for c in "${COPIES[@]}"; do
-      read -r name cards port _ <<<"$c"
-      st=down; alive "$name" && st=process-up
-      health "$port" "$(reach "$COPY_HOST")" && st=healthy
-      printf '%-8s cards %-7s port %-5s %s\n' "$name" "$cards" "$port" "$st"
-      [ "$st" = healthy ] || rc=1
-    done
-    if [ -n "$ROUTER_PORT" ]; then
-      st=down; alive router && st=process-up; health "$ROUTER_PORT" "$(reach "$HOST_L")" && st=healthy
-      printf '%-8s port %-7s %s   <- the one to use\n' router "$ROUTER_PORT" "$st"
-      [ "$st" = healthy ] || rc=1
-    fi
-    if [ -n "$UI_PORT" ]; then
-      st=down; alive ui && st=process-up; health "$UI_PORT" 127.0.0.1 && st=healthy
-      printf '%-8s port %-5s %s   <- the web dashboard: http://127.0.0.1:%s/ui (loopback only)\n' ui "$UI_PORT" "$st" "$UI_PORT"
-      [ "$st" = healthy ] || rc=1
-    fi
-    settings_check
+    if [ "${2:-}" = --watch ]; then watch_status || rc=$?; else status_once || rc=$?; fi
     exit $rc
     ;;
   logs)
@@ -358,5 +400,5 @@ EOF
     [ -f "$REPO/scripts/bline-update.py" ] || { echo "bline-ctl: $REPO/scripts/bline-update.py is missing (an older checkout?); run scripts/install.sh again" >&2; exit 1; }
     exec python3 -I "$REPO/scripts/bline-update.py" "$cmd" --bline-home "$BLINE_HOME" --repo "$REPO" "${@:2}"
     ;;
-  *) echo "usage: bline-ctl.sh start|stop [--restore-clocks]|restore-clocks|restart|status|logs [NAME]|unit|update|check-settings|reset-settings" >&2; exit 2 ;;
+  *) echo "usage: bline-ctl.sh start|stop [--restore-clocks]|restore-clocks|restart|status [--watch]|logs [NAME]|models [ARGS...]|launch [--dry-run] [ARGS...]|unit|update|check-settings|reset-settings|supervise" >&2; exit 2 ;;
 esac

@@ -1365,6 +1365,9 @@ void test_chat(const std::string &root) {
     write(t + "/api-key-ws", " \tsk-fake-launch-key-0002\r\n ");
     expect(read_api_key_file(t + "/api-key-ws") == "sk-fake-launch-key-0002",
            "chat: read_api_key_file strips leading and trailing spaces, tabs and CR");
+    write(t + "/api-key-multi", "sk-fake-launch-key-0003\r\nX-Injected: yes\r\n");
+    expect(read_api_key_file(t + "/api-key-multi") == "sk-fake-launch-key-0003",
+           "chat: a key file with a second line gives its first line only (a line break can never inject a header)");
     FakeChat fc2;
     expect(fc2.start(), "chat: the auth fake server starts");
     fc2.require_bearer = "sk-fake-launch-key-0001";
@@ -1843,6 +1846,189 @@ void test_model_env(const std::string &root) {
   (void)!std::system(cmd.c_str());
 }
 
+// The B-Line unified mode (scripts/bline-ctl.sh): the layout and copies.env the supervisor reads and writes, the
+// save that keeps both in step, and the Chat tab's Bearer key from the layout's keyfile= line. Host only, one temp
+// folder, no processes but the fake chat server, no GPU, no network.
+void test_bline_unify(const std::string &root) {
+  std::string tmpl = "/tmp/xenithium-launch-bline-XXXXXX";
+  const char *tdir = mkdtemp(&tmpl[0]);
+  if (!tdir) {
+    expect(false, "bline: mkdtemp");
+    return;
+  }
+  const std::string t = tdir;
+  const std::string home = t + "/bline";
+  mkdir(home.c_str(), 0755);
+  mkdir((t + "/models/qwen38-flash").c_str(), 0755);
+  write(t + "/models/qwen38-flash/config.json", "{\"model_type\": \"qwen4_exp\"}");
+  const std::string model = t + "/models/qwen38-flash";
+  const std::string keyfile = t + "/api-key";
+  write(keyfile, "sk-fake-bline-key-0001\n");  // a fake key, never a real one
+
+  // ---- the parser: scripts/bline-ctl.sh's own layout syntax (key=value, "copy ...", "router ...")
+  const std::string one =
+      "# a layout, as scripts/install.sh writes it\n"
+      "repo=" + root + "\n"
+      "scripts=" + root + "/scripts\n"
+      "model_kind=qwen38\n"
+      "model=" + model + "\n"
+      "served_name=bline-one\n"
+      "keyfile=" + keyfile + "\n"
+      "host=127.0.0.1\n"
+      "port=8234\n"
+      "slots=6\n"
+      "copy copy1 0 8235 -\n";
+  write(home + "/layout", one);
+  const BlineLayout l1 = load_bline_layout(home);
+  expect(l1.valid && l1.home == home && l1.layout_path == home + "/layout" && l1.copies_env_path == home + "/copies.env",
+         "bline: load_bline_layout reads <home>/layout and derives copies.env");
+  expect(l1.copies.size() == 1 && l1.copies[0].name == "copy1" && l1.copies[0].cards == "0" && l1.copies[0].port == 8235 &&
+             l1.copies[0].render_nodes == "-" && l1.router_port == 0 && l1.port == 8234 && l1.slots == 6 &&
+             l1.model == model && l1.served_name == "bline-one" && l1.keyfile == keyfile && l1.host == "127.0.0.1" &&
+             l1.model_kind == "qwen38" && l1.repo == root && l1.scripts == root + "/scripts",
+         "bline: a one-copy layout's key=value and copy lines are read exactly as scripts/bline-ctl.sh reads them");
+  expect(bline_api_port(l1) == 8234, "bline: one copy and no router: the API port is the layout's port=");
+  expect(!load_bline_layout(t + "/no-such-home").valid, "bline: a home without a layout is not the unified mode");
+  BlineLayout none;
+  expect(bline_api_port(none) == 8000, "bline: bline_api_port of an empty layout is 8000 (the server's own default)");
+  BlineLayout copy_only;
+  copy_only.copies.push_back(BlineCopy{"copy1", "0", "-", 8300});
+  expect(bline_api_port(copy_only) == 8300, "bline: bline_api_port falls back to the first copy's port");
+
+  // ---- the atomic updater: the lines it does not touch stay byte for byte
+  const std::string lay = home + "/layout";
+  expect(update_bline_layout(lay, {{"slots", "5"}, {"brand_new", "9"}}), "bline: update_bline_layout writes the layout");
+  std::string after;
+  read_text(lay, after);
+  expect(has(after, "slots=5\n") && has(after, "brand_new=9\n") && !has(after, "slots=6\n"),
+         "bline: update_bline_layout changes a key in place and appends one the layout did not have");
+  expect(has(after, "copy copy1 0 8235 -\n") && has(after, "keyfile=" + keyfile + "\n") && has(after, "model=" + model + "\n") &&
+             has(after, "# a layout, as scripts/install.sh writes it\n"),
+         "bline: the copy, keyfile, model and comment lines stay byte for byte");
+  expect(!is_file(lay + ".tmp"), "bline: the layout is replaced atomically (no .tmp file left behind)");
+
+  // ---- the App in the unified mode: two copies behind a router
+  const std::string multi =
+      "# a layout with two copies behind a router\n"
+      "repo=" + root + "\n"
+      "scripts=" + root + "/scripts\n"
+      "model_kind=qwen38\n"
+      "model=" + model + "\n"
+      "served_name=bline-multi\n"
+      "keyfile=" + keyfile + "\n"
+      "host=127.0.0.1\n"
+      "copy_host=127.0.0.1\n"
+      "spill_gib=off\n"
+      "port=8234\n"
+      "slots=4\n"
+      "copy copy1 0 8235 -\n"
+      "copy copy2 1 8236 -\n"
+      "router 8237\n";
+  write(home + "/layout", multi);
+  write(home + "/copies.env", "# the copies' settings, read by scripts/bline-ctl.sh as SERVE_ENV\nXEN_CONTEXT=65536\nXEN_NOT_A_SETTING=keep\n");
+  const BlineLayout l2 = load_bline_layout(home);
+  expect(l2.copies.size() == 2 && l2.copies[1].name == "copy2" && l2.copies[1].port == 8236 && l2.router_port == 8237 &&
+             bline_api_port(l2) == 8237,
+         "bline: a multi-copy layout with a router is parsed and its API port is the router's");
+
+  AppConfig cfg;
+  cfg.root = root;
+  cfg.bline_home = home;
+  cfg.model_envs_dir = t + "/menvs";
+  cfg.models_dir = t + "/models";
+  cfg.state_dir = t + "/state";
+  cfg.profiles_dir = t + "/profiles";
+  cfg.experts_dir = t + "/experts";
+  cfg.bench_runs = t + "/bench-runs";  // this machine's real runs would hide the tab's empty state
+  cfg.live = false;
+  App app(cfg);
+  Canvas c;
+  c.resize(120, 36);
+  app.draw(c);
+  std::string s = screen(c);
+  expect(app.values().at("XEN_PORT") == "8237" && app.values().at("XEN_SLOTS") == "4" &&
+             app.values().at("XEN_SERVED_NAME") == "bline-multi" && app.values().at("XEN_MODEL") == model &&
+             app.values().at("XEN_CONTEXT") == "65536",
+         "bline: the App layers the layout's fields and then copies.env over the catalog defaults");
+  expect(has(s, "bline copies.env") && has(s, "router :8237"),
+         "bline: the Settings title names copies.env and the router (the copy count and port too)");
+  expect(!app.dirty(), "bline: nothing is unsaved right after the open");
+
+  // ---- s writes copies.env AND syncs the layout, atomically, with the copy / router / keyfile lines intact
+  app.set_value("XEN_SLOTS", "5");
+  app.set_value("XEN_PORT", "8240");
+  app.set_value("XEN_PREFILL_CHUNK", "512");
+  expect(app.dirty(), "bline: the three changed settings are unsaved");
+  app.handle(ch('s'));
+  std::string ce, ly2;
+  read_text(home + "/copies.env", ce);
+  read_text(home + "/layout", ly2);
+  expect(has(ce, "XEN_SLOTS=5\n") && has(ce, "XEN_PORT=8240\n") && has(ce, "XEN_PREFILL_CHUNK=512\n"),
+         "bline: s writes the changed settings to $BLINE_HOME/copies.env");
+  expect(has(ce, "# the copies' settings, read by scripts/bline-ctl.sh as SERVE_ENV\n") && has(ce, "XEN_CONTEXT=65536\n") &&
+             has(ce, "XEN_NOT_A_SETTING=keep\n"),
+         "bline: copies.env keeps its comment, the setting it already had and a line the catalog does not know");
+  expect(has(ly2, "slots=5\n") && has(ly2, "port=8240\n") && has(ly2, "served_name=bline-multi\n") && has(ly2, "host=127.0.0.1\n"),
+         "bline: s syncs slots, port, served_name and host back to $BLINE_HOME/layout");
+  expect(has(ly2, "copy copy1 0 8235 -\n") && has(ly2, "copy copy2 1 8236 -\n") && has(ly2, "router 8237\n") &&
+             has(ly2, "keyfile=" + keyfile + "\n") && has(ly2, "# a layout with two copies behind a router\n"),
+         "bline: the layout's copy, router, keyfile and comment lines survive the save byte for byte");
+  expect(!is_file(home + "/copies.env.tmp") && !is_file(lay + ".tmp") && !app.dirty(),
+         "bline: both files are replaced atomically and nothing is left unsaved");
+  {  // the next open reads what was just written
+    App again(cfg);
+    expect(again.values().at("XEN_SLOTS") == "5" && again.values().at("XEN_PORT") == "8240" &&
+               again.values().at("XEN_PREFILL_CHUNK") == "512",
+           "bline: a second open reads the saved copies.env (its XEN_PORT overrides the layout's, as it does for the copies)");
+  }
+
+  // ---- the Chat tab authenticates with the layout's keyfile, and the key never reaches the screen
+  FakeChat fc;
+  expect(fc.start(), "bline: the fake chat server starts");
+  fc.require_bearer = "sk-fake-bline-key-0001";
+  app.set_chat_port(fc.port);
+  app.show_tab(2);
+  auto run = [&](std::initializer_list<Key> ks) {
+    for (const Key &k : ks) {
+      app.handle(k);
+      app.draw(c);
+    }
+    app.draw(c);
+    return screen(c);
+  };
+  auto settle = [&] {
+    for (int i = 0; i < 500 && app.chat_busy(); ++i) {
+      usleep(10 * 1000);
+      app.draw(c);
+    }
+  };
+  s = run({ch('h'), ch('i'), Key::of(Key::Enter)});
+  settle();
+  expect(!app.chat_busy() && !app.chat_failed() && app.chat_answer() == "Hello xenithium",
+         "bline: the Chat tab gets an answer in the unified mode");
+  expect(fc.reqs.size() == 1 && has(fc.reqs[0], "Authorization: Bearer sk-fake-bline-key-0001"),
+         "bline: the request carries Authorization: Bearer <the layout's keyfile= key>");
+  expect(has(fc.reqs[0], "\"model\":\"bline-multi\""), "bline: the request names the layout's served_name");
+  app.draw(c);
+  s = screen(c);
+  expect(!has(s, "sk-fake-bline-key-0001"), "bline: the key never appears on the rendered screen");
+
+  // ---- all four tabs render at 120x36 in this mode
+  // Each tab's own marker, one that is on that tab only: the Settings model card's "m change", the Logs tab's
+  // "NO SERVER", the Chat frame's title, and the Benchmark tab's empty runs list. (The Chat tab's hint row is not
+  // it: the toast a save leaves covers that row for a few seconds.)
+  const std::pair<int, const char *> tabs[4] = {
+      {0, "m change"}, {1, "NO SERVER"}, {2, "\xe2\x94\x80 Chat "}, {3, "No benchmark runs found in"}};
+  for (const auto &[tab, marker] : tabs) {
+    app.show_tab(tab);
+    app.draw(c);
+    const std::string fs = screen(c);
+    expect(app.tab() == tab && has(fs, marker), std::string("bline: tab ") + std::to_string(tab + 1) + " renders cleanly at 120x36");
+  }
+  std::string cmd = "rm -rf '" + t + "'";
+  (void)!std::system(cmd.c_str());
+}
+
 int main() {
   const std::string root = XEN_SOURCE_DIR;
   test_catalog(root);
@@ -1856,6 +2042,7 @@ int main() {
   test_chat(root);
   test_bench(root);
   test_model_env(root);
+  test_bline_unify(root);
   std::printf("%s: %d failure(s)\n", g_failures ? "FAIL" : "PASS", g_failures);
   return g_failures ? 1 : 0;
 }
