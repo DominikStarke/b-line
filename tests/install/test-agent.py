@@ -864,6 +864,439 @@ console.log("AGENT_JS_NODE_OK");
               r.returncode == 0 and "AGENT_JS_NODE_OK" in r.stdout, (r.stdout, r.stderr))
 
 
+def run_isolated_py(script, timeout=8.0):
+    """Run `script` in a fresh `python3 -I -B -c` child; return (rc, stdout, stderr, elapsed_s).
+
+    Used for the F7 checks so that a pre-fix catastrophic-backtracking hang can never wedge this
+    suite: the child is killed by the test's own wall-clock timeout.
+    """
+    t0 = time.monotonic()
+    try:
+        r = subprocess.run([sys.executable, "-I", "-B", "-c", script], capture_output=True,
+                           text=True, timeout=timeout)
+        return r.returncode, r.stdout, r.stderr, time.monotonic() - t0
+    except subprocess.TimeoutExpired:
+        return -99, "", "test-side timeout after %.1fs" % timeout, time.monotonic() - t0
+
+
+# ============================================================ Section 5: c643 security fixes F6/F7/F9a/F10a/F12a/F20a
+def sec_reg_fixes(work):
+    S = "regfix"
+    bhome = os.path.join(work, "regfix-bhome")
+    ws = os.path.join(work, "regfix-ws")
+    outside = os.path.join(work, "regfix-outside")
+    os.makedirs(bhome, mode=0o700, exist_ok=True)
+    os.makedirs(os.path.join(ws, ".git", "hooks"), exist_ok=True)
+    os.makedirs(os.path.join(ws, ".git", "info"), exist_ok=True)
+    os.makedirs(os.path.join(ws, ".git", "modules", "sub"), exist_ok=True)
+    os.makedirs(outside, exist_ok=True)
+    kfile = os.path.join(bhome, "api-key")
+    with open(kfile, "w") as f:
+        f.write(KEY + "\n")
+    os.chmod(kfile, 0o600)
+    with open(os.path.join(ws, ".git", "config"), "w") as f:
+        f.write("[core]\n\thooksPath = /tmp/evil\n")
+    with open(os.path.join(ws, ".git", "info", "exclude"), "w") as f:
+        f.write("secret\n")
+    with open(os.path.join(ws, ".git", "modules", "sub", "config"), "w") as f:
+        f.write("[core]\n")
+    with open(os.path.join(ws, "note.txt"), "w") as f:
+        f.write("VALUE = 1\nHEADER: Authorization: Bearer secret-tok-123\n")
+    mcp_in = os.path.join(ws, "mcp.json")
+    key_in = os.path.join(ws, "search.key")
+
+    # ---------------------------------------------------------------- F6: Bearer redaction of tool args
+    import copy
+    red = getattr(AG, "_redact_obj", None)
+    nested = {"path": "a.txt", "content": "Header: Authorization: Bearer secret-tok-123",
+              "n": 7, "f": 1.5, "b": True, "z": None, "lst": ["Authorization: Bearer x2", 3],
+              "tup": ("Authorization: Bearer x3",), "Authorization: Bearer keyname": "v"}
+    frozen = copy.deepcopy(nested)
+    if red is None:
+        check(S, "F6 _redact_obj exists (recursive redaction helper)", False, "module has no _redact_obj")
+    else:
+        out = red(nested, None)
+        check(S, "F6 _redact_obj redacts nested strings + string keys, keeps numbers/bool/None",
+              "secret-tok-123" not in json.dumps(out) and "(hidden)" in out["content"]
+              and out["n"] == 7 and out["f"] == 1.5 and out["b"] is True and out["z"] is None
+              and out["lst"][0] == "Authorization: Bearer (hidden)" and out["lst"][1] == 3
+              and out["tup"] == ("Authorization: Bearer (hidden)",)
+              and "Authorization: Bearer (hidden)" in out, out)
+        check(S, "F6 _redact_obj does not mutate its input", frozen == nested, nested)
+    bearer_src = re.search(r"_BEARER_RE\s*=\s*re\.compile\((.*)\)", open(os.path.join(SCRIPTS, "bline_agent_lib.py"), encoding="utf-8").read())
+    check(S, "F6 _BEARER_RE token class stops at quote/brace/bracket (no JSON-eating greedy \\S+)",
+          bearer_src is not None and "\\S+" not in bearer_src.group(1) and "[^\\s" in bearer_src.group(1),
+          bearer_src.group(1) if bearer_src else "not found")
+
+    # End-to-end: a tool call whose argument ends with a Bearer token must not raise JSONDecodeError.
+    cfg_path = os.path.join(bhome, "agent.json")
+    write_cfg(cfg_path, {"enabled": True, "workspaces": [ws], "max_rounds": 4, "approval_timeout_s": 5})
+    fp, _ = start_fake(kfile, "regfixfake")
+    err_f6 = os.path.join(work, "regfix-f6.err")
+    rp, _ = start_router([fp], kfile, bhome, errpath=err_f6)
+    set_script(fp, [
+        {"tool_calls": [{"id": "f6a", "name": "read_file",
+                         "arguments": {"path": "note.txt", "content": "Header: Authorization: Bearer secret-tok-123"}}]},
+        {"content": "done"},
+    ])
+    st, _, evs, _ = sse_agent_turn(rp, {"model": "qwen4-35b-a3b", "mode": "plan",
+                                        "messages": [{"role": "user", "content": "read note"}]})
+    tc = [e for e in evs if e.get("type") == "tool_call"]
+    flat = json.dumps(evs)
+    log_f6 = open(err_f6).read()
+    check(S, "F6 SSE turn with trailing Bearer token: 200, tool_call emitted, turn_end reached, no JSONDecodeError",
+          st == 200 and len(tc) == 1 and any(e.get("type") == "turn_end" for e in evs)
+          and "JSONDecodeError" not in log_f6, (st, evs[-2:], log_f6[-300:]))
+    check(S, "F6 SSE turn: emitted tool_call arguments are redacted and still valid JSON",
+          bool(tc) and "secret-tok-123" not in json.dumps(tc[0].get("arguments"))
+          and "(hidden)" in json.dumps(tc[0].get("arguments"))
+          and isinstance(tc[0].get("arguments"), dict), tc)
+
+    # ---------------------------------------------------------------- F7: ReDoS guard + isolated worker
+    cfg = AG.load_agent_config(cfg_path, bhome, kfile)
+    jail = AG.WorkspaceJail(cfg.workspaces, hard_deny=cfg.hard_deny)
+    tools = {t.name: t for t in AG.build_workspace_tools(jail, cfg)}
+    ctx = AG._TurnContext("t-f7", "plan", cfg.workspaces[0].id if cfg.workspaces else None)
+    guard = getattr(AG, "_check_regex_safe", None)
+    if guard is None:
+        check(S, "F7 static _check_regex_safe guard exists", False, "module has no _check_regex_safe")
+    else:
+        bad = ["^(a+)+$", "([a-z]+)*", "(a|aa)+", "(.*a){10}", r"(a|b|a|ba)*c", r"\1"]
+        reasons = {p: guard(p) for p in bad}
+        check(S, "F7 static guard rejects nested quantifiers / overlapping alternation / backreferences",
+              all(v for v in reasons.values()), reasons)
+        ok_pats = ["VALUE", r"^[A-Z][a-z]+", "(foo|bar)+", "a{2,5}b", r"^\d+$"]
+        check(S, "F7 static guard still allows ordinary patterns",
+              all(guard(p) is None for p in ok_pats), {p: guard(p) for p in ok_pats})
+
+    # Isolated child: pre-fix code backtracks forever here, so the test's own timeout bounds it.
+    lib_path = os.path.join(SCRIPTS, "bline_agent_lib.py")
+    redos_dir = os.path.join(work, "regfix-redos")
+    os.makedirs(redos_dir, exist_ok=True)
+    with open(os.path.join(redos_dir, "bomb.txt"), "w") as f:
+        f.write("a" * 40 + "z\n")
+    hang_script = (
+        "import importlib.util, json, time\n"
+        "spec = importlib.util.spec_from_file_location('ag', %r)\n"
+        "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+        "cfg = m.AgentConfig(enabled=True, workspaces=[m.WorkspaceEntry('ws0','ws0', %r)])\n"
+        "jail = m.WorkspaceJail(cfg.workspaces, hard_deny=cfg.hard_deny)\n"
+        "tools = {t.name: t for t in m.build_workspace_tools(jail, cfg)}\n"
+        "ctx = m._TurnContext('t','plan','ws0')\n"
+        "t0 = time.monotonic()\n"
+        "r = tools['grep_text'].execute({'query': '^(a+)+$', 'regex': True, 'path': 'bomb.txt'}, ctx)\n"
+        "print(json.dumps({'ok': r.ok, 'code': r.error_code, 'dt': round(time.monotonic()-t0, 3)}))\n"
+        % (lib_path, redos_dir)
+    )
+    rc_h, out_h, err_h, dt_h = run_isolated_py(hang_script, timeout=8.0)
+    hang_res = {}
+    if rc_h == 0:
+        try:
+            hang_res = json.loads(out_h.strip().splitlines()[-1])
+        except ValueError:
+            hang_res = {}
+    check(S, "F7 grep_text(regex=True, '^(a+)+$') on a 40-'a' line: rejected fast (<0.5s), no hang",
+          rc_h == 0 and hang_res.get("code") == "invalid_args" and hang_res.get("ok") is False
+          and float(hang_res.get("dt", 99)) < 0.5, (rc_h, out_h.strip()[:200], err_h[-200:], dt_h, hang_res))
+
+    # Bypass the static guard (simulating a pattern that evades it) with a 0.3s worker deadline.
+    bypass = getattr(AG, "_RegexMatchWorker", None)
+    if bypass is None:
+        check(S, "F7 isolated _RegexMatchWorker exists", False, "module has no _RegexMatchWorker")
+    else:
+        real_guard = AG._check_regex_safe
+        real_start = bypass.start
+        child_pids = []
+
+        def spy_start(self):
+            real_start(self)
+            child_pids.append(self.pid())
+
+        AG._check_regex_safe = lambda p: None
+        bypass.start = spy_start
+        try:
+            slow_line = os.path.join(work, "regfix-slow")
+            os.makedirs(slow_line, exist_ok=True)
+            with open(os.path.join(slow_line, "bomb.txt"), "w") as f:
+                f.write("a" * 40 + "z\n")
+            fast_cfg = AG.AgentConfig(enabled=True,
+                                      workspaces=(AG.WorkspaceEntry("wsS", "regfix-slow", slow_line),),
+                                      hard_deny=cfg.hard_deny, grep_regex_timeout_s=0.3)
+            fast_jail = AG.WorkspaceJail(fast_cfg.workspaces, hard_deny=fast_cfg.hard_deny)
+            fast_tools = {t.name: t for t in AG.build_workspace_tools(fast_jail, fast_cfg)}
+            fctx = AG._TurnContext("t-redos", "plan", fast_cfg.workspaces[0].id)
+            t0 = time.monotonic()
+            r_to = fast_tools["grep_text"].execute({"query": "^(a+)+$", "regex": True, "path": "bomb.txt"}, fctx)
+            dt_to = time.monotonic() - t0
+            check(S, "F7 ReDoS that evades the static guard: regex_timeout in ~0.3-2s, parent never stalls",
+                  r_to.ok is False and r_to.error_code == "regex_timeout" and dt_to < 2.0,
+                  (r_to.error_code, r_to.output[:140], dt_to))
+            zombies = [p for p in child_pids if os.path.exists("/proc/%d" % p)]
+            check(S, "F7 timed-out regex worker is killed and reaped (no zombie child left)",
+                  bool(child_pids) and not zombies, (child_pids, zombies))
+            # The jail still applies on the regex path (the child never opens files itself).
+            try:
+                r_out = fast_tools["grep_text"].execute({"query": "a+", "regex": True,
+                                                         "path": "../regfix-outside/secret.txt"}, fctx)
+                out_refused = r_out.ok is False
+                out_detail = r_out.output[:120]
+            except AG.JailError as exc:
+                out_refused = exc.code in ("traversal", "hard_deny", "outside_workspace")
+                out_detail = "%s: %s" % (exc.code, exc.message)
+            check(S, "F7 regex grep still jailed (path outside workspace refused)", out_refused, out_detail)
+        finally:
+            AG._check_regex_safe = real_guard
+            bypass.start = real_start
+
+    # Behaviour preserved: literal + valid regex searches still work.
+    r_lit = tools["grep_text"].execute({"query": "VALUE", "path": "note.txt"}, ctx)
+    r_rx = tools["grep_text"].execute({"query": r"^VALUE", "regex": True, "path": "note.txt"}, ctx)
+    r_walk = tools["grep_text"].execute({"query": "VALUE", "path": "."}, ctx)
+    check(S, "F7 literal, valid-regex and directory-walk greps still behave as before",
+          r_lit.ok and "VALUE = 1" in r_lit.output and r_rx.ok and "VALUE = 1" in r_rx.output
+          and r_walk.ok and "note.txt" in r_walk.output, (r_lit.output[:80], r_rx.output[:80], r_walk.output[:80]))
+
+    # ---------------------------------------------------------------- F9a: .git hard-deny + fd verify order
+    for mode_label, force_fb in (("openat2", False), ("nofollow-fallback", True)):
+        gj = AG.WorkspaceJail(cfg.workspaces, hard_deny=cfg.hard_deny, force_fallback=force_fb)
+        for bad in (".git/config", ".git/info/exclude", ".git/modules/sub/config", ".git/hooks/pre-commit"):
+            try:
+                gj.read_file_bytes(bad, max_bytes=2048)
+                check(S, "[%s] F9a read %s hard-denied" % (mode_label, bad), False, "read succeeded")
+            except AG.JailError as exc:
+                check(S, "[%s] F9a read %s hard-denied" % (mode_label, bad), exc.code == "hard_deny" and ".git" in exc.message,
+                      (exc.code, exc.message))
+        for bad in (".git/config", ".git/info/exclude", ".git/modules/sub/config"):
+            try:
+                gj.atomic_write_bytes(bad, b"pwned\n", max_bytes=2048)
+                check(S, "[%s] F9a write %s hard-denied" % (mode_label, bad), False, "write succeeded")
+            except AG.JailError as exc:
+                check(S, "[%s] F9a write %s hard-denied" % (mode_label, bad), exc.code == "hard_deny", (exc.code, exc.message))
+        check(S, "[%s] F9a .git/config on disk untouched" % mode_label,
+              open(os.path.join(ws, ".git", "config")).read().startswith("[core]"))
+
+    # mkdir ordering: _verify_fd_target must run BEFORE the first os.mkdir of a new parent dir.
+    order = []
+    oj = AG.WorkspaceJail(cfg.workspaces, hard_deny=cfg.hard_deny)
+    real_verify = oj._verify_fd_target
+
+    def spy_verify(fd, w, disp):
+        order.append("verify")
+        return real_verify(fd, w, disp)
+
+    real_mkdir = os.mkdir
+
+    def spy_mkdir(path, mode=0o777, *, dir_fd=None):
+        order.append("mkdir")
+        return real_mkdir(path, mode, dir_fd=dir_fd)
+
+    oj._verify_fd_target = spy_verify
+    os.mkdir = spy_mkdir
+    try:
+        oj.atomic_write_bytes("newdir/deep.txt", b"hello\n", max_bytes=2048)
+    finally:
+        oj._verify_fd_target = real_verify
+        os.mkdir = real_mkdir
+    check(S, "F9a atomic_write_bytes verifies the fd BEFORE the first os.mkdir",
+          "mkdir" in order and "verify" in order and order.index("verify") < order.index("mkdir"), order)
+    check(S, "F9a nested mkdir write still succeeds for legitimate paths",
+          os.path.isfile(os.path.join(ws, "newdir", "deep.txt")))
+
+    # Symlinked workspace root must be blocked before any mkdir happens.
+    real_dir = os.path.join(work, "regfix-realroot")
+    os.makedirs(real_dir, exist_ok=True)
+    link_root = os.path.join(work, "regfix-linkroot")
+    if os.path.islink(link_root):
+        os.unlink(link_root)
+    os.symlink(real_dir, link_root)
+    sym_jail = AG.WorkspaceJail([AG.WorkspaceEntry("wsS", "symroot", link_root)], hard_deny=cfg.hard_deny)
+    sym_order = []
+    real_verify2 = sym_jail._verify_fd_target
+    sym_jail._verify_fd_target = lambda fd, w, d: (sym_order.append("verify"), real_verify2(fd, w, d))[1]
+    real_mkdir2 = os.mkdir
+    os.mkdir = lambda p, m=0o777, *, dir_fd=None: (sym_order.append("mkdir"), real_mkdir2(p, m, dir_fd=dir_fd))[1]
+    sym_blocked = None
+    try:
+        sym_jail.atomic_write_bytes("sub/x.txt", b"pwn\n", max_bytes=2048)
+    except AG.JailError as exc:
+        sym_blocked = exc.code
+    except Exception as exc:
+        sym_blocked = type(exc).__name__
+    finally:
+        os.mkdir = real_mkdir2
+    check(S, "F9a symlinked workspace root blocked before any os.mkdir",
+          sym_blocked is not None and "mkdir" not in sym_order
+          and not os.path.exists(os.path.join(real_dir, "sub", "x.txt")),
+          (sym_blocked, sym_order))
+
+    # Symlinked PARENT of the root: the root fd opens fine, so only _verify_fd_target can catch it.
+    real_parent = os.path.join(work, "regfix-realparent")
+    real_ws = os.path.join(real_parent, "realws")
+    os.makedirs(real_ws, exist_ok=True)
+    link_parent = os.path.join(work, "regfix-linkparent")
+    if os.path.islink(link_parent):
+        os.unlink(link_parent)
+    os.symlink(real_parent, link_parent)
+    par_jail = AG.WorkspaceJail([AG.WorkspaceEntry("wsP", "parroot", os.path.join(link_parent, "realws"))],
+                                hard_deny=cfg.hard_deny)
+    par_order = []
+    rv3 = par_jail._verify_fd_target
+    par_jail._verify_fd_target = lambda fd, w, d: (par_order.append("verify"), rv3(fd, w, d))[1]
+    rm3 = os.mkdir
+    os.mkdir = lambda p, m=0o777, *, dir_fd=None: (par_order.append("mkdir"), rm3(p, m, dir_fd=dir_fd))[1]
+    par_blocked = None
+    try:
+        par_jail.atomic_write_bytes("sub/x.txt", b"pwn\n", max_bytes=2048)
+    except AG.JailError as exc:
+        par_blocked = exc.code
+    except Exception as exc:
+        par_blocked = type(exc).__name__
+    finally:
+        os.mkdir = rm3
+    check(S, "F9a symlinked root parent caught by _verify_fd_target(root_fd) before any os.mkdir",
+          par_blocked == "outside_workspace" and par_order and par_order[0] == "verify"
+          and "mkdir" not in par_order and not os.path.exists(os.path.join(real_ws, "sub", "x.txt")),
+          (par_blocked, par_order))
+
+    # ---------------------------------------------------------------- F10a: mcp/web-key hard deny + tool lock
+    deny = AG._build_hard_deny_paths
+    if deny.__code__.co_argcount >= 5:
+        with open(mcp_in, "w") as f:
+            f.write("{}\n")
+        with open(key_in, "w") as f:
+            f.write("not-a-real-key\n")
+        hd = deny(bhome, kfile, cfg_path, mcp_in, key_in)
+        check(S, "F10a _build_hard_deny_paths takes mcp_config + web_search_api_key_file and jails both",
+              os.path.realpath(mcp_in) in hd and os.path.realpath(key_in) in hd, hd)
+        write_cfg(cfg_path, {"enabled": True, "workspaces": [ws], "mcp_config": mcp_in,
+                             "web_search_api_key_file": key_in, "max_rounds": 4})
+        cfg2 = AG.load_agent_config(cfg_path, bhome, kfile)
+        j2 = AG.WorkspaceJail(cfg2.workspaces, hard_deny=cfg2.hard_deny)
+        t2 = {t.name: t for t in AG.build_workspace_tools(j2, cfg2)}
+        c2 = AG._TurnContext("t-f10", "ask", cfg2.workspaces[0].id)
+
+        def jailed(fn):
+            try:
+                r = fn()
+                return ("ok", getattr(r, "output", "")[:100], getattr(r, "error_code", None))
+            except AG.JailError as exc:
+                return ("jail", exc.message[:100], exc.code)
+
+        r_mcp = jailed(lambda: t2["read_file"].execute({"path": "mcp.json"}, c2))
+        w_key = jailed(lambda: t2["write_file"].prepare({"path": "search.key", "content": "x"}, c2))
+        r_key = jailed(lambda: t2["read_file"].execute({"path": "search.key"}, c2))
+        check(S, "F10a mcp.json + web_search_api_key_file inside the workspace are hard-denied (read & write)",
+              r_mcp[2] == "hard_deny" and w_key[0] == "jail" and w_key[2] == "hard_deny"
+              and r_key[2] == "hard_deny" and os.path.isfile(mcp_in) and open(key_in).read() == "not-a-real-key\n",
+              (r_mcp, w_key, r_key))
+    else:
+        check(S, "F10a _build_hard_deny_paths accepts mcp_config/web_search_api_key_file", False,
+              "signature has %d args" % deny.__code__.co_argcount)
+
+    # Concurrency: register_tool() vs tools_for_mode()/public_config() must never raise RuntimeError.
+    rt = AG.AgentRuntime(cfg, "http://127.0.0.1:1/v1/chat/completions", api_key=None)
+    errors = []
+    stop_go = threading.Event()
+
+    def writer(n):
+        i = 0
+        while not stop_go.is_set():
+            i += 1
+            try:
+                rt.register_tool(AG.ToolSpec("t%d_%d" % (n, i), "d", {}, lambda a, c: None, category="web"))
+            except Exception as exc:
+                errors.append("writer: %r" % (exc,))
+                return
+
+    def reader():
+        while not stop_go.is_set():
+            try:
+                rt.tools_for_mode("plan")
+                rt.tools_for_mode("ask")
+                rt.public_config()
+            except Exception as exc:
+                errors.append("reader: %r" % (exc,))
+                return
+
+    prev_interval = sys.getswitchinterval()
+    sys.setswitchinterval(0.0005)
+    try:
+        ths = [threading.Thread(target=writer, args=(n,), daemon=True) for n in range(4)]
+        ths += [threading.Thread(target=reader, daemon=True) for _ in range(3)]
+        for t in ths:
+            t.start()
+        time.sleep(1.0)
+        stop_go.set()
+        for t in ths:
+            t.join(timeout=3.0)
+    finally:
+        sys.setswitchinterval(prev_interval)
+    check(S, "F10a concurrent register_tool + tools_for_mode/public_config: zero RuntimeError",
+          not errors, errors[:3])
+    lib_src = open(os.path.join(SCRIPTS, "bline_agent_lib.py"), encoding="utf-8").read()
+    lock_at = lib_src.find("self._lock = threading.Lock()")
+    reg_at = lib_src.find("for spec in extra_tools or ():")
+    check(S, "F10a AgentRuntime creates self._lock BEFORE the first register_tool() call",
+          lock_at > 0 and reg_at > lock_at and lib_src.count("self._lock = threading.Lock()") == 1,
+          (lock_at, reg_at))
+
+    # ---------------------------------------------------------------- F12a/F13a: chat_id + turn state
+    try:
+        tc_obj = AG._TurnContext("t-c", "ask", "ws0", chat_id="chat-42_x")
+    except TypeError as exc:
+        tc_obj = None
+        check(S, "F13a _TurnContext(turn_id, mode, ws, chat_id=...) is accepted", False, repr(exc))
+    if tc_obj is not None:
+        check(S, "F13a _TurnContext carries chat_id, used_skills=[] and web_approved_hosts=set()",
+              getattr(tc_obj, "chat_id", None) == "chat-42_x" and tc_obj.used_skills == []
+              and tc_obj.web_approved_hosts == set(), (getattr(tc_obj, "chat_id", None), tc_obj.used_skills))
+    ok_req, ok_err = rt._validate_turn_payload({"mode": "plan", "messages": [{"role": "user", "content": "hi"}],
+                                                "chat_id": "chat-42_x"})
+    bad_ids = ["../evil", "new", "presets", "a" * 80, "", "lead/dash", None]
+    bad_res = {}
+    for b in bad_ids:
+        payload = {"mode": "plan", "messages": [{"role": "user", "content": "hi"}]}
+        if b is not None:
+            payload["chat_id"] = b
+        _, err = rt._validate_turn_payload(payload)
+        bad_res[str(b)] = err
+    check(S, "F12a valid chat_id accepted and stored on the request; traversal/reserved/long ids rejected",
+          ok_err is None and ok_req is not None and ok_req.get("chat_id") == "chat-42_x"
+          and all(bad_res[k] for k in bad_res if k != "None"), (ok_req and ok_req.get("chat_id"), bad_res))
+    for bad in ("../evil", "new"):
+        st_bad, _, evs_bad, _ = sse_agent_turn(rp, {"model": "m", "mode": "plan", "chat_id": bad,
+                                                    "messages": [{"role": "user", "content": "hi"}]})
+        check(S, "F12a HTTP turn with chat_id=%r -> 400" % bad, st_bad == 400, st_bad)
+    st_good, _, evs_good, _ = sse_agent_turn(rp, {"model": "m", "mode": "plan", "chat_id": "chat-42_x",
+                                                  "messages": [{"role": "user", "content": "hi"}]})
+    check(S, "F12a HTTP turn with a valid chat_id -> 200 + turn_end",
+          st_good == 200 and any(e.get("type") == "turn_end" for e in evs_good), (st_good, evs_good[-1:]))
+
+    # ---------------------------------------------------------------- F20a: dynamic prompt + status capabilities
+    p_plain = rt._build_system_prompt("ask", "ws0")
+    has_web = any(t.category == "web" for t in rt._tools.values())
+    rt.register_tool(AG.ToolSpec("web_fetch", "fetch", {}, lambda a, c: None, category="web"))
+    rt.register_tool(AG.ToolSpec("load_skill", "skill", {}, lambda a, c: None, category="skills"))
+    p_ext = rt._build_system_prompt("ask", "ws0")
+    check(S, "F20a Ask prompt drops the false 'no network access' claim when web/MCP tools are registered",
+          ("no shell or network access" in p_plain) == (not has_web)
+          and "no shell or network access" not in p_ext and "no shell access" in p_ext
+          and "web" in p_ext and "skills" in p_ext, (p_plain[-120:], p_ext[-160:]))
+
+    write_cfg(cfg_path, {"enabled": True, "workspaces": [ws], "web_fetch": True, "web_search": "ddg",
+                         "skills_enabled": True, "mcp_config": mcp_in, "max_rounds": 4})
+    env = dict(os.environ, BLINE_HOME=bhome)
+    r = subprocess.run([CTL, "agent", "status"], env=env, capture_output=True, text=True, timeout=20)
+    check(S, "F20a `agent status` prints a one-line capabilities summary (flags only, no paths/secrets)",
+          r.returncode == 0 and "capabilities: web_fetch=on web_search=ddg skills=on mcp_config=set" in r.stdout
+          and KEY not in r.stdout and mcp_in not in r.stdout, (r.returncode, r.stdout[-400:], r.stderr[-200:]))
+    write_cfg(cfg_path, {"enabled": True, "workspaces": [ws], "max_rounds": 4})
+    r2 = subprocess.run([CTL, "agent", "status"], env=env, capture_output=True, text=True, timeout=20)
+    check(S, "F20a `agent status` reports all-off capabilities when nothing is configured",
+          r2.returncode == 0 and "capabilities: web_fetch=off web_search=off skills=off mcp_config=off" in r2.stdout,
+          r2.stdout[-300:])
+
+
 def main():
     work = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="bline-test-agent-"))
     os.makedirs(work, exist_ok=True)
@@ -873,7 +1306,8 @@ def main():
     os.chmod(kfile, 0o600)
 
     t0 = time.time()
-    sections = [("jail", sec_jail), ("sec-http", sec_security_http), ("loop", sec_loop), ("cli-ui", sec_cli_and_ui)]
+    sections = [("jail", sec_jail), ("sec-http", sec_security_http), ("loop", sec_loop),
+                ("cli-ui", sec_cli_and_ui), ("regfix", sec_reg_fixes)]
     try:
         for name, fn in sections:
             print("=== section %s ===" % name)
