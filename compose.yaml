@@ -92,6 +92,9 @@ services:
   ui:
     <<: *xenithium
     profiles: ["ui"]
+    # no GPU device node: the Web UI is a Python HTTP proxy in front of the server, it never opens a card. Empty here so
+    # it overrides the anchor's /dev/dri (compose.wsl.yaml overrides `server` and `tools` only, and WSL2 has no /dev/dri).
+    devices: []
     # the Web UI + API proxy (scripts/bline-ui.py) in front of the server: it serves /ui and proxies /v1 to the
     # server over the compose network, reading the same API key read-only; the port is published on loopback only
     command: ["python3", "-I", "scripts/bline-ui.py", "--listen", "0.0.0.0:${XEN_UI_PORT:-8001}",

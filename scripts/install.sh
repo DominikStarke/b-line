@@ -1250,22 +1250,40 @@ mark_done checks
 # A pinned release is used only when scripts/bline-engine-fetch.py check-compat says this host fits it: the CPU, the
 # OS, the kernel, glibc, a GPU with one of the pin's PCI device ids, the NEO compute runtime in NEO_DIR and the oneAPI
 # release. The oneAPI version comes from the compiler when there is one, else from the oneAPI runtime libraries on disk
-# (the newest <root>/<component>/<version> folder whose lib/ holds libdnnl.so*), so a machine that has only the runtime
-# - all the prebuilt path needs - is described too. USE_PREBUILT=1 with ENGINE_REASON carrying why not: step 2 then
-# installs the runtime libraries only, and step 3 downloads and verifies the release instead of compiling.
+# (the newest release folder under ONEAPI_ROOT that carries the run-time libraries; see oneapi_runtime_ver below), so a
+# machine that has only the runtime - all the prebuilt path needs - is described too. USE_PREBUILT=1 with ENGINE_REASON
+# carrying why not: step 2 then installs the runtime libraries only, and step 3 downloads and verifies the release
+# instead of compiling.
 ENGINE_MANIFEST=${BLINE_ENGINE_MANIFEST:-$DATA/engine-release.json}
 USE_PREBUILT=0; ENGINE_REASON=; ONEAPI_RT=
 oneapi_find() { ( set +eu; . "$REPO/scripts/oneapi-env.sh" >/dev/null 2>&1; command -v icpx >/dev/null 2>&1 && icpx --version 2>/dev/null | head -1 ) 2>/dev/null || true; }
-# oneapi_runtime_ver ROOT : the newest oneAPI release (YYYY.M) under ROOT with libdnnl.so* in its lib/
+# oneapi_runtime_ver ROOT : the newest oneAPI release (YYYY.M) under ROOT whose run-time libraries are installed.
+# Three layouts on disk, all accepted: the umbrella one (ROOT/<ver>/lib/libdnnl.so*, one level below the root), the
+# apt component one (ROOT/<component>/<ver>/lib/, oneDNN's libdnnl.so* or the SYCL runtime's libsycl.so*) and a
+# runtime-only apt install (install-deps.sh --runtime), where the two components carry DIFFERENT releases: the SYCL
+# runtime is compiler/2026.2/lib/libsycl.so* while oneDNN is dnnl/2026.1/lib/libdnnl.so*. Scanning libdnnl.so* alone
+# would then report 2026.1 and check-compat would reject a host that does run the pinned 2026.2 engine. Nothing at all
+# is reported when no libdnnl.so* is anywhere under ROOT: a host without the oneDNN runtime is not a runtime host.
 oneapi_runtime_ver() {
-  local root=$1 c v f names=()
+  local root=$1 c v f dnnl= names=()
   [ -d "$root" ] || return 0
+  for f in "$root"/*/lib/libdnnl.so* "$root"/*/*/lib/libdnnl.so*; do
+    if [ -e "$f" ]; then dnnl=$f; break; fi
+  done
+  [ -n "$dnnl" ] || return 0
   mapfile -t names < <( { for c in "$root"/*/; do
                            c=${c%/}; [ -d "$c" ] || continue
                            for v in "$c"/*/; do
                              v=${v%/}; [ -d "$v/lib" ] || continue
-                             for f in "$v"/lib/libdnnl.so*; do [ -e "$f" ] || continue; printf '%s\n' "${v##*/}"; break; done
+                             for f in "$v"/lib/libdnnl.so* "$v"/lib/libsycl.so*; do
+                               [ -e "$f" ] || continue
+                               printf '%s\n' "${v##*/}"; break
+                             done
                            done
+                         done
+                         for v in "$root"/*/; do
+                           v=${v%/}; [ -d "$v/lib" ] || continue
+                           for f in "$v"/lib/libdnnl.so*; do [ -e "$f" ] || continue; printf '%s\n' "${v##*/}"; break; done
                          done; } | grep -E '^[0-9]{4}\.[0-9]+' | sort -u -V )
   if [ "${#names[@]}" -gt 0 ]; then printf '%s' "${names[-1]}"; fi
   return 0
@@ -1339,7 +1357,7 @@ else
 fi
 if [ -n "$ICPX" ] && [[ $ICPX == *2026.2* ]]; then ok "oneAPI 2026.2 found ($ICPX)"
 elif [ $USE_PREBUILT = 1 ] && [ -z "$ICPX" ] && [ -n "$ONEAPI_RT" ]; then
-  ok "oneAPI runtime $ONEAPI_RT found under ${ONEAPI_ROOT:-/opt/intel/oneapi} (libdnnl.so*): the pinned prebuilt engine runs on the runtime libraries, so no oneAPI package is installed here"
+  ok "oneAPI runtime $ONEAPI_RT found under ${ONEAPI_ROOT:-/opt/intel/oneapi} (libdnnl.so* / libsycl.so*): the pinned prebuilt engine runs on the runtime libraries, so no oneAPI package is installed here"
 else
   if [ -n "$ICPX" ]; then warn "found a different oneAPI compiler: $ICPX. B-Line needs 2026.2."; else info "oneAPI 2026.2 (Intel's compiler and oneDNN) was not found."; fi
   info "How to get it (Intel's official apt repository, needs root):"

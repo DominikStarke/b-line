@@ -99,6 +99,11 @@ jobs:
           print("all six labels are the expected values")
           PY
           docker run --rm --entrypoint /bin/sh "$img" -c 'test -s /opt/xenithium/LICENSE && test -s /opt/xenithium/NOTICE && echo "LICENSE and NOTICE ship in the image"'
+      - name: Check the Web UI runs in the image (python3 + bline-ui.py)
+        run: |
+          set -euo pipefail
+          img="${IMAGE}:${GITHUB_REF_NAME}"
+          docker run --rm --entrypoint python3 "$img" -I scripts/bline-ui.py --help >/dev/null && echo "python3 + bline-ui.py OK"
       - name: Log in to ghcr.io
         if: github.ref_type == 'tag'
         env:

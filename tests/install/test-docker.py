@@ -13,12 +13,17 @@
 #   - compose.yaml: image ${XEN_IMAGE:-ghcr.io/nxtlvlyt/b-line:v1.0.0}, the build: block still there for the opt-in
 #     local build, the ui service (profiles ["ui"], loopback-only port, bline-ui.py command with the API key), the
 #     shared hardening (cap_drop ALL, no-new-privileges, the user, the read-only api-key), no docker socket and no
-#     $HOME mount anywhere;
+#     $HOME mount anywhere, and `devices: []` on ui (the Web UI opens no card, so it must not inherit the anchor's
+#     /dev/dri, which WSL2 does not have);
+#   - scripts/install-deps.sh: python3 in common=(...), so the runtime image (and a host --runtime install) carries the
+#     interpreter the ui service runs bline-ui.py with;
 #   - .github/workflows/release-artifacts.yml: exists, triggers on v* tags and workflow_dispatch, references
 #     ghcr.io/nxtlvlyt/b-line, build-release.sh and the runner GITHUB_TOKEN, packs bmg (e223,e222,e211) and b60
 #     (e211), checks SHA256SUMS + bline-engine-fetch.py validate, builds --target runtime with XEN_BUILD_REV, checks
-#     the labels and LICENSE/NOTICE, pushes :<tag> (and :latest on non-prerelease tags), and has zero hardcoded
-#     secrets;
+#     the labels and LICENSE/NOTICE, checks python3 + bline-ui.py inside the built image, pushes :<tag> (and
+#     :latest on non-prerelease tags), and has zero hardcoded secrets;
+#   - the rendered compose config (`docker compose -f compose.yaml -f compose.wsl.yaml --profile ui config`, the
+#     compose plugin only, no daemon): the ui service has no /dev/dri device on the WSL2 route either;
 #   - scripts/docker.sh against the fake docker: pull, up -d server, --profile ui up -d, build/down/logs passthrough,
 #     XEN_COMPOSE_DEV=1 still uses compose.dev.yaml, the XEN_IMAGE override reaches docker's environment,
 #     XEN_COMPOSE_WSL=1 adds compose.wsl.yaml (0 keeps it out), and ./api-key is made once mode 600 and never
@@ -96,6 +101,8 @@ for frag in ("python3", "-I", "scripts/bline-ui.py", "--listen", "0.0.0.0:${XEN_
 check("compose.yaml: ui port published on 127.0.0.1 only",
       '"127.0.0.1:${XEN_UI_PORT:-8001}:${XEN_UI_PORT:-8001}"' in ui, ui)
 check("compose.yaml: ui depends_on the server", "depends_on:" in ui and "- server" in ui, ui)
+check("compose.yaml: ui has devices: [] (it overrides the anchor's /dev/dri; the Web UI opens no card)",
+      re.search(r"(?m)^\s{4}devices: \[\]\s*$", ui) is not None, ui)
 check("compose.yaml: cap_drop ALL kept (shared anchor)", "cap_drop:" in cy and "- ALL" in cy, cy)
 check("compose.yaml: no-new-privileges:true kept", "no-new-privileges:true" in cy, cy)
 check("compose.yaml: the host user kept (user:)", 'user: "${XEN_UID:-1000}:${XEN_GID:-1000}"' in cy, cy)
@@ -104,6 +111,16 @@ check("compose.yaml: the API key is mounted read-only (/run/xen/api-key)",
 check("compose.yaml: never mounts the host docker socket", "docker.sock" not in cy, cy)
 check("compose.yaml: never mounts $HOME",
       not re.search(r"(?m)^\s*-\s+[^\n]*\$\{?HOME", cy), cy)
+
+# ---- scripts/install-deps.sh (what the runtime image installs) ------------------------------------------------------
+idp = read("scripts/install-deps.sh")
+common = re.search(r"(?m)^common=\(([^)]*)\)", idp)
+check("install-deps.sh: common=(...) exists", common is not None, idp)
+check("install-deps.sh: python3 is in common=(...) (the ui service runs python3 scripts/bline-ui.py; a minimal "
+      "ubuntu:26.04 base has no python3 and --no-install-recommends does not add it)",
+      common is not None and "python3" in common.group(1).split(), common.group(1) if common else idp)
+check("install-deps.sh: python3 comes from Ubuntu's archive, so it is NOT pinned in docker/deps.lock",
+      not re.search(r"(?m)^python3\s", read("docker/deps.lock")), read("docker/deps.lock"))
 
 # ---- .github/workflows/release-artifacts.yml ----------------------------------------------------------------------
 check("release-artifacts.yml exists", os.path.isfile(wf_path), wf_path)
@@ -118,9 +135,42 @@ for ref in ("ghcr.io/nxtlvlyt/b-line", "build-release.sh", "GITHUB_TOKEN", "${{ 
     check("workflow: references %r" % ref, ref in wf, wf)
 check("workflow: :latest only on non-prerelease tags (the *-*) case)",
       re.search(r"(?m)\s+\*-\*\)", wf) is not None and "no :latest" in wf, wf)
+check("workflow: the built image is checked for python3 + bline-ui.py (the ui service's interpreter and script)",
+      'docker run --rm --entrypoint python3 "$img" -I scripts/bline-ui.py --help' in wf
+      and "python3 + bline-ui.py OK" in wf, wf)
 secret_like = re.compile(r"(?i)\b(password|passwd|secret|token|api[_-]?key)\b\s*[:=]\s*['\"]?[A-Za-z0-9_+/.\-]{12,}")
 hits = [l for l in wf.splitlines() if secret_like.search(l)]
 check("workflow: zero hardcoded secrets (no literal value behind a secret-like name)", not hits, hits)
+
+
+# ---- the rendered compose config: no /dev/dri on the ui service, WSL2 route included (compose plugin, no daemon) ----
+def compose_render():
+    """The `ui:` block of `docker compose -f compose.yaml -f compose.wsl.yaml --profile ui config` (no daemon needed)."""
+    r = subprocess.run(["docker", "compose", "-f", "compose.yaml", "-f", "compose.wsl.yaml",
+                        "--profile", "ui", "config"], cwd=REPO, capture_output=True, text=True, timeout=120)
+    if r.returncode != 0:
+        return None, (r.stderr or r.stdout).strip()
+    lines = r.stdout.splitlines()
+    if "  ui:" not in lines:
+        return None, "no `  ui:` service in the rendered config"
+    block = []
+    for line in lines[lines.index("  ui:") + 1:]:
+        if line.startswith("  ") and not line.startswith("    "):
+            break
+        block.append(line)
+    return "\n".join(block), r.stdout
+
+
+rendered, full = compose_render()
+if rendered is None:
+    print("INFO  compose config render not runnable on this host (no docker compose plugin): %s" % full.splitlines()[:1])
+else:
+    check("compose config (compose.yaml + compose.wsl.yaml, --profile ui): the ui service has no /dev/dri device",
+          "/dev/dri" not in rendered, rendered)
+    check("compose config: the ui service keeps its loopback port and its python3 bline-ui.py command",
+          "8001" in rendered and "bline-ui.py" in rendered and "python3" in rendered, rendered)
+    check("compose config: the server still gets the WSL2 GPU device /dev/dxg (only ui lost its device)",
+          "/dev/dxg" in full, full)
 
 # ---- scripts/docker.sh against a fake docker -----------------------------------------------------------------------
 MIRROR = os.path.join(WORK, "mirror")

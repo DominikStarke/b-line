@@ -45,6 +45,13 @@ Then open `http://127.0.0.1:8001/ui`. The service carries the same hardening as 
 `no-new-privileges:true`, your user (`XEN_UID`/`XEN_GID`), the API key read-only, no docker socket, no host process
 table, no host network, no `$HOME` mount.
 
+The `ui` service gets **no GPU device node** (`devices: []` in `compose.yaml`): it is a Python HTTP proxy in front of
+the server and never opens a card, so it does not inherit the `server` anchor's `/dev/dri`. That also makes it work on
+**WSL2**, where there is no `/dev/dri` at all (the card is `/dev/dxg`; `compose.wsl.yaml` replaces the device on
+`server` and `tools` only — see [wsl.md](wsl.md)). The image carries `python3` (installed by
+`scripts/install-deps.sh --runtime`, which the runtime stage runs) because that is what runs `scripts/bline-ui.py`; the
+release CI checks it inside the built image on every tag.
+
 ## Build the image locally (opt-in)
 
 `build` stays opt-in: it compiles the engine here (first build ~6 min on 32 cores, then the host test gates run as part
