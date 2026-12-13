@@ -125,13 +125,13 @@ OUT=$(BLINE_HOME="$W0" BLINE_FAKE_DISK_GB=500 "$RR/scripts/bline-ctl.sh" update 
 chk "update on a folder that is not a git checkout refuses with exit 2, nothing changed" \
   bash -c "[ $RC = 2 ] && grep -q 'no upstream branch' <<<\"\$1\"" _ "$OUT"
 OUT=$(BLINE_HOME="$W0" "$RR/scripts/bline-ctl.sh" --help 2>&1); RC=$?
-chk "bline-ctl.sh --help works without a layout and lists models and doctor" \
-  bash -c "[ $RC = 0 ] && grep -q 'models|doctor \[--live|--json\]' <<<\"\$1\"" _ "$OUT"
+chk "bline-ctl.sh --help works without a layout and lists models, agent and doctor" \
+  bash -c "[ $RC = 0 ] && grep -q 'models|agent|doctor \[--live|--json\]' <<<\"\$1\"" _ "$OUT"
 printf 'repo=%s\nscripts=%s\nmodel=x\ndrafter=\nkeyfile=%s\nhost=127.0.0.1\ncopy_host=127.0.0.1\nport=1\nspill_gib=off\nshare_host=0\nbuild=%s\n' "$RR" "$RR/scripts" "$W0/api-key" "$W0/build" > "$W0/layout"
 : > "$W0/api-key"
 OUT=$(BLINE_HOME="$W0" "$RR/scripts/bline-ctl.sh" badcmd 2>&1); RC=$?
-chk "bline-ctl.sh usage names models, doctor, update, check-settings and reset-settings" \
-  bash -c "[ $RC = 2 ] && grep -q 'models|doctor \[--live|--json\]' <<<\"\$1\" && grep -q 'update|check-settings|reset-settings' <<<\"\$1\"" _ "$OUT"
+chk "bline-ctl.sh usage names models, agent, doctor, update, check-settings and reset-settings" \
+  bash -c "[ $RC = 2 ] && grep -q 'models|agent|doctor \[--live|--json\]' <<<\"\$1\" && grep -q 'update|check-settings|reset-settings' <<<\"\$1\"" _ "$OUT"
 mv "$RR/scripts/bline-update.py" "$W0/bu-moved"
 OUT=$(BLINE_HOME="$W0" "$RR/scripts/bline-ctl.sh" status 2>&1); RC=$?
 mv "$W0/bu-moved" "$RR/scripts/bline-update.py"
