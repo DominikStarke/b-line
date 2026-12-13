@@ -138,6 +138,10 @@
      absent or the server has agent.json off: every agent path below is then skipped and plain chat runs.
      Zero storage access: Bearer headers come from bearer() (Core.auth), never from the DOM. */
   var agentCtrl = null;
+
+  /* Read-only SKILL.md chips from /ui/assets/agent-web.js (window.BLineAgentWeb). Null when that asset
+     is absent or skills_enabled is off: no chips, no extra request, plain chat unchanged. */
+  var skillsCtrl = null;
   var logRenderGen = 0;
   var dragDepth = 0;
 
@@ -2991,27 +2995,69 @@
     });
   }
 
+  /* Composer-selected skills become one system block ahead of the chat's own system prompt. */
+  function combineSystemPrompt(basePrompt, skillText) {
+    var base = String(basePrompt || "").trim();
+    var extra = String(skillText || "").trim();
+    if (base && extra) { return base + "\n\n" + extra; }
+    return base || extra;
+  }
+
+  function attachUsedSkillPills(turn, usedList) {
+    if (!skillsCtrl || !Array.isArray(usedList) || usedList.length === 0) { return; }
+    skillsCtrl.attachUsedSkills(turn.root, usedList);
+  }
+
+  /* With skill chips selected the SKILL.md bodies must be fetched first (one async hop); with none
+     selected the stream starts synchronously exactly as before (zero added delay). */
   function streamCompletion(activeDoc, isNew, wireHistory) {
+    var hasSkills = !!(skillsCtrl && skillsCtrl.state.enabled
+                       && Object.keys(skillsCtrl.state.selected).length > 0);
+    if (!hasSkills) {
+      return startStream(activeDoc, isNew, wireHistory, null);
+    }
+    return skillsCtrl.resolveSelectedSkills().then(function (skPack) {
+      return startStream(activeDoc, isNew, wireHistory, skPack || null);
+    }).catch(function () {
+      return startStream(activeDoc, isNew, wireHistory, null);
+    });
+  }
+
+  function startStream(activeDoc, isNew, wireHistory, skPack) {
     var turn = beginAssistantTurn();
+    var sysPrompt = combineSystemPrompt(activeDoc.system_prompt, skPack ? skPack.systemText : "");
+    var usedSkills = (skPack && Array.isArray(skPack.used)) ? skPack.used.slice() : [];
+    var seenSkills = {};
+    var i;
+    for (i = 0; i < usedSkills.length; i += 1) {
+      seenSkills[String(usedSkills[i] && usedSkills[i].slug)] = true;
+    }
+    function noteUsedSkill(sk) {
+      if (!sk || !sk.slug || seenSkills[sk.slug]) { return; }
+      seenSkills[sk.slug] = true;
+      usedSkills.push({ slug: sk.slug, name: sk.name || sk.slug });
+    }
 
     /* Agent mode (Plan or Ask): the turn goes to /ui/api/agent/turn, which streams the same SSE
        events plus tool cards. Chat mode keeps the fast direct /v1/chat/completions path below. */
     if (agentCtrl && agentCtrl.state.enabled && agentCtrl.state.mode !== "chat") {
       state.inflight = new AbortController();
       setBusy(true);
-      var agentPayload = buildChatBody(state.model, buildWireMessages(wireHistory, activeDoc.system_prompt));
+      var agentPayload = buildChatBody(state.model, buildWireMessages(wireHistory, sysPrompt));
       agentPayload.mode = agentCtrl.state.mode;
       agentPayload.workspace = agentCtrl.state.workspace || undefined;
       return agentCtrl.sendTurn(turn, agentPayload, {
         appendReasoning: appendReasoning,
         appendContent: appendContent,
         httpErrorText: httpErrorText,
+        onUsedSkill: noteUsedSkill,
         setChatMsg: function (m, cls) { setMsg($("chat-msg"), m, cls); },
         finishAssistantTurn: function (t, aborted, msg) {
           finishAssistantTurn(t, aborted, msg);
           if (t.usage) { chatState.lastUsage = t.usage; }
         },
         onAssistantComplete: function (finalText) {
+          attachUsedSkillPills(turn, usedSkills);
           var text = (typeof finalText === "string" && finalText) ? finalText : turn.content;
           state.history.push({ role: "assistant", content: text });
           activeDoc.messages.push({
@@ -3040,7 +3086,8 @@
 
     var reqHeaders = bearer();
     reqHeaders["Content-Type"] = "application/json";
-    var bodyObj = buildChatBody(state.model, buildWireMessages(wireHistory, activeDoc.system_prompt));
+    var bodyObj = buildChatBody(state.model, buildWireMessages(wireHistory, sysPrompt));
+    if (usedSkills.length) { attachUsedSkillPills(turn, usedSkills); }
 
     return fetch(END_CHAT, {
       method: "POST",
@@ -3295,6 +3342,7 @@
     chatState.draft = makeEmptyChat(state.model);
     if ($("chat-search-input")) { $("chat-search-input").value = ""; }
     setHidden($("chat-search-clear"), true);
+    if (skillsCtrl) { skillsCtrl.fetchSkills(); }
     if (agentCtrl) { agentCtrl.fetchConfig(); }
 
     syncModelControls();
@@ -3322,6 +3370,7 @@
     stopStream(true);
     clearPendingAttachments();
     revokeAllBlobUrls();
+    if (skillsCtrl) { skillsCtrl.reset(); }
     if (agentCtrl) { agentCtrl.reset(); }
     mediaDataUrlCache = {};
     chatState.uploading = false;
@@ -3351,6 +3400,14 @@
         })
       : null;
     if (agentCtrl) { agentCtrl.wireControls(); }
+
+    skillsCtrl = (window.BLineAgentWeb && typeof window.BLineAgentWeb.create === "function")
+      ? window.BLineAgentWeb.create({
+          document: document,
+          fetch: window.fetch.bind(window),
+          getHeaders: bearer
+        })
+      : null;
 
     if ($("send-btn")) { $("send-btn").addEventListener("click", sendChat); }
     if ($("stop-btn")) { $("stop-btn").addEventListener("click", function () { stopStream(false); }); }
@@ -3674,7 +3731,9 @@
     decideAgentApproval: function (id, decision, done) {
       return agentCtrl ? agentCtrl.decideApproval(id, decision, done) : null;
     },
-    stopAgentTurn: function () { if (agentCtrl) { agentCtrl.stopTurn(); } }
+    stopAgentTurn: function () { if (agentCtrl) { agentCtrl.stopTurn(); } },
+    skillsState: function () { return skillsCtrl ? skillsCtrl.state : null; },
+    refreshSkills: function () { return skillsCtrl ? skillsCtrl.fetchSkills() : null; }
   });
 
   if (document.readyState === "loading") {

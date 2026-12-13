@@ -92,7 +92,7 @@ def main():
     ap.add_argument("--no-ui", action="store_true", help="do not serve /ui and its /ui/api routes (status, models, bench, metrics, chats, presets)")
     ap.add_argument("--bench-bin", default=None, help="the xenithium-bench binary the Benchmark tab runs (default <repo>/build/xenithium-bench)")
     ap.add_argument("--bench-runs", default=None, help="where its runs go (default $XEN_BENCH_RUNS, else ~/.xenithium/bench/runs)")
-    ap.add_argument("--bline-home", default=None, help="B-Line state folder for chats/, presets.json and the optional agent.json (default $BLINE_HOME, else ~/.local/share/bline)")
+    ap.add_argument("--bline-home", default=None, help="B-Line state folder for chats/, presets.json, the optional agent.json and skills/ (default $BLINE_HOME, else ~/.local/share/bline)")
     ap.add_argument("--chat-storage", choices=("auto", "disk", "browser"), default="auto",
                     help="chat persistence mode: auto (disk on loopback, browser-local on non-loopback), disk, or browser")
     ap.add_argument("--agent-config", default=None, help="opt-in agent.json path (OFF by default when absent)")

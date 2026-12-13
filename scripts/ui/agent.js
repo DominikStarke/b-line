@@ -161,11 +161,21 @@
   function renderApprovalCard(doc, ev, onDecision) {
     var card = el(doc, "div", "ag-ask");
     card.setAttribute("role", "region");
-    card.setAttribute("aria-label", "Approve workspace write");
+    /* Task 4 (agent-web.js) re-labels web / MCP approvals only. Workspace write tools keep the exact
+       "Approve workspace write" / "Approve write" wording, and with agent-web.js absent nothing changes. */
+    var evName = String((ev && ev.name) || "");
+    var meta = null;
+    if ((evName === "web_fetch" || evName === "web_search" || evName.indexOf("mcp__") === 0)
+        && root.BLineAgentWeb && typeof root.BLineAgentWeb.formatApprovalMeta === "function") {
+      meta = root.BLineAgentWeb.formatApprovalMeta(ev);
+    }
+    card.setAttribute("aria-label", meta ? String(meta.ariaLabel) : "Approve workspace write");
 
     var head = el(doc, "div", "ag-ask-head");
     head.appendChild(el(doc, "span", "badge warn", "Approval needed"));
-    head.appendChild(el(doc, "strong", null, String(ev.summary || ("Approve " + (ev.name || "write")))));
+    head.appendChild(el(doc, "strong", null, meta
+      ? String(meta.summary)
+      : String(ev.summary || ("Approve " + (ev.name || "write")))));
     if (ev.workspace || ev.path) {
       head.appendChild(el(doc, "span", "mono muted", (ev.workspace ? ev.workspace + ":" : "") + (ev.path || "")));
     }
@@ -176,7 +186,7 @@
     }
 
     var row = el(doc, "div", "ag-ask-actions");
-    var approveBtn = el(doc, "button", "primary", "Approve write");
+    var approveBtn = el(doc, "button", "primary", meta ? String(meta.approveButtonText) : "Approve write");
     approveBtn.type = "button";
     var denyBtn = el(doc, "button", "danger", "Deny");
     denyBtn.type = "button";
@@ -377,6 +387,7 @@
       var toolsWrap = el(doc, "div", "ag-events");
       turn.root.insertBefore(toolsWrap, turn.body);
       var toolCards = {};
+      var toolCallsById = {};
       var askCards = {};
       var finalText = "";
       var aborted = false;
@@ -399,11 +410,17 @@
         if (ev.type === "tool_call") {
           var tc = renderToolCard(doc, ev);
           toolCards[ev.tool_call_id] = tc;
+          toolCallsById[ev.tool_call_id] = ev;
           toolsWrap.appendChild(tc.root);
           return;
         }
         if (ev.type === "tool_result") {
           updateToolCard(toolCards[ev.tool_call_id], ev);
+          if (root.BLineAgentWeb && typeof root.BLineAgentWeb.extractUsedSkill === "function"
+              && typeof callbacks.onUsedSkill === "function") {
+            var usedSkill = root.BLineAgentWeb.extractUsedSkill(toolCallsById[ev.tool_call_id], ev);
+            if (usedSkill) { callbacks.onUsedSkill(usedSkill); }
+          }
           return;
         }
         if (ev.type === "approval_required") {

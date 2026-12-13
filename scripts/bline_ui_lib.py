@@ -94,7 +94,7 @@ UI_SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "Content-Security-Policy": CSP,
 }
-UI_ASSET_ALLOWLIST = ("theme.js", "app.js", "chat.js", "agent.js")
+UI_ASSET_ALLOWLIST = ("theme.js", "app.js", "chat.js", "agent.js", "agent-web.js")
 MAX_UI_ASSET_BYTES = 4 * 1024 * 1024
 MAX_IMAGE_BYTES = 6 * 1024 * 1024
 MAX_TEXT_ATTACHMENT_BYTES = 512 * 1024

@@ -45,6 +45,7 @@ UI_DIR = os.path.join(SCRIPTS, "ui")
 THEME_JS = os.path.join(UI_DIR, "theme.js")
 APP_JS = os.path.join(UI_DIR, "app.js")
 AGENT_JS = os.path.join(UI_DIR, "agent.js")
+AGENT_WEB_JS = os.path.join(UI_DIR, "agent-web.js")
 CHAT_JS = os.path.join(UI_DIR, "chat.js")
 KEY = "bline-testkey-0123456789"          # fake constant, never a real key
 SECTIONS = ["lib", "chat", "router", "single", "backend", "auditor", "bench", "metrics", "latency", "ux"]
@@ -522,7 +523,8 @@ def sec_lib(work):
           LIB.UI_SECURITY_HEADERS == {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
                                       "Content-Security-Policy": LIB.CSP})
     check(S, "UI_ASSET_ALLOWLIST fixed tuple",
-          LIB.UI_ASSET_ALLOWLIST == ("theme.js", "app.js", "chat.js", "agent.js"), LIB.UI_ASSET_ALLOWLIST)
+          LIB.UI_ASSET_ALLOWLIST == ("theme.js", "app.js", "chat.js", "agent.js", "agent-web.js"),
+          LIB.UI_ASSET_ALLOWLIST)
     check(S, "load_ui_asset loads allow-listed assets and rejects traversal/unknown",
           b"bline_theme" in LIB.load_ui_asset(INDEX, "theme.js")
           and b"BLineCore" in LIB.load_ui_asset(INDEX, "app.js")
@@ -1667,8 +1669,9 @@ def sec_auditor(work):
     theme_js = open(THEME_JS, encoding="utf-8").read()
     app_js = open(APP_JS, encoding="utf-8").read()
     agent_js = open(AGENT_JS, encoding="utf-8").read()
+    agent_web_js = open(AGENT_WEB_JS, encoding="utf-8").read()
     chat_js = open(CHAT_JS, encoding="utf-8").read()
-    all_js = theme_js + "\n" + app_js + "\n" + agent_js + "\n" + chat_js
+    all_js = theme_js + "\n" + app_js + "\n" + agent_js + "\n" + agent_web_js + "\n" + chat_js
     all_src = html + "\n" + all_js
 
     # the one http string allowed is the SVG namespace NAME the charts pass to createElementNS (an identifier, never fetched)
@@ -1680,9 +1683,10 @@ def sec_auditor(work):
     script_tags = re.findall(r"<script\b([^>]*)>([\s\S]*?)</script>", code_html, flags=re.I)
     script_srcs = [re.search(r'\bsrc="([^"]+)"', attrs).group(1) for attrs, _ in script_tags if re.search(r'\bsrc="([^"]+)"', attrs)]
     check(S, "zero inline <script> tags (strict script-src 'self'); only allow-listed /ui/assets/*.js scripts",
-          len(script_tags) == 4 and len(script_srcs) == 4
+          len(script_tags) == 5 and len(script_srcs) == 5
           and all(body.strip() == "" for _, body in script_tags)
-          and script_srcs == ["/ui/assets/theme.js", "/ui/assets/app.js", "/ui/assets/agent.js", "/ui/assets/chat.js"]
+          and script_srcs == ["/ui/assets/theme.js", "/ui/assets/app.js", "/ui/assets/agent.js",
+                              "/ui/assets/agent-web.js", "/ui/assets/chat.js"]
           and all(s.split("/")[-1] in LIB.UI_ASSET_ALLOWLIST for s in script_srcs),
           (len(script_tags), script_srcs))
     check(S, "no <link href=...>", not re.search(r"<link[^>]*\bhref\s*=", html))
@@ -1711,22 +1715,32 @@ def sec_auditor(work):
           not re.search(r"https?://", agent_js)
           and not re.search(r"\b(eval|Function)\s*\(", agent_code)
           and not re.search(r"\b(innerHTML|outerHTML|insertAdjacentHTML|DOMParser|srcdoc|document\.write)\b", agent_code))
+    agent_web_code = re.sub(r"/\*.*?\*/", " ", agent_web_js, flags=re.S)
+    check(S, "agent-web.js never touches localStorage or sessionStorage directly",
+          "localStorage" not in agent_web_code and "sessionStorage" not in agent_web_code)
+    check(S, "agent-web.js has zero external URLs, zero eval/Function, zero HTML sinks",
+          not re.search(r"https?://", agent_web_js)
+          and not re.search(r"\b(eval|Function)\s*\(", agent_web_code)
+          and not re.search(r"\b(innerHTML|outerHTML|insertAdjacentHTML|DOMParser|srcdoc|document\.write)\b", agent_web_code))
     m = re.search(r'<meta\s+name="viewport"\s+content="([^"]*)"', html)
     check(S, "viewport meta present with width=device-width", m is not None and "width=device-width" in m.group(1), m)
     calls = re.findall(r"(?:fetch|fetchFn)\(\s*([A-Za-z_][\w.]*)", code_js)
-    check(S, "every fetch()/fetchFn() root across app.js + agent.js + chat.js is an END_* constant",
-          len(calls) >= 13 and all(c.startswith("END_") for c in calls), calls)
-    check(S, "fetch roots are exactly the fourteen END_* constants",
+    check(S, "every fetch()/fetchFn() root across all five JS assets is an END_* constant",
+          len(calls) >= 15 and all(c.startswith("END_") for c in calls), calls)
+    check(S, "fetch roots are exactly the fifteen END_* constants",
           set(calls) == {"END_MODELS", "END_CHAT", "END_STATUS", "END_HEALTH", "END_PICKER",
                          "END_BENCH", "END_METRICS", "END_CHATS", "END_MEDIA", "END_PRESETS",
-                         "END_AGENT_CONFIG", "END_AGENT_TURN", "END_AGENT_APPROVE", "END_AGENT_STOP"},
+                         "END_AGENT_CONFIG", "END_AGENT_TURN", "END_AGENT_APPROVE", "END_AGENT_STOP",
+                         "END_SKILLS"},
           sorted(set(calls)))
     for const, val in (("END_MODELS", '"/v1/models"'), ("END_CHAT", '"/v1/chat/completions"'),
                        ("END_STATUS", '"/ui/api/status"'), ("END_PICKER", '"/ui/api/models"'),
                        ("END_HEALTH", '"/health"'), ("END_BENCH", '"/ui/api/bench"'),
                        ("END_METRICS", '"/ui/api/metrics"'), ("END_CHATS", '"/ui/api/chats"'),
+                       ("END_MEDIA", '"/ui/api/media"'), ("END_PRESETS", '"/ui/api/presets"'),
                        ("END_AGENT_CONFIG", '"/ui/api/agent/config"'), ("END_AGENT_TURN", '"/ui/api/agent/turn"'),
-                       ("END_AGENT_APPROVE", '"/ui/api/agent/approve"'), ("END_AGENT_STOP", '"/ui/api/agent/stop"')):
+                       ("END_AGENT_APPROVE", '"/ui/api/agent/approve"'), ("END_AGENT_STOP", '"/ui/api/agent/stop"'),
+                       ("END_SKILLS", '"/ui/api/skills"')):
         check(S, "constant %s is root-relative %s" % (const, val),
               ("var %s = %s;" % (const, val)) in all_js)
     check(S, "credit footer present", "B-Line, built on Niluthon's Xenithium" in html)
@@ -2594,7 +2608,7 @@ def sec_ux(work):
     if shutil.which("node") is None:
         print("SKIP  ux  DOM/JS checks in node (node is not installed here)")
         return
-    for asset in (THEME_JS, APP_JS, CHAT_JS):
+    for asset in (THEME_JS, APP_JS, AGENT_JS, AGENT_WEB_JS, CHAT_JS):
         r = subprocess.run(["node", "--check", asset], capture_output=True, text=True, timeout=10)
         check(S, "node --check %s" % os.path.basename(asset), r.returncode == 0, r.stderr[-200:])
 
@@ -2603,6 +2617,8 @@ const fs = require("fs");
 const realSetTimeout = setTimeout;
 const appCode = fs.readFileSync(process.argv[2], "utf8");
 const chatCode = fs.readFileSync(process.argv[3], "utf8");
+const agentCode = fs.readFileSync(process.argv[4], "utf8");
+const agentWebCode = fs.readFileSync(process.argv[5], "utf8");
 
 function makeStorage() {
   const map = new Map();
@@ -2936,6 +2952,14 @@ function fetch(url, opts) {
     lastChatReq = JSON.parse(opts.body);
     return Promise.resolve({ ok: true, status: 200, body: { getReader: () => makeReader(fakeChatStream) } });
   }
+  /* The opt-in agent and SKILL.md routes stay OFF in this harness (403), so the page must fall
+     back to plain chat with zero chips and zero agent tool cards. */
+  if (url === "/ui/api/agent/config") {
+    return Promise.resolve({ ok: false, status: 403, json: () => Promise.resolve({ error: { message: "agent disabled" } }) });
+  }
+  if (url === "/ui/api/skills" || url.startsWith("/ui/api/skills/")) {
+    return Promise.resolve({ ok: false, status: 403, json: () => Promise.resolve({ error: { message: "skills disabled" } }) });
+  }
   return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
 }
 
@@ -2955,6 +2979,7 @@ const window = {
   document,
   addEventListener() {},
   matchMedia: () => ({ matches: false }),
+  fetch: (u, o) => fetch(u, o),
   BLine: null,
   BLineCore: null
 };
@@ -2978,6 +3003,8 @@ global.setTimeout = (fn) => { return 0; };
 global.clearTimeout = () => {};
 
 eval(appCode);
+eval(agentCode);
+eval(agentWebCode);
 eval(chatCode);
 
 async function run() {
@@ -3295,17 +3322,34 @@ async function run() {
     && Array.isArray(lastChatReq.messages[lastChatReq.messages.length - 1].content)
     && lastChatReq.messages[lastChatReq.messages.length - 1].content[1].image_url.url.indexOf("data:image/png;base64,") === 0;
 
+  /* The opt-in agent + SKILL.md assets are loaded next (403 above), so the page must stay plain chat. */
+  const agState = B.agentState ? B.agentState() : null;
+  const skState = B.skillsState ? B.skillsState() : null;
+  out.agent_js_loaded = !!(window.BLineAgent && typeof window.BLineAgent.create === "function");
+  out.agent_web_js_loaded = !!(window.BLineAgentWeb && typeof window.BLineAgentWeb.create === "function");
+  out.agent_api_exposed = !!(B.agentState && B.skillsState && B.setAgentMode && B.refreshAgentConfig
+                             && B.decideAgentApproval && B.stopAgentTurn && B.refreshSkills);
+  out.agent_stays_off = !!(agState && agState.enabled === false && agState.mode === "chat");
+  out.skills_stay_off = !!(skState && skState.enabled === false && Object.keys(skState.selected).length === 0);
+
   console.log(JSON.stringify(out));
 }
 run().catch(e => { console.error(e); process.exit(1); });
 """
     harness_path = os.path.join(work, "ui_harness.js")
     open(harness_path, "w", encoding="utf-8").write(harness)
-    r = subprocess.run(["node", harness_path, APP_JS, CHAT_JS], capture_output=True, text=True, timeout=30)
+    r = subprocess.run(["node", harness_path, APP_JS, CHAT_JS, AGENT_JS, AGENT_WEB_JS],
+                       capture_output=True, text=True, timeout=30)
     check(S, "node DOM harness ran cleanly", r.returncode == 0, r.stderr[-400:])
     if r.returncode != 0:
         return
     d = json.loads(r.stdout)
+    check(S, "node DOM harness loads agent.js + agent-web.js and the chat API exposes every agent/skill control",
+          d["agent_js_loaded"] is True and d["agent_web_js_loaded"] is True and d["agent_api_exposed"] is True,
+          (d["agent_js_loaded"], d["agent_web_js_loaded"], d["agent_api_exposed"]))
+    check(S, "with /ui/api/agent/config and /ui/api/skills at 403 the page stays plain chat (no tools, no chips)",
+          d["agent_stays_off"] is True and d["skills_stay_off"] is True,
+          (d["agent_stays_off"], d["skills_stay_off"]))
     check(S, "Qwen4 dropdown shows only real levels [off, low, high, xhigh], default high; disk mode detected",
           d["q4_efforts"] == ["off", "low", "high", "xhigh"] and d["q4_default"] == "high"
           and d["storage_disk"] == "disk" and d["max_model_len"] == 262144, d["q4_efforts"])

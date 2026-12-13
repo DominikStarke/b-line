@@ -721,6 +721,13 @@ pre.ag-pre {
   font-size: 12.5px; color: var(--warn); padding: 6px 10px; border-radius: 6px;
   border: 1px dashed color-mix(in srgb, var(--warn) 55%, var(--line));
 }
+.skills-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; color: var(--dim); }
+.skills-lbl { font-size: 11px; text-transform: uppercase; letter-spacing: .5px; color: var(--faint); font-family: var(--mono); }
+.skills-chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.skill-chip { min-height: 28px; padding: 2px 10px; font-size: 12px; border-radius: 999px; border: 1px solid var(--line); background: var(--chip); color: var(--dim); cursor: pointer; }
+.skill-chip[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+.used-skills { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.used-skill-pill { text-transform: none; letter-spacing: 0; color: var(--accent); border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
 .caret { display: inline-block; width: 7px; height: 15px; background: var(--accent); vertical-align: -2px; animation: blink 1s steps(2, start) infinite; }
 @keyframes blink { 50% { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .caret { animation: none; } }
@@ -1045,6 +1052,10 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
                 </span>
                 <span class="badge" id="agent-mode-hint">Plain chat (no tools)</span>
               </div>
+              <div class="skills-bar" id="skills-bar" hidden>
+                <span class="skills-lbl">Skills</span>
+                <div class="skills-chips" id="skills-chips" role="group" aria-label="Read-only SKILL.md chips"></div>
+              </div>
             </div>
             <div class="attach-preview" id="attach-preview" hidden></div>
             <div class="composer-row">
@@ -1183,6 +1194,7 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
 
 <script src="/ui/assets/app.js"></script>
 <script src="/ui/assets/agent.js"></script>
+<script src="/ui/assets/agent-web.js"></script>
 <script src="/ui/assets/chat.js"></script>
 </body>
 </html>

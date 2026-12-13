@@ -38,6 +38,8 @@
 # GET /ui/assets/<name>.js (no key, fixed filename allow-list): split UI module assets.
 # GET /ui/api/agent/config, POST /ui/api/agent/{turn,approve,stop} (key needed): opt-in agent loop & workspace tools
 # (bline_agent_lib.py; OFF by default unless $BLINE_HOME/agent.json or --agent-config enables them; 403 when OFF).
+# GET /ui/api/skills and /ui/api/skills/<slug> (key needed): opt-in read-only SKILL.md catalog & loader
+# (bline_agent_web.py; OFF by default unless $BLINE_HOME/agent.json or --agent-config enables them; 403 when OFF).
 import argparse
 import hashlib
 import hmac
@@ -109,6 +111,11 @@ def load_agent_lib():
         return None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    # importlib.util alone does NOT add the module to sys.modules, and bline_agent_web's plug-in hook
+    # (attach_task4_extensions / ensure_mcp_registered) finds the runtime's own ToolSpec / ToolResult
+    # classes through sys.modules[type(runtime).__module__]. Registering it here keeps those hooks on
+    # THIS runtime's classes instead of bline_agent_web's own copies (which register_tool rejects).
+    sys.modules["bline_agent_lib"] = module
     return module
 
 
@@ -116,6 +123,21 @@ def _resolve_agent_paths(args):
     bline_home = getattr(args, "bline_home", None) or os.environ.get("BLINE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share", "bline")
     cfg_path = getattr(args, "agent_config", None) or os.path.join(bline_home, "agent.json")
     return bline_home, cfg_path
+
+
+def load_agent_web_lib():
+    """Load bline_agent_web.py from this script's own directory via importlib.util (works under `python3 -I`).
+    Never called under --no-ui, and skipped at startup when no agent.json exists."""
+    sys.dont_write_bytecode = True
+    path = os.path.join(HERE, "bline_agent_web.py")
+    if not os.path.isfile(path):
+        return None
+    spec = importlib.util.spec_from_file_location("bline_agent_web", path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 class Backend:
@@ -330,6 +352,29 @@ def make_handler(pool, key, args, tracker=None):
                         connect_timeout=args.connect_timeout,
                         read_timeout=args.read_timeout,
                     )
+
+    agent_web = None
+    agent_web_mod = None
+    if ui_on:
+        agent_home, agent_cfg_path = _resolve_agent_paths(args)
+        if agent_cfg_path and os.path.exists(agent_cfg_path):
+            agent_web_mod = load_agent_web_lib()
+            if agent_web_mod is not None:
+                wcfg = agent_web_mod.load_web_extension_config(
+                    config_path=agent_cfg_path,
+                    bline_home=agent_home,
+                    key_file=getattr(args, "key_file", None),
+                )
+                if wcfg.error:
+                    sys.stderr.write("bline-router: agent extensions disabled (%s)\n" % wcfg.error)
+                    sys.stderr.flush()
+                elif wcfg.enabled:
+                    if agent is not None:
+                        # Task 3 runtime present: plug web_fetch / web_search / load_skill into it.
+                        # MCP stays lazy (0 child processes, 0 threads) until an Ask turn asks for it.
+                        agent_web = agent_web_mod.attach_task4_extensions(agent, config=wcfg)
+                    else:
+                        agent_web = agent_web_mod.create_task4_extensions(wcfg, api_key=key)
 
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -734,7 +779,14 @@ def make_handler(pool, key, args, tracker=None):
                     sec["Allow"] = "GET, HEAD"
                     self._send(405, {"error": {"message": "agent config is read-only", "type": "invalid_request_error", "code": 405}}, extra=sec)
                     return self._log(405, None, t0)
-                self._send(200, agent.public_config(), extra=sec)
+                cfg = agent.public_config()
+                if agent_web is not None:
+                    tools = cfg.get("tools")
+                    if isinstance(tools, dict):
+                        tools.update(agent_web.public_capabilities())
+                        tools["run_code"] = False
+                        cfg["tools"] = tools
+                self._send(200, cfg, extra=sec)
                 return self._log(200, None, t0)
             if self.command != "POST":
                 sec["Allow"] = "POST"
@@ -793,6 +845,8 @@ def make_handler(pool, key, args, tracker=None):
                     self.wfile.write(chunk)
                     self.wfile.flush()
 
+                if agent_web is not None and isinstance(body_obj, dict) and body_obj.get("mode") == "ask":
+                    agent_web.ensure_mcp_registered(agent)   # lazy: first Ask turn only, zero procs before it
                 st, err_obj = agent.run_turn(body_obj, emit_raw)
                 if not started[0]:
                     self._send(st, err_obj, extra=sec)
@@ -800,6 +854,29 @@ def make_handler(pool, key, args, tracker=None):
                 return self._log(200, "agent", t0)
             self._err(404, "not found", "NotFoundError")
             return self._log(404, None, t0)
+
+        def _serve_skills(self, path, t0):
+            # Opt-in read-only SKILL.md catalog & loader. Bearer auth checked BEFORE anything else.
+            if not self._authorized():
+                self._err(401, "invalid or missing API key", "authentication_error", {"WWW-Authenticate": "Bearer"})
+                return self._log(401, None, t0)
+            hdrs = dict(UI.UI_SECURITY_HEADERS)
+            if agent_web is None or not agent_web.config.skills_enabled or agent_web.skills is None:
+                self._err(403, "skills are disabled; enable skills_enabled in agent.json", "agent_disabled", hdrs)
+                return self._log(403, None, t0)
+            if path in ("/ui/api/skills", "/ui/api/skills/"):
+                items = agent_web.skills.list_skills(api_key=key)
+                self._send(200, {"enabled": True, "skills": items}, extra=hdrs)
+                return self._log(200, None, t0)
+            raw_slug = urllib.parse.unquote(path[len("/ui/api/skills/"):])
+            try:
+                sk = agent_web.skills.load_skill(raw_slug, api_key=key)
+            except agent_web_mod.SkillError as exc:
+                st = 404 if exc.code in ("not_found", "skills_missing") else 400
+                self._err(st, exc.message, exc.code, hdrs)
+                return self._log(st, None, t0)
+            self._send(200, sk, extra=hdrs)
+            return self._log(200, None, t0)
 
         def do_GET(self): self._handle()
         def do_POST(self): self._handle()
@@ -859,6 +936,8 @@ def make_handler(pool, key, args, tracker=None):
                 return self._serve_presets(t0, n, keep_close)
             if path in ("/ui/api/agent/config", "/ui/api/agent/turn", "/ui/api/agent/approve", "/ui/api/agent/stop") and ui_on:
                 return self._serve_agent(path, t0, n)
+            if (path == "/ui/api/skills" or path.startswith("/ui/api/skills/")) and ui_on and self.command in ("GET", "HEAD"):
+                return self._serve_skills(path, t0)
             if path == "/ui/api/bench" and bench is not None and self.command in ("GET", "HEAD", "POST"):
                 if not self._authorized():
                     self._err(401, "invalid or missing API key", "authentication_error", {"WWW-Authenticate": "Bearer"})
