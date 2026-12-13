@@ -14,7 +14,7 @@ OpenAI-compatible coding agent, editor plugin, or chat UI can talk to it directl
 | **API key file** | `~/.local/share/bline/api-key` | Mode `600`, random, never printed (`./api-key` with `scripts/docker.sh`). Send as `Authorization: Bearer <key>`. Never put the key in URLs, git-tracked files, or logs. |
 | **Model ID** | `qwen4-35b-a3b` | `qwen4-35b-a3b-w8` with `--bits 8`; `qwen38-flash-next-w4a16-intel` with `--model qwen38`; or your `XEN_SERVED_NAME`. |
 
-You can also view your live `api_base_url`, `key_file_path`, and active model ID in the built-in web UI (`/ui` -> **Setup** tab: `http://127.0.0.1:8001/ui` with one copy, or `http://127.0.0.1:8000/ui` with 2+ copies behind the router).
+You can also view your live `api_base_url`, `key_file_path`, and active model ID in the built-in web UI (`/ui` -> **Setup** tab: `http://127.0.0.1:8000/ui` by default, `/` redirects to `/ui`, or your `--ui-port` if split).
 
 ### Quick check (key stays off the command line)
 

@@ -84,7 +84,7 @@ All `/ui/api/agent/*` routes require `Authorization: Bearer <key>` (checked befo
 - `POST /ui/api/agent/turn` — SSE stream (`text/event-stream`) running the multi-round loop against local `/v1/chat/completions` (`turn_start`, `delta`, `usage`, `tool_call`, `approval_required`, `approval_resolved`, `tool_result`, `notice`, `error`, `turn_end`, `[DONE]`, plus `: keepalive` every 15 s while waiting on an Ask card).
 - `POST /ui/api/agent/approve` — `{"approval_id": "...", "decision": "approve" | "deny"}` to resolve an active Ask card.
 - `POST /ui/api/agent/stop` — `{"turn_id": "..."}` to abort an active turn and cancel any pending Ask card.
-- `GET /ui/assets/<name>.js` — static UI JS modules served from a fixed filename allow-list (`theme.js`, `app.js`, `chat.js`, `agent.js`; no traversal).
+- `GET /ui/assets/<name>.js` — static UI JS modules served from a fixed filename allow-list (`theme.js`, `app.js`, `chat.js`, `agent.js`, `agent-web.js`; no traversal).
 
 ## Credits
 

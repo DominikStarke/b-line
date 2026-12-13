@@ -66,11 +66,11 @@ def free_port():
     return p
 
 
-def wait_health(port, timeout=15):
+def wait_health(port, timeout=15, host="127.0.0.1"):
     end = time.time() + timeout
     while time.time() < end:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+            c = http.client.HTTPConnection(host, port, timeout=2)
             c.request("GET", "/health")
             r = c.getresponse()
             r.read()
@@ -228,6 +228,62 @@ check("--live: mode=live, overall=ok, all 11 checks ok, /v1/models 200 & keyless
       and ml["server_health"]["details"]["live_api"]["unauth_models_status"] == 401
       and ml["probe_devices"]["details"]["device_count"] == 2,
       str({k: ml[k]["status"] for k in ml}))
+
+print("== 2b. single-port /ui layout (ui_port == port on non-127.0.0.1 host, copy1 internal)")
+home_sp = os.path.join(d0, "home", ".bline-singleport")
+os.makedirs(os.path.join(home_sp, "run"), exist_ok=True)
+k_sp = os.path.join(home_sp, "api-key")
+open(k_sp, "w").write(KEY + "\n")
+os.chmod(k_sp, 0o600)
+sp_copy_port = free_port()
+sp_ui_port = free_port()
+sp_bproc = subprocess.Popen(
+    [sys.executable, "-I", FAKE_BACKEND, "--port", str(sp_copy_port), "--name", "docsp", "--key-file", k_sp],
+    env=dict(os.environ, BLINE_TAG="%s:copy1" % home_sp),
+    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+)
+PROCS.append(sp_bproc)
+sp_uiproc = subprocess.Popen(
+    [sys.executable, "-I", os.path.join(REPO, "scripts", "bline-ui.py"),
+     "--listen", "127.0.0.2:%d" % sp_ui_port,
+     "--backend", "http://127.0.0.1:%d" % sp_copy_port,
+     "--key-file", k_sp, "--bline-home", home_sp],
+    env=dict(os.environ, BLINE_TAG="%s:ui" % home_sp),
+    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+)
+PROCS.append(sp_uiproc)
+sp_sup = subprocess.Popen(
+    ["/usr/bin/env", "BLINE_TAG=%s:supervisor" % home_sp, "sleep", "120"],
+    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+)
+PROCS.append(sp_sup)
+open(os.path.join(home_sp, "run", "copy1.pid"), "w").write("%d\n" % sp_bproc.pid)
+open(os.path.join(home_sp, "run", "ui.pid"), "w").write("%d\n" % sp_uiproc.pid)
+open(os.path.join(home_sp, "run", "supervisor.pid"), "w").write("%d\n" % sp_sup.pid)
+check("single-port fake copy1 + bline-ui came up on 127.0.0.2:%d" % sp_ui_port,
+      wait_health(sp_copy_port) and wait_health(sp_ui_port, host="127.0.0.2"))
+open(os.path.join(home_sp, "layout"), "w").write(
+    "repo=%s\nscripts=%s\nmodel_kind=qwen4\nmodel=%s\nkeyfile=%s\n"
+    "neo_dir=%s\nze_loader=%s\nxen_oneapi=%s\nxen_dnnl_root=%s\n"
+    "host=127.0.0.2\nport=%d\nui_port=%d\n"
+    "copy copy1 0,1 %d -\n"
+    % (REPO, os.path.join(REPO, "scripts"), model_dir, k_sp, neo0, ze0,
+       os.path.join(d0, "oneapi", "compiler", "2026.2.0"),
+       os.path.join(d0, "oneapi", "dnnl", "2026.2.0"), sp_ui_port, sp_ui_port, sp_copy_port)
+)
+subprocess.run([sys.executable, "-I", os.path.join(REPO, "scripts", "bline-update.py"),
+                "init-meta", "--bline-home", home_sp, "--repo", REPO], check=True, stdout=subprocess.DEVNULL)
+r_sp = run_ctl(["doctor", "--live", "--json"], doc_env(d0, neo0, ze0, home=home_sp, extra={"BLINE_PROBE_CMD": probe_script}))
+j_sp = json.loads(r_sp.stdout)
+m_sp = by_id(j_sp)
+ui_port_rows = [r for r in m_sp["ports"]["details"].get("ports", []) if r.get("name") == "ui"]
+check("single-port /ui on 127.0.0.2: doctor --live --json exits 0, probes ui on 127.0.0.2, /v1/models 200 & keyless 401, zero key leak",
+      r_sp.returncode == 0 and j_sp["overall"] == "ok" and KEY not in (r_sp.stdout + r_sp.stderr)
+      and ui_port_rows and ui_port_rows[0]["host"] == "127.0.0.2" and ui_port_rows[0]["listening"]
+      and m_sp["server_health"]["status"] == "ok"
+      and m_sp["server_health"]["details"]["live_api"]["auth_models_status"] == 200
+      and m_sp["server_health"]["details"]["live_api"]["unauth_models_status"] == 401,
+      str({k: m_sp[k]["status"] for k in m_sp}) + " | " + str(m_sp["ports"]) + " | " + str(m_sp["server_health"]))
 
 print("== 3. failure and warning diagnostics + common fixes")
 # 3a. Kernel 7.0 xe warning (troubleshooting.md:173)

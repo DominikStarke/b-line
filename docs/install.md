@@ -159,7 +159,7 @@ If something goes wrong, see [troubleshooting.md](troubleshooting.md).
 | `--from-source` | do not download the pre-baked model: download Qwen's BF16 originals (about 106 GB) and bake them here with `scripts/b70/bake.sh`, as before. The 8-bit pre-baked files were built from Qwen's originals with that script (round-to-nearest, no calibration data), so `--bits 8 --from-source` rebuilds them: compare the result with `qwen4-35b-a3b-bline-int8.sha256`. The 4-bit pre-baked experts are GPU-calibrated (AutoRound, public data only) and are better than what this script bakes (round-to-nearest); `--from-source` gives the plain round-to-nearest model, whose files differ from `qwen4-35b-a3b-bline-int4.sha256`. |
 | `--low-ram MODE` | `auto` (default), `on` or `off`. On a qwen4 host with less than 40 GiB of RAM, `auto` writes `XEN_PLE_RESIDENT=0` and `XEN_PREFIX_CACHE_GIB=3` into `copies.env` and prints that it did, with the reason; `on` and `off` force the choice. See "Low-RAM hosts". |
 | `--build-from-source` | compile the engine here even when a prebuilt one is pinned and fits (see "Prebuilt engine" and "Building from source"). Over an engine that came from a prebuilt release it compiles again and drops the prebuilt marker. Not the same as `--from-source`, which is about the model files. |
-| `--downloader hf\|native` | the pre-baked model download: `hf` (default, the Hugging Face tool) or `native` (`scripts/bline-fetch.py`: progress and ETA, resume, mirror fallback, sha256 of every file as it arrives; see "Downloads"). |
+| `--downloader hf\|native` | the model and drafter download: `native` (default, `scripts/bline-fetch.py`: no `pipx`/`hf` required, progress and ETA, resume, mirror fallback, sha256 of every file as it arrives; see "Downloads") or `hf` (the Hugging Face CLI, also used for `--from-source`). |
 | `--import-dir DIR` | repeatable. Look in DIR for model files you already have (any file name, any folder, a Hugging Face cache `blobs/` folder works) and use them; only what is missing is downloaded. Found by size first, then sha256; nothing in DIR is changed. Implies the native downloader. |
 | `--mirror NAME` | native downloader: use only this mirror from `scripts/data/mirrors.json`. A third-party mirror is used only when you name it. |
 | `--force` | run the driver and build steps again (the model files and the bake are found by content) |
@@ -228,15 +228,15 @@ address for the tarball; the sha256 still has to match the pin).
 - `import-local --target ID --dest DIR --scan DIR...`: reuse model files already on this machine. **The size pre-filter is
   mandatory**: a file is only read and hashed when its size is the size of a file still missing, so a disk full of other
   files costs one `stat` each, not a read. That needs the size of every file: `scripts/data/<list>.sha256.sizes` ships
-  for the 4-bit model, and `bline-fetch.py make-sizes --target ID --dir GOOD_COPY` writes one from a copy that matches its
+  for the 4-bit and 8-bit Qwen4 models, the DFlash2 drafter, and the pinned Qwen3.8 model and drafter, and
+  `bline-fetch.py make-sizes --target ID --dir GOOD_COPY` writes one from a copy that matches its
   sha256 list. Without a sizes list the command stops and says so. Git-LFS pointers found on the way are named and
   skipped. Placing is `--mode auto` (a hard link on the same disk: no extra space, but the two names are one file, so
   keep the original and never edit either; otherwise a verified copy), `copy` or `link`. The scanned folders are never
   changed. On octoserver, finding the 63 files of the 4-bit model in two model folders took 35 seconds.
 - Exit codes: 0 done, 1 failed, 2 bad arguments or no sizes list, 3 `import-local` found only part of the files.
 
-The 8-bit model has no sizes list yet, so `--import-dir` with `--bits 8` stops until one ships (the downloader itself
-works). `install.sh` verifies the folder afterwards exactly as it does for the Hugging Face tool, so the downloader is not
+`install.sh` verifies the folder afterwards exactly as it does for the Hugging Face tool, so the downloader is not
 trusted for the result, only for the transfer. `scripts/bline-models.py install ID --downloader native --import-dir DIR`
 (the model picker, `bline-ctl.sh models install`) passes the three flags on to the installer for B-Line models; for the
 upstream checkpoints, which `scripts/download-model.sh` fetches, they are ignored with a note.
@@ -420,21 +420,24 @@ With one copy there is no router: the server itself listens on your port with `-
 
 ## Web UI
 
-The install starts a built-in localhost web chat and status page at `/ui`: `scripts/ui/index.html`, one self-contained
-document (Chat, Status, Metrics, Setup, Models and Benchmark tabs; no external resources of any kind; it talks only to this
-machine).
+The install starts a built-in web chat and status page at `/ui` (and redirects `/` to `/ui`): `scripts/ui/index.html`
+plus five local `/ui/assets/*.js` scripts (Chat, Status, Metrics, Setup, Models and Benchmark tabs; no external resources
+of any kind; it talks only to this machine).
 
-- With several copies the router serves it on your port: `http://127.0.0.1:8000/ui`.
-- With one copy, `scripts/bline-ui.py` (started and supervised by `bline-ctl.sh`) serves it on its own port: your
-  `--port + 1` by default, `--ui-port N` to change (1024-65000, never the copy's own port). Loopback only.
+- With several copies the router serves `/ui` and `/v1` on your port: `http://127.0.0.1:8000/ui`.
+- With one copy, `scripts/bline-ui.py` (started and supervised by `bline-ctl.sh`) fronts `copy1` on your `--host:--port`
+  by default (`http://127.0.0.1:8000/ui` and `/v1` on one port, while `copy1` listens internally on `127.0.0.1:--port+1`).
+  Pass `--ui-port N` (1024-65000, never the copy's own port) to put the UI on a separate loopback-only port instead.
 - `--no-ui` starts no dashboard at all; with several copies the router then runs without its own `/ui` too.
 - The API key is typed once per browser tab and lives only in that tab's `sessionStorage` ("bline_api_key"); the page
   sends it as `Authorization: Bearer` on its API calls and nowhere else: never in a URL, never in a log, never in the
-  page source. Closing the tab forgets it; the theme choice is the only thing kept. The key file itself is never served.
+  page source. Closing the tab forgets it; `localStorage` holds only the theme choice. On loopback binds chats save
+  atomically on disk under `$BLINE_HOME/chats/`; on non-loopback binds chats stay private in browser IndexedDB. The key
+  file itself is never served.
 - `GET /ui` needs no key (the static shell). `GET /ui/api/status` needs the key and reports each copy (decode rate,
   requests waiting), the cards' sensors, and the key file's path, never its content.
-- `/ui` and `/ui/api/status` answer with `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and a strict
-  content-security policy (`default-src 'none'`, `connect-src 'self'`, `frame-ancestors 'none'`).
+- `/ui`, `/ui/assets/*.js`, and `/ui/api/*` answer with `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and
+  a strict content-security policy (`default-src 'none'`, `script-src 'self'`, `connect-src 'self'`, `frame-ancestors 'none'`).
 - The **Benchmark** tab runs `xenithium-bench run --suite quick` against this port (about 3 minutes: decode, 1 / 4 / 8
   users, prompt reads to 32K, decode at 32K; the same command as the launcher's Bench tab) and shows its results table.
   It can start one run, stop it, and read results, nothing else: `POST /ui/api/bench` takes only `{"action": "start"}`
@@ -472,6 +475,9 @@ machine).
 
 ```bash
 scripts/bline-ctl.sh status        # each copy and the router: healthy / down
+scripts/bline-ctl.sh ui            # print the dashboard URL and key file path (never the key)
+scripts/bline-ctl.sh doctor [--live|--json]  # read-only host & server diagnostics
+scripts/bline-ctl.sh agent status  # opt-in agent workspace allow-list (OFF by default; docs/agent.md)
 scripts/bline-ctl.sh stop
 scripts/bline-ctl.sh start
 scripts/bline-ctl.sh logs [copy1|router|ui|supervisor]
@@ -538,8 +544,9 @@ What listens where:
 - **With a router** (two or more copies): only the router listens on `host`; the copies stay on 127.0.0.1, so every
   request goes through the router's queue. The router also serves the dashboard on that port (`/ui`): the page itself
   loads without a key, its status and model calls need the key.
-- **With one copy**: the copy itself listens on `host`. Its dashboard (`scripts/bline-ui.py` on `ui_port`, 8001 with
-  the default port 8000) stays on 127.0.0.1 whatever `host` says.
+- **With one copy**: by default `scripts/bline-ui.py` listens on `host:port` (serving both `/v1` and `/ui`) while
+  `copy1` stays internal on `127.0.0.1` (`port + 1`); chats stay in browser-local IndexedDB on non-loopback binds. With
+  `--no-ui` or an explicit `--ui-port`, `copy1` listens on `host` and a split UI stays on `127.0.0.1`.
 - **The key.** A bind other than 127.0.0.1 is accepted because the installer made an API key file (`keyfile=` in the
   layout, `~/.local/share/bline/api-key`): the copies and the router start with it and refuse requests without it.
   Clients send `Authorization: Bearer <key>` (in an OpenAI client, the key is its `api_key`).

@@ -70,6 +70,15 @@ def _reach(host):
     return "127.0.0.1" if host in ("0.0.0.0", "localhost", "", None) else host
 
 
+def _is_ui_front(layout):
+    return (
+        not layout.get("router_port")
+        and bool(layout.get("ui_port"))
+        and str(layout["ui_port"]).isdigit()
+        and str(layout["ui_port"]) == str(layout.get("port") or "")
+    )
+
+
 def _check_item(cid, status, summary, details=None, fix=None):
     return {
         "id": cid,
@@ -622,7 +631,8 @@ def check_ports(bline_home, layout, has_layout, update_lib):
         return _check_item("ports", "ok", "default ports 8000, 8001 are free", details)
 
     front = _reach(layout.get("host"))
-    copy_host = _reach(layout.get("copy_host") or (front if not layout.get("router_port") else "127.0.0.1"))
+    ui_front = _is_ui_front(layout)
+    copy_host = _reach(layout.get("copy_host") or ("127.0.0.1" if (layout.get("router_port") or ui_front) else front))
     sup_up = _proc_tagged(bline_home, "supervisor", update_lib)
     items = []
     for c in layout.get("copies") or []:
@@ -631,7 +641,7 @@ def check_ports(bline_home, layout, has_layout, update_lib):
     if layout.get("router_port") and str(layout["router_port"]).isdigit():
         items.append(("router", front, int(layout["router_port"])))
     if layout.get("ui_port") and str(layout["ui_port"]).isdigit() and not layout.get("router_port"):
-        items.append(("ui", "127.0.0.1", int(layout["ui_port"])))
+        items.append(("ui", front if ui_front else "127.0.0.1", int(layout["ui_port"])))
 
     conflicts = []
     not_listening = []
@@ -704,7 +714,8 @@ def check_server_health(bline_home, layout, has_layout, live, update_lib):
         return _check_item("server_health", "skip", "no layout yet; no servers configured", {"installed": False})
     sup_up = _proc_tagged(bline_home, "supervisor", update_lib)
     front = _reach(layout.get("host"))
-    copy_host = _reach(layout.get("copy_host") or (front if not layout.get("router_port") else "127.0.0.1"))
+    ui_front = _is_ui_front(layout)
+    copy_host = _reach(layout.get("copy_host") or ("127.0.0.1" if (layout.get("router_port") or ui_front) else front))
     targets = []
     for c in layout.get("copies") or []:
         if len(c) >= 3 and c[2].isdigit():
@@ -712,7 +723,7 @@ def check_server_health(bline_home, layout, has_layout, live, update_lib):
     if layout.get("router_port") and str(layout["router_port"]).isdigit():
         targets.append(("router", front, int(layout["router_port"])))
     if layout.get("ui_port") and str(layout["ui_port"]).isdigit() and not layout.get("router_port"):
-        targets.append(("ui", "127.0.0.1", int(layout["ui_port"])))
+        targets.append(("ui", front if ui_front else "127.0.0.1", int(layout["ui_port"])))
 
     statuses = []
     unhealthy = []
@@ -742,8 +753,12 @@ def check_server_health(bline_home, layout, has_layout, live, update_lib):
         )
 
     if live and targets:
-        main_port = int(layout["router_port"]) if layout.get("router_port") else targets[0][2]
-        main_host = front if layout.get("router_port") else targets[0][1]
+        if layout.get("router_port"):
+            main_host, main_port = front, int(layout["router_port"])
+        elif ui_front:
+            main_host, main_port = front, int(layout["ui_port"])
+        else:
+            main_host, main_port = targets[0][1], targets[0][2]
         base = "http://%s:%d" % (main_host, main_port)
         keyfile = layout.get("keyfile") or ""
         try:

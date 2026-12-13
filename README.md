@@ -29,9 +29,9 @@ Options: `--bits 8` (8-bit experts, ~60 GB, 2 cards recommended, 1 card ~152 tok
 
 ### 3. Open the web UI or connect your coding tools
 
-- **Web UI (`/ui`):** open `http://127.0.0.1:8001/ui` with one copy (`--port + 1`), or `http://127.0.0.1:8000/ui` with 2+ copies behind the router (`--no-ui` skips it). Enter the key from `~/.local/share/bline/api-key` once per tab (kept in that tab only) for Chat, Status, Metrics, Setup, Models, and Benchmark.
+- **Web UI (`/ui`):** open `http://127.0.0.1:8000/ui` (or `http://127.0.0.1:8000/`, which redirects to `/ui`; `--ui-port` puts it on a separate loopback port and `--no-ui` skips it). Enter the key from `~/.local/share/bline/api-key` once per tab (kept in that tab only) for Chat, Status, Metrics, Setup, Models, and Benchmark.
 - **Coding tools & OpenAI API:** point clients at `http://127.0.0.1:8000/v1` with the Bearer key from `~/.local/share/bline/api-key` (mode 600, never printed). Ready-to-paste setups for Codex CLI, OpenCode, Cline, Continue, Open WebUI, Claude Code, Python, and `curl`: **[Connect your tools](docs/connect.md)**.
-- **Day-2 control:** `scripts/bline-ctl.sh status | logs | update | stop | start` · Full installer guide: [docs/install.md](docs/install.md) · Manual path: [docs/b70-cookbook.md](docs/b70-cookbook.md).
+- **Day-2 control:** `scripts/bline-ctl.sh status | ui | doctor | logs | update | stop | start` · Full installer guide: [docs/install.md](docs/install.md) · Manual path: [docs/b70-cookbook.md](docs/b70-cookbook.md).
 
 **Other platforms & safety:**
 
