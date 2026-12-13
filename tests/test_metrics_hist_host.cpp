@@ -64,6 +64,42 @@ int main() {
   CHECK(has_all<Histogram>({0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300}), "legacy layout unchanged");
   CHECK(Histogram::kBounds == 15, "legacy layout still 15 bounds");
 
+  // c636: the ITL band that matters for the Metrics tab's percentiles (83 % of production samples land between 20 and
+  // 35 ms): every 1 ms bound from 20 to 50 ms must exist, and inside that band no two consecutive bounds may be more
+  // than 5 % apart, so interpolated p50 / p99 cannot drift by more than a few per cent. 0.021 / 0.020 is 1.05 exactly
+  // in double, so "<= 1.05" needs no epsilon. The pair leaving the band (0.05 -> 0.075, ratio 1.5) is vLLM's own bound
+  // and is kept by design, so it is printed as information and not checked.
+  {
+    std::vector<double> ms;
+    for (int k = 20; k <= 50; ++k) ms.push_back(static_cast<double>(k) / 1000.0);
+    CHECK(has_all<ItlHistogram>(ms), "ITL layout has every 1 ms bound from 20 to 50 ms");
+    int lo = -1, hi = -1;
+    for (int i = 0; i < ItlHistogram::kBounds; ++i) {
+      if (std::fabs(ItlHistogram::bounds[i] - 0.020) < 1e-12) lo = i;
+      if (std::fabs(ItlHistogram::bounds[i] - 0.050) < 1e-12) hi = i;
+    }
+    int pairs = 0, too_wide = 0;
+    double worst = 0.0, worst_lo = 0.0, worst_hi = 0.0;
+    if (lo >= 0 && hi > lo) {
+      for (int i = lo + 1; i <= hi; ++i) {
+        const double ratio = ItlHistogram::bounds[i] / ItlHistogram::bounds[i - 1];
+        ++pairs;
+        if (ratio > 1.05) ++too_wide;
+        if (ratio > worst) {
+          worst = ratio;
+          worst_lo = ItlHistogram::bounds[i - 1];
+          worst_hi = ItlHistogram::bounds[i];
+        }
+      }
+    }
+    std::printf("metrics-hist-host: ITL layout = %d bounds; %d consecutive pairs inside 20-50 ms, %d over 5 %%, worst ratio %.6f (%.3f -> %.3f s)\n",
+                ItlHistogram::kBounds, pairs, too_wide, worst, worst_lo, worst_hi);
+    if (lo >= 0 && hi >= 0 && hi + 1 < ItlHistogram::kBounds)
+      std::printf("metrics-hist-host: band exit 0.05 -> %.3f s = %.4f x (vLLM bound, kept by design, not checked)\n",
+                  ItlHistogram::bounds[hi + 1], ItlHistogram::bounds[hi + 1] / ItlHistogram::bounds[hi]);
+    CHECK(too_wide == 0 && pairs == 30, "every consecutive pair inside 20-50 ms is within 5 % (30 pairs expected)");
+  }
+
   // observe: le is inclusive, past the last bound = +Inf, per-bucket counts add up, sum / count
   {
     ItlHistogram h;

@@ -17,6 +17,9 @@
 #   metrics  - the Metrics tab: /ui/api/metrics (key, headers, read-only, since=, --no-ui, router and single-copy UI),
 #              the ring (rates, gaps, a fixed size and its memory), the lazy sampler (no thread or scrape with nobody
 #              watching, measured on the router process), the xe sysfs and DRM fdinfo readers, and the page's code.
+#   itlres   - tests/install/test-itl-resolution.py: 200,000 simulated ITL gaps around 27 ms, bucketed with the old
+#              and the new kBoundsItl, p50 / p90 / p99 via bline_ui_lib.hist_quantile within 3 % of the exact
+#              quantiles (the old coarse layout fails that bar, the new 1 ms layout passes). Offline, fixed seed.
 # Host-only (no GPU needed), stdlib-only, no real keys (fake constant only).
 #   python3 -I tests/install/test-ui.py [WORKDIR] [--section NAME]...
 import argparse
@@ -42,7 +45,7 @@ BLINE_UI = os.path.join(SCRIPTS, "bline-ui.py")
 FAKE = os.path.join(HERE, "fake-backend.py")
 INDEX = os.path.join(SCRIPTS, "ui", "index.html")
 KEY = "bline-testkey-0123456789"          # fake constant, never a real key
-SECTIONS = ["lib", "router", "single", "backend", "auditor", "bench", "metrics", "latency"]
+SECTIONS = ["lib", "router", "single", "backend", "auditor", "bench", "metrics", "latency", "itlres"]
 
 _spec = importlib.util.spec_from_file_location("bline_ui_lib", os.path.join(SCRIPTS, "bline_ui_lib.py"))
 LIB = importlib.util.module_from_spec(_spec)
@@ -1595,9 +1598,10 @@ def sec_latency(work):
     itl_b, ttft_b = cpp_bounds("kBoundsItl"), cpp_bounds("kBoundsTtft")
     vllm_itl = [0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.75, 1, 2.5, 5, 7.5, 10, 20, 40, 80]
     vllm_ttft = [0.001, 0.005, 0.01, 0.02, 0.04, 0.06, 0.08, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10, 20, 40, 80, 160, 640, 2560]
-    check(S, "layouts: engine.hpp's ITL and TTFT bounds parsed (42 and 48), strictly increasing, every vLLM le present",
-          len(itl_b) == 42 and len(ttft_b) == 48 and itl_b == sorted(set(itl_b)) and ttft_b == sorted(set(ttft_b))
-          and set(vllm_itl) <= set(itl_b) and set(vllm_ttft) <= set(ttft_b), (len(itl_b), len(ttft_b)))
+    check(S, "layouts: engine.hpp's ITL and TTFT bounds parsed (66 and 48), strictly increasing, every vLLM le and every 1 ms bound 20-50 present",
+          len(itl_b) == 66 and len(ttft_b) == 48 and itl_b == sorted(set(itl_b)) and ttft_b == sorted(set(ttft_b))
+          and set(vllm_itl) <= set(itl_b) and set(vllm_ttft) <= set(ttft_b)
+          and all(round(0.001 * k, 3) in itl_b for k in range(20, 51)), (len(itl_b), len(ttft_b)))
 
     # --- parse_prometheus_ext
     counts = [0] * (len(itl_b) + 1)
@@ -1857,8 +1861,16 @@ console.log(JSON.stringify(bad));
           r.returncode == 0 and r.stdout.strip() == "[]", (r.stdout, r.stderr))
 
 
+def sec_itlres(work):
+    """The 200k-gap ITL resolution test (tests/install/test-itl-resolution.py): old vs new kBoundsItl."""
+    spec = importlib.util.spec_from_file_location("test_itl_resolution", os.path.join(HERE, "test-itl-resolution.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.run(check, work)
+
+
 SEC_FUNS = {"lib": sec_lib, "router": sec_router, "single": sec_single, "backend": sec_backend, "auditor": sec_auditor, "bench": sec_bench,
-            "metrics": sec_metrics, "latency": sec_latency}
+            "metrics": sec_metrics, "latency": sec_latency, "itlres": sec_itlres}
 
 
 def main():
