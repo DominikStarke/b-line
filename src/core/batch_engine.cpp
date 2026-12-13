@@ -390,7 +390,7 @@ bool BatchEngine::is_stop(const Req &r, int32_t tok) const {
   return std::find(cfg_.eos_ids.begin(), cfg_.eos_ids.end(), tok) != cfg_.eos_ids.end();
 }
 
-Finish BatchEngine::emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev, bool forced) {
+Finish BatchEngine::emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev, bool forced, double *itl_out) {
   // A forced token (the thinking close) is not the model's pick: its logprob would be another token's, so an empty one
   // goes out in its place to keep `logprobs` aligned with `tokens`.
   if (lp) ev.logprobs.push_back(forced ? TokenLogprob{} : std::move(*lp));
@@ -404,7 +404,13 @@ Finish BatchEngine::emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev, bool 
   if (r.generated == 0) r.t_first = clock::now();
   if (ev.n == 1) {  // this step's first token for the request (ev.n was bumped above): the gap since its previous step's is one inter-token sample
     const auto t = clock::now();
-    if (r.generated > 0 && r.t_last != clock::time_point{}) itl_add_.observe(dsec(t - r.t_last).count());
+    // a sampling worker stores the gap in its own slot (itl_out) rather than on the shared itl_add_: only the engine
+    // thread touches that histogram. The engine thread's own callers pass nullptr and observe here.
+    if (r.generated > 0 && r.t_last != clock::time_point{}) {
+      const double dt = dsec(t - r.t_last).count();
+      if (itl_out) *itl_out = dt;
+      else itl_add_.observe(dt);
+    }
     r.t_last = t;
   }
   ++r.generated;
@@ -760,6 +766,10 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   std::vector<Finish> fin(static_cast<size_t>(N), Finish::none);
   std::vector<bool> cut(static_cast<size_t>(N), false);  // this segment's walk ended on a thinking close, not on a stop
   std::vector<Event> evs(static_cast<size_t>(N));
+  // this step's per-request inter-token gaps: each sampling worker writes only its own slot (emit(..., &itl_s[k])),
+  // and the engine thread merges them into itl_add_ once parallel(...) is back. Allocated here, so the loop itself
+  // allocates nothing and takes no lock. -1.0 = this request had no gap this step.
+  std::vector<double> itl_s(static_cast<size_t>(N), -1.0);
   // a candidate row's logprobs, scored once its token is drawn: (event index, row, token)
   struct LpLater {
     size_t at;
@@ -800,7 +810,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
         path[keep] = j;
         nx[keep++] = tok;
         r.pos += 1;
-        f = emit(r, tok, r.params.logprobs >= 0 ? &lp : nullptr, e, forced);
+        f = emit(r, tok, r.params.logprobs >= 0 ? &lp : nullptr, e, forced, &itl_s[k]);
         if (f == Finish::none && think_due(r)) {  // the reasoning budget is out: close the block and stop walking
           think_cut(r);
           cut[static_cast<size_t>(k)] = true;
@@ -839,7 +849,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       }
       nx[keep++] = tok;
       r.pos += 1;
-      f = emit(r, tok, r.params.logprobs >= 0 ? &lp : nullptr, e, forced);
+      f = emit(r, tok, r.params.logprobs >= 0 ? &lp : nullptr, e, forced, &itl_s[k]);
       if (f == Finish::none && think_due(r)) {  // the reasoning budget is out: close the block and stop walking
         think_cut(r);
         cut[static_cast<size_t>(k)] = true;
@@ -851,6 +861,9 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     acc[k].n = keep;
     acc[k].next = nx;
   });
+  // engine thread: merge the workers' gaps now that every one of them has returned
+  for (double dt : itl_s)
+    if (dt >= 0.0) itl_add_.observe(dt);
   if (std::any_of(lp_later.begin(), lp_later.end(), [](const auto &v) { return !v.empty(); })) {
     std::vector<const Req *> lr(static_cast<size_t>(rows), nullptr);
     std::vector<int32_t> lt(static_cast<size_t>(rows), -1);

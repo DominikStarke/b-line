@@ -686,7 +686,10 @@ class BatchEngine final : public Engine {
   bool is_stop(const Req &r, int32_t tok) const;
   // Emits token `tok` for r (appends to ev); returns the finish reason (none = continues). `forced`: the engine's own
   // token (a thinking close) rather than the model's pick, so the request's stop tokens do not end it.
-  Finish emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev, bool forced = false);
+  // itl_out: when non-null, this request's inter-token gap goes to *itl_out instead of itl_add_ (the parallel
+  // sampling workers hand their gap back this way, one slot per request; the engine thread merges them after the
+  // loop). The engine thread's own callers leave it null and observe directly.
+  Finish emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev, bool forced = false, double *itl_out = nullptr);
   // ---- the thinking budget (BatchConfig::thinking_budget) ----
   // The feature can do its one job: close the block. With neither a closing string nor the block's end token there is
   // nothing to inject, so every request runs as if the budget were 0.
@@ -854,7 +857,7 @@ class BatchEngine final : public Engine {
 
   mutable std::mutex stats_mu_;
   Stats stats_;
-  ItlHistogram itl_add_;  // the step thread's inter-token samples, added to stats_.itl under stats_mu_ at the step's end (no lock per token)
+  ItlHistogram itl_add_;  // the engine thread's inter-token samples, added to stats_.itl under stats_mu_ at the step's end (no lock per token). Written ONLY on the engine thread: the parallel sampling workers in spec_step() record each request's gap in their own slot of a local vector (emit(..., &itl_s[k])) and the engine thread merges them after the loop.
 
   // engine thread only
   std::deque<Submit> waiting_;

@@ -21,14 +21,15 @@
 #                   peak_tps(copy_id), total_decode_tps(),
 #                   gpu_power(card, energy_uj, now)
 #   power_between(energy0_uj, energy1_uj, seconds) -> float  (-1.0 = invalid)
-#   read_gpu_hwmon(sysfs_root="/sys", tracker=None, now=None) -> list[dict]
+#   read_gpu_hwmon(sysfs_root="/sys", tracker=None, now=None, skip_suspended=False,
+#                  suspended_out=None) -> list[dict]
 #   scrape_copy_metrics(host, port, timeout=1.5) -> tuple[bool, dict]
 #   build_status_payload(mode, api_base, key_file_path, copies, waiting,
 #                        tracker=None, sysfs_root="/sys") -> dict
 #   load_ui_html(path) -> bytes
 #   load_sibling(module_name) -> module | None
 #   UI_SECURITY_HEADERS  (exact CSP from section 2.4)
-#   DrmVram(proc_root): VRAM held per card by this user's programs (DRM fdinfo)
+#   DrmVram(proc_root, rescan_s=30.0, uid=None, read_s=6.0): VRAM held per card by this user's programs (DRM fdinfo)
 #   GpuLive(sysfs_root, proc_root): per-card power, busy %, clock, VRAM between two reads
 #   MetricsHistory(source, ...): the Metrics tab's ring buffer (GET /ui/api/metrics), sampled
 #                                only while someone reads it
@@ -291,7 +292,152 @@ def _read_num(dirname, filename):
     return _strtod_prefix(s)
 
 
-def read_gpu_hwmon(sysfs_root="/sys", tracker=None, now=None):
+# c636: the hwmon layout of a sysfs root does not change while the machine runs -- which card<N> dirs exist, which
+# hwmon* dir under each card's device is the "xe" one, which temp*_label names pkg / vram, which energy*_label names
+# "card", and each card's bdf. Re-discovering it costs ~390 file opens per call on a 12-card box (20+ temp*_label per
+# card), and on a card sitting in PCIe D3 every one of those opens wakes it. So the STATIC plan is cached per
+# sysfs_root for HWMON_PLAN_S and rebuilt when `now` goes backwards, when the 60 s are up, when a cached card (or its
+# hwmon dir) is gone, or when a dynamic file the plan recorded disappears. Only paths are cached: every value is
+# still read live on every call, and the returned card dicts keep exactly the same seven keys.
+HWMON_PLAN_S = 60.0
+_gpu_hwmon_plans = {}   # sysfs_root -> (cached_at, {card: entry}); a rebuild replaces the whole entry
+
+
+def _hwmon_plan_card(drm_root, name):
+    """The static plan entry of one <drm_root>/<name> card, or None when it has no "xe" hwmon dir (gpu.cpp's filters).
+
+    `pkg_files` / `vram_files` keep every labelled temp input in listdir order, so the live read can stay byte-for-byte
+    the old "last readable label wins" behaviour; `existed` is the set of dynamic files that were readable-as-a-path
+    when the plan was built, which is what makes a disappearing file rebuild the plan."""
+    dev = os.path.join(drm_root, name, "device")
+    hwmon_root = os.path.join(dev, "hwmon")
+    try:
+        hwmon_names = sorted(os.listdir(hwmon_root))
+    except OSError:
+        return None
+    for hwmon_name in hwmon_names:
+        hw = os.path.join(hwmon_root, hwmon_name)
+        if _read_line(hw, "name") != "xe":
+            continue
+        try:
+            bdf = os.path.basename(os.path.realpath(dev))
+        except OSError:
+            bdf = ""
+        pkg_files, vram_files, energy_file = [], [], None
+        try:
+            hw_files = sorted(os.listdir(hw))
+        except OSError:
+            hw_files = []
+        for fn in hw_files:
+            # gpu.cpp: prefix "temp", size >= 7, suffix "_label".
+            if not fn.startswith("temp") or len(fn) < 7 or not fn.endswith("_label"):
+                continue
+            label = _read_line(hw, fn)
+            if label == "pkg":
+                pkg_files.append(fn[:-len("_label")] + "_input")
+            elif label == "vram":
+                vram_files.append(fn[:-len("_label")] + "_input")
+        for i in range(1, 5):  # energy1..energy4, like gpu.cpp: the first "card" label wins
+            if _read_line(hw, "energy%d_label" % i) == "card":
+                energy_file = "energy%d_input" % i
+                break
+        dynamic = ["power1_cap", "fan1_input"] + pkg_files + vram_files + ([energy_file] if energy_file else [])
+        existed = frozenset(f for f in dynamic if os.path.exists(os.path.join(hw, f)))
+        return {"card": int(name[4:]), "dev_path": dev, "hw_path": hw, "bdf": bdf, "pkg_files": pkg_files,
+                "vram_files": vram_files, "energy_file": energy_file, "existed": existed, "cap_w": None}
+    return None   # no hwmon dir of this card reads "xe"
+
+
+def _build_hwmon_plan(drm_root):
+    """{card: entry} for every card<digits> with an "xe" hwmon dir; {} when the tree is missing or unreadable."""
+    try:
+        names = sorted(os.listdir(drm_root))
+    except OSError:
+        return {}
+    plan = {}
+    for name in names:
+        # gpu.cpp filter: name.size() >= 5, starts with "card", and every char from index 4 on is an ASCII digit.
+        if not name.startswith("card") or len(name) < 5:
+            continue
+        suffix = name[4:]
+        if not suffix or any(c not in "0123456789" for c in suffix):
+            continue
+        entry = _hwmon_plan_card(drm_root, name)
+        if entry is not None:
+            plan[entry["card"]] = entry
+    return plan
+
+
+def _inherit_caps(plan, old):
+    """Carry each card's last known cap_w into a rebuilt plan: the power cap is static hardware, so a rebuild (60 s,
+    a clock jump, a disappeared file) must not blank it -- that is the value a suspended card keeps reporting."""
+    if old is None:
+        return plan
+    old_plan = old[1]
+    for entry in plan.values():
+        prev = old_plan.get(entry["card"])
+        if prev is not None and entry["cap_w"] is None:
+            entry["cap_w"] = prev["cap_w"]
+    return plan
+
+
+def _hwmon_read_plan(plan, tracker, now, skip_suspended, suspended_out):
+    """(gpus, invalidated): one live reading pass over a cached plan.
+
+    `invalidated` is True when a dynamic file the plan recorded has gone, so the caller rebuilds the plan and reads
+    once more with it. Suspended cards (skip_suspended) are decided by power/runtime_status alone -- reading it is
+    zero-wake -- and open nothing else on that card."""
+    gpus, invalidated = [], False
+    for card in sorted(plan):
+        entry = plan[card]
+        dev, hw = entry["dev_path"], entry["hw_path"]
+        if skip_suspended and _read_line(dev, "power/runtime_status") == "suspended":
+            if suspended_out is not None:
+                suspended_out.add(card)
+            if tracker is not None:
+                tracker._energy.pop(card, None)   # no power average across a long D3 sleep
+            gpus.append({"card": card, "bdf": entry["bdf"], "temp_pkg_c": None, "temp_vram_c": None,
+                         "power_w": None, "cap_w": entry["cap_w"], "fan_rpm": None})
+            continue
+        reads = {"power1_cap": _read_num(hw, "power1_cap"), "fan1_input": _read_num(hw, "fan1_input")}
+        temp_pkg = temp_vram = None
+        for fn in entry["pkg_files"]:
+            v = reads[fn] = _read_num(hw, fn)
+            if v is not None:
+                temp_pkg = v / 1000.0
+        for fn in entry["vram_files"]:
+            v = reads[fn] = _read_num(hw, fn)
+            if v is not None:
+                temp_vram = v / 1000.0
+        energy_uj = None
+        if entry["energy_file"] is not None:
+            v = reads[entry["energy_file"]] = _read_num(hw, entry["energy_file"])
+            if v is not None and v >= 0:
+                energy_uj = int(v)
+        for fn, v in reads.items():
+            if v is None and fn in entry["existed"]:
+                invalidated = True
+                break
+        cap = reads["power1_cap"]
+        fan = reads["fan1_input"]
+        if cap is not None:
+            entry["cap_w"] = cap / 1e6   # last known non-None cap, kept for the next suspension
+        power_w = None
+        if tracker is not None and energy_uj is not None:
+            power_w = tracker.gpu_power(card, energy_uj, now)
+        gpus.append({
+            "card": card,
+            "bdf": entry["bdf"],
+            "temp_pkg_c": temp_pkg,
+            "temp_vram_c": temp_vram,
+            "power_w": power_w,
+            "cap_w": cap / 1e6 if cap is not None else None,
+            "fan_rpm": int(fan) if fan is not None else None,
+        })
+    return gpus, invalidated
+
+
+def read_gpu_hwmon(sysfs_root="/sys", tracker=None, now=None, skip_suspended=False, suspended_out=None):
     """Scan <sysfs_root>/class/drm/card*/device/hwmon/hwmon* for Intel 'xe'
     GPU sensors. Parity with read_gpus() in tools/launch/gpu.cpp:32-76.
 
@@ -308,82 +454,40 @@ def read_gpu_hwmon(sysfs_root="/sys", tracker=None, now=None):
       counter, live power_w comes from the tracker's previous
       (energy_uj, monotonic_ts) for that card -- the first poll yields None;
     * returns [] cleanly when any path is missing or unreadable.
-    """
-    gpus = []
+
+    c636 (CPU): the layout is cached per sysfs_root for HWMON_PLAN_S (see above), and with skip_suspended=True a card
+    whose power/runtime_status reads "suspended" gets NO hwmon or fan or temp or energy file opened at all -- only
+    power/runtime_status, which does not wake PCIe D3 -- and its dict keeps the same seven keys with temp_pkg_c,
+    temp_vram_c, power_w and fan_rpm None and cap_w the last known cap. Such cards are reported through the optional
+    `suspended_out` set (a card number is added per suspended card) instead of a new dict key, so every existing
+    caller and test that compares dicts sees exactly what it saw before. An active card's readings are unchanged."""
     if now is None:
         now = time.monotonic()
     now = float(now)
     drm_root = os.path.join(sysfs_root, "class", "drm")
-    try:
-        names = sorted(os.listdir(drm_root))
-    except OSError:
-        return []
-    for name in names:
-        # gpu.cpp filter: name.size() >= 5, starts with "card", and every char
-        # from index 4 on is an ASCII digit.
-        if not name.startswith("card") or len(name) < 5:
-            continue
-        suffix = name[4:]
-        if not suffix or any(c not in "0123456789" for c in suffix):
-            continue
-        card = int(suffix)
-        dev = os.path.join(drm_root, name, "device")
-        hwmon_root = os.path.join(dev, "hwmon")
-        try:
-            hwmon_names = sorted(os.listdir(hwmon_root))
-        except OSError:
-            continue
-        for hwmon_name in hwmon_names:
-            hw = os.path.join(hwmon_root, hwmon_name)
-            if _read_line(hw, "name") != "xe":
-                continue
-            try:
-                bdf = os.path.basename(os.path.realpath(dev))
-            except OSError:
-                bdf = ""
-            cap = _read_num(hw, "power1_cap")
-            fan = _read_num(hw, "fan1_input")
-            temp_pkg = None
-            temp_vram = None
-            try:
-                hw_files = sorted(os.listdir(hw))
-            except OSError:
-                hw_files = []
-            for fn in hw_files:
-                # gpu.cpp: prefix "temp", size >= 7, suffix "_label".
-                if not fn.startswith("temp") or len(fn) < 7 or not fn.endswith("_label"):
-                    continue
-                label = _read_line(hw, fn)
-                if label not in ("pkg", "vram"):
-                    continue
-                v = _read_num(hw, fn[:-len("_label")] + "_input")
-                if v is None:
-                    continue
-                if label == "pkg":
-                    temp_pkg = v / 1000.0
-                else:
-                    temp_vram = v / 1000.0
-            energy_uj = None
-            for i in range(1, 5):  # energy1..energy4, like gpu.cpp
-                if _read_line(hw, "energy%d_label" % i) != "card":
-                    continue
-                v = _read_num(hw, "energy%d_input" % i)
-                if v is not None and v >= 0:
-                    energy_uj = int(v)
-                break
-            power_w = None
-            if tracker is not None and energy_uj is not None:
-                power_w = tracker.gpu_power(card, energy_uj, now)
-            gpus.append({
-                "card": card,
-                "bdf": bdf,
-                "temp_pkg_c": temp_pkg,
-                "temp_vram_c": temp_vram,
-                "power_w": power_w,
-                "cap_w": cap / 1e6 if cap is not None else None,
-                "fan_rpm": int(fan) if fan is not None else None,
-            })
-            break  # first matching hwmon per card wins (gpu.cpp)
+    cached = _gpu_hwmon_plans.get(sysfs_root)
+    plan = None
+    if cached is not None:
+        cached_at, cached_plan = cached
+        if now < cached_at or now - cached_at >= HWMON_PLAN_S:
+            cached = None                       # the 60 s are up, or the clock went backwards
+        else:
+            for entry in cached_plan.values():  # a card, or its hwmon dir, pulled out from under the cache
+                if not os.path.isdir(entry["dev_path"]) or not os.path.isdir(entry["hw_path"]):
+                    cached = None
+                    break
+            else:
+                plan = cached_plan
+    if plan is None:
+        plan = _inherit_caps(_build_hwmon_plan(drm_root), cached)
+        if plan:                               # an empty plan is not cached: a tree that appears later is found at once
+            _gpu_hwmon_plans[sysfs_root] = (now, plan)
+    gpus, invalidated = _hwmon_read_plan(plan, tracker, now, skip_suspended, suspended_out)
+    if invalidated:                           # a recorded dynamic file went: rebuild once and read again
+        plan = _inherit_caps(_build_hwmon_plan(drm_root), (now, plan))
+        if plan:
+            _gpu_hwmon_plans[sysfs_root] = (now, plan)
+        gpus, _ = _hwmon_read_plan(plan, tracker, now, skip_suspended, suspended_out)
     gpus.sort(key=lambda g: g["card"])
     return gpus
 
@@ -963,6 +1067,7 @@ XE_ACT_FREQ = ("tile0/gt0/freq0/act_freq",)            # MHz now; 0 while the GT
 XE_MAX_FREQ = ("tile0/gt0/freq0/rp0_freq",)            # MHz, the hardware maximum
 XE_IDLE_MS = ("tile0/gt0/gtidle/idle_residency_ms",)   # ms the GT has spent idle (C6), cumulative
 XE_VRAM_TOTAL = ("tile0/physical_vram_size_bytes",)    # not present on every kernel (absent on octo's: its 12 cards have no such file): then null
+GPU_STATIC_S = 60.0   # c636: rp0_freq / physical_vram_size_bytes are hardware constants; GpuLive re-reads them this often
 
 _SINCE_RE = re.compile(r"[0-9]{1,18}")
 _FDINFO_MEM = re.compile(r"drm-(resident|total)-(vram[0-9]+):\s*([0-9]+)\s*(B|KiB|MiB|GiB)?\s*$")
@@ -1008,16 +1113,21 @@ class DrmVram:
     open /dev/dri file (drm-pdev, drm-client-id, drm-resident-vramN or else drm-total-vramN). No root: only this user's
     processes are readable, so programs of another account on the same card are not counted. One pass over /proc finds
     the open DRM files again every rescan_s seconds; between passes only those fdinfo files are read. Two descriptors of
-    one DRM client (same drm-client-id) count once."""
+    one DRM client (same drm-client-id) count once. c636: the fdinfo files themselves are read at most every read_s
+    seconds (default 6.0), so the VRAM "used" per card is refreshed at most every read_s seconds -- a 2 s Metrics poll
+    returns the previous result without opening a descriptor."""
 
     MAX_FILES = 4096
 
-    def __init__(self, proc_root="/proc", rescan_s=30.0, uid=None):
+    def __init__(self, proc_root="/proc", rescan_s=30.0, uid=None, read_s=6.0):
         self.proc_root = proc_root
         self.rescan_s = float(rescan_s)
         self.uid = os.getuid() if uid is None else uid
         self.files = []
         self.scanned_at = None
+        self.read_s = float(read_s)     # c636: the fdinfo files are read at most this often between /proc rescans
+        self.last_result = None         # the last {pdev: bytes} computed from the fdinfo files
+        self.read_at = None             # when it was computed
 
     def _scan(self):
         try:
@@ -1047,12 +1157,23 @@ class DrmVram:
         return found
 
     def read(self, now):
-        """{pci address: bytes}; {} when none of this user's programs has a card open; None when /proc cannot be read."""
+        """{pci address: bytes}; {} when none of this user's programs has a card open; None when /proc cannot be read.
+
+        c636: the kernel walks every GEM object of every descriptor in a DRM fdinfo (~1.1-2.5 ms of kernel time per fd
+        on the xe driver), so reading them every 2 s poll is the second biggest cost of the Metrics tab. The result is
+        therefore cached: a read less than read_s seconds (default 6 s) after the previous one returns the previous
+        result without opening a single fdinfo file. VRAM "used" per card is consequently refreshed at most every
+        read_s seconds, and a /proc rescan (rescan_s) always reads the fdinfo files again."""
         now = float(now)
-        if self.scanned_at is None or now < self.scanned_at or now - self.scanned_at >= self.rescan_s:
+        rescanned = self.scanned_at is None or now < self.scanned_at or now - self.scanned_at >= self.rescan_s
+        if not rescanned:
+            if (self.last_result is not None and self.read_at is not None
+                    and 0.0 <= now - self.read_at < self.read_s):
+                return dict(self.last_result)
+        if rescanned:
             files = self._scan()
             if files is None:
-                self.files, self.scanned_at = [], None
+                self.files, self.scanned_at, self.last_result, self.read_at = [], None, None, None
                 return None
             self.files, self.scanned_at = files, now
         clients = {}
@@ -1081,7 +1202,8 @@ class DrmVram:
         out = {}
         for (pdev, _), used in clients.items():
             out[pdev] = out.get(pdev, 0) + used
-        return out
+        self.last_result, self.read_at = out, now
+        return dict(out)
 
 
 class GpuLive:
@@ -1097,6 +1219,7 @@ class GpuLive:
         self.tracker = MetricsTracker()
         self.idle = {}    # card -> (now, idle_residency_ms)
         self.last = None
+        self.static = {}   # card -> (cached_at, max_freq_mhz, vram_total_gib): hardware constants, 60 s (c636)
 
     def read(self, now, max_gap_s=None):
         """(info, live): info = [{card, bdf, cap_w, max_freq_mhz, vram_total_gib}], live = [{card, power_w, busy_pct,
@@ -1107,11 +1230,27 @@ class GpuLive:
         self.last = now
         if not self.sysfs_root:
             return [], []
-        gpus = read_gpu_hwmon(self.sysfs_root, tracker=self.tracker, now=now)
+        # c636: skip_suspended=True -- a card in PCIe D3 is not woken by a poll (power/runtime_status only), and the
+        # cards it names come back through `suspended` so their live row can be emitted without touching xe sysfs.
+        suspended = set()
+        gpus = read_gpu_hwmon(self.sysfs_root, tracker=self.tracker, now=now, skip_suspended=True,
+                              suspended_out=suspended)
         vram = self.vram.read(now) if (self.vram is not None and gpus) else None
         info, live = [], []
         for g in gpus:
             dev = os.path.join(self.sysfs_root, "class", "drm", "card%d" % g["card"], "device")
+            if g["card"] in suspended:
+                self.idle.pop(g["card"], None)   # no busy % across the sleep: the next active read starts a new interval
+                st = self.static.get(g["card"])
+                used = None
+                if vram is not None and g["bdf"]:
+                    used = vram.get(g["bdf"], 0) / 1024.0 ** 3
+                info.append({"card": g["card"], "bdf": g["bdf"], "cap_w": _r(g["cap_w"], 1),
+                             "max_freq_mhz": None if st is None else st[1],
+                             "vram_total_gib": None if st is None else st[2]})
+                live.append({"card": g["card"], "power_w": None, "busy_pct": 0.0, "freq_mhz": 0, "temp_c": None,
+                             "vram_used_gib": _r(used, 2)})
+                continue
             idle_ms = _first_num(dev, XE_IDLE_MS)
             prev = self.idle.get(g["card"])
             busy = None
@@ -1119,13 +1258,31 @@ class GpuLive:
                 self.idle[g["card"]] = (now, idle_ms)
                 if prev is not None and now > prev[0] and idle_ms >= prev[1]:
                     busy = max(0.0, min(100.0, 100.0 * (1.0 - (idle_ms - prev[1]) / ((now - prev[0]) * 1000.0))))
-            total = _first_num(dev, XE_VRAM_TOTAL)
             used = None
             if vram is not None and g["bdf"]:
                 used = vram.get(g["bdf"], 0) / 1024.0 ** 3
+            # c636: rp0_freq and physical_vram_size_bytes are hardware constants, so they are read at most every
+            # GPU_STATIC_S -- but only a non-None reading is cached and served: a card whose file appears later (the
+            # test that creates physical_vram_size_bytes between two reads) must be picked up, not frozen at null.
+            st = self.static.get(g["card"])
+            old_max = None if st is None else st[1]
+            old_total = None if st is None else st[2]
+            fresh = st is not None and 0.0 <= now - st[0] < GPU_STATIC_S
+            if fresh and old_max is not None:
+                max_freq = old_max
+            else:
+                max_freq = _as_int(_r(_first_num(dev, XE_MAX_FREQ), 0))
+            if fresh and old_total is not None:
+                total_gib = old_total
+            else:
+                total = _first_num(dev, XE_VRAM_TOTAL)
+                total_gib = _r(total / 1024.0 ** 3, 2) if total else None
+            st_at = st[0] if (fresh and old_max is not None and old_total is not None) else now
+            self.static[g["card"]] = (st_at,
+                                      old_max if max_freq is None else max_freq,
+                                      old_total if total_gib is None else total_gib)
             info.append({"card": g["card"], "bdf": g["bdf"], "cap_w": _r(g["cap_w"], 1),
-                         "max_freq_mhz": _as_int(_r(_first_num(dev, XE_MAX_FREQ), 0)),
-                         "vram_total_gib": _r(total / 1024.0 ** 3, 2) if total else None})
+                         "max_freq_mhz": max_freq, "vram_total_gib": total_gib})
             live.append({"card": g["card"], "power_w": _r(g["power_w"], 1), "busy_pct": _r(busy, 1),
                          "freq_mhz": _as_int(_r(_first_num(dev, XE_ACT_FREQ), 0)), "temp_c": _r(g["temp_pkg_c"], 1),
                          "vram_used_gib": _r(used, 2)})

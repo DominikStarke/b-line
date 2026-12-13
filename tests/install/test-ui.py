@@ -17,9 +17,13 @@
 #   metrics  - the Metrics tab: /ui/api/metrics (key, headers, read-only, since=, --no-ui, router and single-copy UI),
 #              the ring (rates, gaps, a fixed size and its memory), the lazy sampler (no thread or scrape with nobody
 #              watching, measured on the router process), the xe sysfs and DRM fdinfo readers, and the page's code.
+#   itlres   - tests/install/test-itl-resolution.py: 200,000 simulated ITL gaps around 27 ms, bucketed with the old
+#              and the new kBoundsItl, p50 / p90 / p99 via bline_ui_lib.hist_quantile within 3 % of the exact
+#              quantiles (the old coarse layout fails that bar, the new 1 ms layout passes). Offline, fixed seed.
 # Host-only (no GPU needed), stdlib-only, no real keys (fake constant only).
 #   python3 -I tests/install/test-ui.py [WORKDIR] [--section NAME]...
 import argparse
+import builtins
 import http.client
 import importlib.util
 import json
@@ -48,7 +52,7 @@ AGENT_JS = os.path.join(UI_DIR, "agent.js")
 AGENT_WEB_JS = os.path.join(UI_DIR, "agent-web.js")
 CHAT_JS = os.path.join(UI_DIR, "chat.js")
 KEY = "bline-testkey-0123456789"          # fake constant, never a real key
-SECTIONS = ["lib", "chat", "router", "single", "backend", "auditor", "bench", "metrics", "latency", "ux"]
+SECTIONS = ["lib", "chat", "router", "single", "backend", "auditor", "bench", "metrics", "latency", "ux", "itlres"]
 
 _spec = importlib.util.spec_from_file_location("bline_ui_lib", os.path.join(SCRIPTS, "bline_ui_lib.py"))
 LIB = importlib.util.module_from_spec(_spec)
@@ -2294,6 +2298,216 @@ def sec_metrics(work):
           not re.search(r"\.mx-(tick|endval|note|reflabel|sub|legend|when)[^{]*\{[^}]*var\(--mx-s", html)
           and not re.search(r"(?<![-\w])color:\s*var\(--mx-s", html))
     check(S, "page: one y-axis per chart (a single Y scale function in the drawing code)", mxjs.count("function Y(") == 1)
+    sec_c636(work)          # c636: D3-suspended skip, static sysfs cache, 6 s DRM fdinfo cache (tests (a)-(e))
+
+
+# ------------------------------------------------- section: metrics (c636 CPU cuts)
+KEYS7 = ("card", "bdf", "temp_pkg_c", "temp_vram_c", "power_w", "cap_w", "fan_rpm")   # read_gpu_hwmon's card dict
+
+
+def c636_tree(root, cards, labels=20, suspended=()):
+    """A fake xe sysfs shaped like octo's 12-card box, for the c636 CPU tests. cards = [(n, bdf)]; returns {n: dev}.
+
+    Per card: 20 temp*_label files (temp1 "pkg", temp2 "vram", the rest "other" -- the labels never change, so they
+    are what a static-layout cache is allowed to remember), energy1 "card", power1_cap, fan1_input, the gt0 clock and
+    idle files, and power/runtime_status ("suspended" for the cards named in `suspended`)."""
+    devs = {}
+    for n, bdf in cards:
+        dev = os.path.join(root, "pci", bdf)
+        hw = os.path.join(dev, "hwmon", "hwmon0")
+        for d in (hw, os.path.join(dev, "tile0", "gt0", "freq0"), os.path.join(dev, "tile0", "gt0", "gtidle"),
+                  os.path.join(dev, "power"), os.path.join(root, "class", "drm", "card%d" % n)):
+            os.makedirs(d, exist_ok=True)
+        os.symlink(dev, os.path.join(root, "class", "drm", "card%d" % n, "device"))
+        put(os.path.join(hw, "name"), "xe")
+        put(os.path.join(hw, "power1_cap"), 275000000)
+        put(os.path.join(hw, "fan1_input"), 1234)
+        put(os.path.join(hw, "energy1_label"), "card")
+        put(os.path.join(hw, "energy1_input"), 1000000)
+        for i in range(1, labels + 1):
+            put(os.path.join(hw, "temp%d_label" % i), "pkg" if i == 1 else ("vram" if i == 2 else "other"))
+            put(os.path.join(hw, "temp%d_input" % i), 60000 + i)
+        put(os.path.join(dev, "tile0", "gt0", "freq0", "act_freq"), 2400)
+        put(os.path.join(dev, "tile0", "gt0", "freq0", "rp0_freq"), 2800)
+        put(os.path.join(dev, "tile0", "gt0", "gtidle", "idle_residency_ms"), 5000)
+        put(os.path.join(dev, "power", "runtime_status"), "suspended" if n in suspended else "active")
+        devs[n] = dev
+    return devs
+
+
+def open_spy(fn, *a, **kw):
+    """(fn(*a, **kw), [paths passed to builtins.open while it ran]). The lib calls the builtin open() everywhere, so
+    patching it here counts every sysfs / fdinfo file the reader touches."""
+    real = builtins.open
+    seen = []
+
+    def spy(file, *args, **kwargs):
+        seen.append(file if isinstance(file, str) else getattr(file, "name", repr(file)))
+        return real(file, *args, **kwargs)
+
+    builtins.open = spy
+    try:
+        return fn(*a, **kw), list(seen)
+    finally:
+        builtins.open = real
+
+
+def sec_c636(work):
+    """c636: the Metrics tab's CPU cuts -- skip D3-suspended cards, cache the static sysfs hwmon layout, refresh the
+    DRM fdinfo at most every read_s. Written against TASK.md's contract; every value here is injected, no sleeps."""
+    S = "metrics"
+    HW = "hwmon/hwmon0"
+
+    # (a) the static plan is remembered, the readings are not: over 5 polls with a rising energy counter the cached
+    #     read_gpu_hwmon() returns exactly the dicts a freshly re-discovered reader returns.
+    root_a = os.path.join(work, "c636-a")
+    root_a2 = os.path.join(work, "c636-a-fresh")     # a copy, re-discovered every call (now jumps 61 s)
+    devs_a = c636_tree(root_a, [(0, "0000:03:00.0"), (1, "0000:83:00.0")])
+    devs_a2 = c636_tree(root_a2, [(0, "0000:03:00.0"), (1, "0000:83:00.0")])
+    tr_a, tr_a2 = LIB.MetricsTracker(), LIB.MetricsTracker()
+    keysets, mismatches = [], []
+    for i in range(5):
+        for dev in devs_a.values():
+            put(os.path.join(dev, HW, "energy1_input"), 1000000 + 400_000_000 * (i + 1))
+            put(os.path.join(dev, HW, "temp1_input"), 60000 + 1000 * i)
+            put(os.path.join(dev, HW, "temp2_input"), 60002 + 1000 * i)
+            put(os.path.join(dev, HW, "fan1_input"), 1000 + i)
+        got = LIB.read_gpu_hwmon(root_a, tracker=tr_a, now=float(i))
+        keysets.append([tuple(sorted(g)) for g in got])
+        for dev in devs_a2.values():                 # 400 W over 61 s per step: the same 400.0 W, a rebuilt plan
+            put(os.path.join(dev, HW, "energy1_input"), 1000000 + 400_000_000 * 61 * (i + 1))
+            put(os.path.join(dev, HW, "temp1_input"), 60000 + 1000 * i)
+            put(os.path.join(dev, HW, "temp2_input"), 60002 + 1000 * i)
+            put(os.path.join(dev, HW, "fan1_input"), 1000 + i)
+        fresh = LIB.read_gpu_hwmon(root_a2, tracker=tr_a2, now=61.0 * (i + 1))
+        if got != fresh:
+            mismatches.append((i, got, fresh))
+    check(S, "c636-a: 5 cached polls keep the same 7-key card dicts (no key added, none dropped) while energy rises",
+          len(keysets) == 5 and all(k == keysets[0] for k in keysets)
+          and keysets[0] == [tuple(sorted(KEYS7))] * 2, keysets[0])
+    check(S, "c636-a: the cached reads equal the freshly re-discovered ones on all 5 polls (temps, fan, power unfrozen)",
+          not mismatches, mismatches[:1])
+    for dev in devs_a.values():
+        put(os.path.join(dev, HW, "energy1_input"), 1000000 + 400_000_000 * 6)
+    last_a = LIB.read_gpu_hwmon(root_a, tracker=tr_a, now=5.0)
+    check(S, "c636-a: on a cached poll the dynamic values are the current ones (400 W, 64.0 C, 64.002 C, fan 1004)",
+          all(g["power_w"] == 400.0 and g["temp_pkg_c"] == 64.0 and g["temp_vram_c"] == 64.002
+              and g["fan_rpm"] == 1004 and g["cap_w"] == 275.0 for g in last_a), last_a)
+
+    # (b) a changed dynamic file shows up on the very next read; a changed label, a new card and a removed card show
+    #     up at the 60 s rebuild with an injected now.
+    root_b = os.path.join(work, "c636-b")
+    devs_b = c636_tree(root_b, [(0, "0000:03:00.0"), (1, "0000:83:00.0")])
+    tr_b = LIB.MetricsTracker()
+    first_b = LIB.read_gpu_hwmon(root_b, tracker=tr_b, now=0.0)
+    check(S, "c636-b: baseline -- two xe cards, pkg 60.001 C, vram 60.002 C",
+          [g["card"] for g in first_b] == [0, 1] and first_b[0]["temp_pkg_c"] == 60.001
+          and first_b[0]["temp_vram_c"] == 60.002, first_b)
+    put(os.path.join(devs_b[0], HW, "temp1_input"), 77000)
+    put(os.path.join(devs_b[0], HW, "energy1_input"), 900_000_000)
+    next_b = LIB.read_gpu_hwmon(root_b, tracker=tr_b, now=1.0)
+    check(S, "c636-b: a changed dynamic file (temp1_input, energy1_input) is read on the next poll, not cached",
+          next_b[0]["temp_pkg_c"] == 77.0 and next_b[0]["power_w"] == 899.0, next_b[0])
+    put(os.path.join(devs_b[0], HW, "temp1_label"), "vram")    # the pkg label goes away, a vram label appears
+    put(os.path.join(devs_b[0], HW, "temp2_label"), "other")   # and the old vram label stops being one
+    c636_tree(root_b, [(2, "0000:af:00.0")])                   # a card appears
+    cdir = os.path.join(root_b, "class", "drm", "card1")
+    os.unlink(os.path.join(cdir, "device"))
+    os.rmdir(cdir)                                             # and a card is removed
+    rebuilt = LIB.read_gpu_hwmon(root_b, tracker=tr_b, now=63.0)
+    check(S, "c636-b: the 60 s rebuild picks up the changed temp labels, the new card and the removed card",
+          [g["card"] for g in rebuilt] == [0, 2]
+          and rebuilt[0]["temp_pkg_c"] is None and rebuilt[0]["temp_vram_c"] == 77.0
+          and rebuilt[1]["temp_pkg_c"] == 60.001, rebuilt)
+
+    # (c) the layout is discovered once: 12 cards x 20 temp*_label files, the 2nd call opens at most 12*6 files.
+    root_c = os.path.join(work, "c636-c")
+    c636_tree(root_c, [(n, "0000:%02x:00.0" % (3 + 40 * n)) for n in range(12)])
+    _, opens1 = open_spy(LIB.read_gpu_hwmon, root_c)
+    _, opens2 = open_spy(LIB.read_gpu_hwmon, root_c)
+    check(S, "c636-c: 12 cards x 20 temp labels -- the 2nd call opens <= 12*6 files, far below the 1st's",
+          len(opens2) <= 12 * 6 and len(opens2) < len(opens1), {"first": len(opens1), "second": len(opens2)})
+    check(S, "c636-c: the 2nd call still opens one runtime_status per card plus its dynamic readings",
+          len(opens2) >= 12, len(opens2))
+
+    # (d) a D3-suspended card is never woken: nothing under its hwmon/ or tile0/ is opened, and it reports 0 % busy,
+    #     0 MHz, no power and no temperature; when it wakes, its first poll has no power and no busy.
+    root_d = os.path.join(work, "c636-d")
+    devs_d = c636_tree(root_d, [(0, "0000:03:00.0"), (1, "0000:83:00.0")], suspended=(1,))
+    gl = LIB.GpuLive(root_d, "")
+
+    def under(p, n, rel, dev):
+        """True when this opened path is <card n>/device/<rel>/... (the lib may open it through the class/drm symlink
+        or through the pci target -- both are the same card)."""
+        bases = (os.path.join(root_d, "class", "drm", "card%d" % n, "device"), dev)
+        return any(p.startswith(os.path.join(b, rel, "")) for b in bases)
+
+    # the poll that builds the static plan: the suspended card's labels may be read once (they are RAM strings and do
+    # not wake D3), but none of its D3-waking registers may be, and nothing of its tile0/.
+    (info, live), opens = open_spy(gl.read, 100.0, 6.0)
+    registers = [p for p in opens if under(p, 1, "hwmon", devs_d[1])
+                 and (p.endswith("power1_cap") or p.endswith("fan1_input")
+                      or re.search(r"/temp\d+_input$", p) or re.search(r"/energy\d+_input$", p))]
+    check(S, "c636-d: the suspended card's D3-waking registers (power1_cap, fan1_input, temp*_input, energy*_input) "
+          "are not opened, not even on the poll that builds the plan", not registers, registers[:6])
+    tile1 = [p for p in opens if under(p, 1, "tile0", devs_d[1])]
+    check(S, "c636-d: nothing under the suspended card's tile0/ is opened (no gtidle, no act_freq)", not tile1, tile1)
+    check(S, "c636-d: the active card is still read from its own hwmon/ and tile0/ (the spy is not blind)",
+          any(under(p, 0, "hwmon", devs_d[0]) for p in opens)
+          and any(under(p, 0, "tile0", devs_d[0]) for p in opens), opens[:6])
+    check(S, "c636-d: suspended card -> busy_pct 0.0, freq_mhz 0, power_w None, temp_c None; both cards still listed",
+          [g["card"] for g in info] == [0, 1] and live[1]["busy_pct"] == 0.0 and live[1]["freq_mhz"] == 0
+          and live[1]["power_w"] is None and live[1]["temp_c"] is None, (info, live))
+    check(S, "c636-d: the active card keeps its real readings on the same poll (2400 MHz, 60.0 C, no power or busy yet)",
+          live[0]["freq_mhz"] == 2400 and live[0]["temp_c"] == 60.0 and live[0]["power_w"] is None
+          and live[0]["busy_pct"] is None, live[0])
+    # steady state: the plan is cached, so a suspended card must open nothing at all under its hwmon/ or tile0/.
+    (info, live), opens2 = open_spy(gl.read, 101.0, 6.0)
+    steady = [p for p in opens2 if under(p, 1, "hwmon", devs_d[1]) or under(p, 1, "tile0", devs_d[1])]
+    check(S, "c636-d: on a steady-state poll (plan cached) the suspended card opens NOTHING under its hwmon/ or tile0/",
+          not steady, steady[:6])
+    put(os.path.join(devs_d[1], "power", "runtime_status"), "active")
+    put(os.path.join(devs_d[1], HW, "energy1_input"), 1000000 + 300_000_000)
+    put(os.path.join(devs_d[1], "tile0", "gt0", "gtidle", "idle_residency_ms"), 5000 + 500)
+    info, live = gl.read(102.0, 6.0)
+    check(S, "c636-d: the first poll after the wake has no power and no busy (the sleep is not averaged in)",
+          live[1]["power_w"] is None and live[1]["busy_pct"] is None
+          and live[1]["temp_c"] == 60.0 and live[1]["freq_mhz"] == 2400, live[1])
+    put(os.path.join(devs_d[1], HW, "energy1_input"), 1000000 + 900_000_000)   # 600 J over 2 s = 300 W
+    put(os.path.join(devs_d[1], "tile0", "gt0", "gtidle", "idle_residency_ms"), 5000 + 1000)
+    info, live = gl.read(104.0, 6.0)
+    check(S, "c636-d: the second poll after the wake has real power (300 W) and busy (75 %)",
+          live[1]["power_w"] == 300.0 and live[1]["busy_pct"] == 75.0, live[1])
+
+    # (e) the DRM fdinfo is read at most every read_s (6 s): two reads 2 s apart open it once, a read 7 s later
+    #     reopens it and picks up the change, and the 30 s /proc rescan is untouched by read_s.
+    proc_e = os.path.join(work, "c636-proc")
+    make_fake_proc(proc_e, [
+        (200, 3, "/dev/dri/renderD128", fdinfo("0000:03:00.0", 7, total_vram0="2048 KiB", resident_vram0="1024 KiB")),
+        (201, 4, "/dev/dri/renderD129", fdinfo("0000:83:00.0", 8, resident_vram0="2048 KiB")),
+    ])
+    os.makedirs(os.path.join(proc_e, "self"), exist_ok=True)
+    dv = LIB.DrmVram(proc_e)
+    got, opens1 = open_spy(dv.read, 0.0)
+    fd1 = [p for p in opens1 if "/fdinfo/" in p]
+    got2, opens2 = open_spy(dv.read, 2.0)
+    fd2 = [p for p in opens2 if "/fdinfo/" in p]
+    check(S, "c636-e: two reads 2 s apart open the fdinfo files once (0 opens on the 2nd) and answer the same",
+          len(fd1) == 2 and len(fd2) == 0 and got2 == got, {"first": len(fd1), "second": len(fd2), "got": got})
+    put(os.path.join(proc_e, "200", "fdinfo", "3"),
+        fdinfo("0000:03:00.0", 7, total_vram0="2048 KiB", resident_vram0="2048 KiB"))
+    got3, opens3 = open_spy(dv.read, 7.0)
+    fd3 = [p for p in opens3 if "/fdinfo/" in p]
+    check(S, "c636-e: a read 7 s later (past read_s) reopens the fdinfo files and picks up the changed residency",
+          len(fd3) == 2 and got3 == {"0000:03:00.0": 2 * 1024 ** 2, "0000:83:00.0": 2 * 1024 ** 2},
+          {"opens": len(fd3), "got3": got3})
+    got4, _ = open_spy(dv.read, 8.0)
+    check(S, "c636-e: 1 s after that read it is cached again (still inside read_s)", got4 == got3, got4)
+    dv2 = LIB.DrmVram(proc_e)
+    base = dv2.read(0.0)
+    make_fake_proc(proc_e, [(202, 5, "/dev/dri/renderD130", fdinfo("0000:af:00.0", 13, resident_vram0="1 GiB"))])
+    check(S, "c636-e: read_s does not shorten the rescan -- unchanged at 10 s, the new card at 31 s (the rc11 tests)",
+          dv2.read(10.0) == base and dv2.read(31.0).get("0000:af:00.0") == 1024 ** 3, dv2.read(31.0))
 
 
 def ref_quantile(q, bounds, counts):
@@ -2341,9 +2555,10 @@ def sec_latency(work):
     itl_b, ttft_b = cpp_bounds("kBoundsItl"), cpp_bounds("kBoundsTtft")
     vllm_itl = [0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.75, 1, 2.5, 5, 7.5, 10, 20, 40, 80]
     vllm_ttft = [0.001, 0.005, 0.01, 0.02, 0.04, 0.06, 0.08, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10, 20, 40, 80, 160, 640, 2560]
-    check(S, "layouts: engine.hpp's ITL and TTFT bounds parsed (42 and 48), strictly increasing, every vLLM le present",
-          len(itl_b) == 42 and len(ttft_b) == 48 and itl_b == sorted(set(itl_b)) and ttft_b == sorted(set(ttft_b))
-          and set(vllm_itl) <= set(itl_b) and set(vllm_ttft) <= set(ttft_b), (len(itl_b), len(ttft_b)))
+    check(S, "layouts: engine.hpp's ITL and TTFT bounds parsed (66 and 48), strictly increasing, every vLLM le and every 1 ms bound 20-50 present",
+          len(itl_b) == 66 and len(ttft_b) == 48 and itl_b == sorted(set(itl_b)) and ttft_b == sorted(set(ttft_b))
+          and set(vllm_itl) <= set(itl_b) and set(vllm_ttft) <= set(ttft_b)
+          and all(round(0.001 * k, 3) in itl_b for k in range(20, 51)), (len(itl_b), len(ttft_b)))
 
     # --- parse_prometheus_ext
     counts = [0] * (len(itl_b) + 1)
@@ -3426,8 +3641,17 @@ run().catch(e => { console.error(e); process.exit(1); });
           d["browser_vision_idb"] is True, d["browser_vision_idb"])
 
 
+def sec_itlres(work):
+    """The 200k-gap ITL resolution test (tests/install/test-itl-resolution.py): old vs new kBoundsItl."""
+    spec = importlib.util.spec_from_file_location("test_itl_resolution", os.path.join(HERE, "test-itl-resolution.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.run(check, work)
+
+
 SEC_FUNS = {"lib": sec_lib, "chat": sec_chat, "router": sec_router, "single": sec_single, "backend": sec_backend,
-            "auditor": sec_auditor, "bench": sec_bench, "metrics": sec_metrics, "latency": sec_latency, "ux": sec_ux}
+            "auditor": sec_auditor, "bench": sec_bench, "metrics": sec_metrics, "latency": sec_latency,
+            "ux": sec_ux, "itlres": sec_itlres}
 
 
 def main():
