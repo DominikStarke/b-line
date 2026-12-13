@@ -548,6 +548,41 @@ def sec_lib(work):
           and LIB.is_loopback_host("127.0.0.2")
           and not LIB.is_loopback_host("0.0.0.0") and not LIB.is_loopback_host("192.168.1.5")
           and not LIB.is_loopback_host("10.0.0.1") and not LIB.is_loopback_host(""))
+    # --- media magic-byte sniffer & security headers (Task 2) ---
+    sample_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + b"\x00" * 16
+    sample_jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00"
+    sample_webp = b"RIFF\x18\x00\x00\x00WEBPVP8 " + b"\x00" * 16
+    sample_webp_l = b"RIFF\x18\x00\x00\x00WEBPVP8L" + b"\x00" * 16
+    check(S, "sniff_image_bytes accepts valid PNG, JPEG, WebP (VP8/VP8L)",
+          LIB.sniff_image_bytes(sample_png) == ("image/png", "png")
+          and LIB.sniff_image_bytes(sample_jpg) == ("image/jpeg", "jpg")
+          and LIB.sniff_image_bytes(sample_webp) == ("image/webp", "webp")
+          and LIB.sniff_image_bytes(sample_webp_l) == ("image/webp", "webp"))
+    bad_media = [
+        b"", b"short", b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>",
+        b"<!DOCTYPE html><html><body>hi</body></html>",
+        b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!",
+        b"BM" + b"\x00" * 30,
+        b"\x89PNG\r\n\x1a\n" + b"\x00" * 20,          # missing IHDR chunk
+        b"\xff\xd8\xff\x00" + b"\x00" * 20,          # invalid 0x00 marker
+        b"RIFF\x18\x00\x00\x00WAVEfmt " + b"\x00" * 16,  # WAV not WebP
+    ]
+    check(S, "sniff_image_bytes rejects SVG, HTML, GIF, BMP, WAV, truncated/bad headers",
+          all(LIB.sniff_image_bytes(x) is None for x in bad_media))
+    good_sha = "a" * 64 + ".png"
+    mh_good = LIB.media_security_headers(good_sha)
+    mh_bad = LIB.media_security_headers("../evil.png")
+    check(S, "media_security_headers keeps exact CSP/nosniff/no-store + CORP + safe Content-Disposition",
+          mh_good["Content-Security-Policy"] == LIB.CSP
+          and mh_good["Cache-Control"] == "no-store"
+          and mh_good["X-Content-Type-Options"] == "nosniff"
+          and mh_good["Cross-Origin-Resource-Policy"] == "same-origin"
+          and mh_good.get("Content-Disposition") == 'inline; filename="%s"' % good_sha
+          and "Content-Disposition" not in mh_bad)
+    check(S, "media limit constants match design (6 MiB image, 512 KiB text, 4 images/msg)",
+          LIB.MAX_IMAGE_BYTES == 6 * 1024 * 1024
+          and LIB.MAX_TEXT_ATTACHMENT_BYTES == 512 * 1024
+          and LIB.MAX_IMAGES_PER_MSG == 4)
     check(S, "constants", LIB.WINDOW_S == 6.0 and LIB.GENERATION_METRIC == "vllm:generation_tokens_total")
 
 
@@ -858,12 +893,279 @@ def sec_chat(work):
           st == 201 and req(pu, "GET", "/ui/assets/chat.js")[0] == 200
           and len(json.loads(req(pu, "GET", "/ui/api/chats", key=KEY)[2])["chats"]) == 1)
 
-    # --no-ui turns off assets, chats, and presets completely (404)
+    # --no-ui turns off assets, chats, media, and presets completely (404)
     rn, _ = start_router([pf], extra=["--sysfs", "", "--no-ui"])
-    check(S, "--no-ui: /ui/assets/theme.js, /ui/api/chats, /ui/api/presets -> 404",
+    check(S, "--no-ui: /ui/assets/theme.js, /ui/api/chats, /ui/api/media, /ui/api/presets -> 404",
           req(rn, "GET", "/ui/assets/theme.js")[0] == 404
           and req(rn, "GET", "/ui/api/chats", key=KEY)[0] == 404
+          and req(rn, "POST", "/ui/api/media", key=KEY, body=b"abc")[0] == 404
+          and req(rn, "GET", "/ui/api/media/" + "a" * 64 + ".png", key=KEY)[0] == 404
           and req(rn, "GET", "/ui/api/presets", key=KEY)[0] == 404)
+
+    # === 4. Task 2 — Vision & File Attachments (security first: magic bytes, traversal, symlinks, limits, auth, forwarding) ===
+    import base64
+    import hashlib
+    valid_png = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0"
+        b"\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    valid_jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+    valid_webp = b"RIFF\x1a\x00\x00\x00WEBPVP8L\r\x00\x00\x00/\x00\x00\x00\x10\x07\x10\x11\x11\x88\x88\xfe\x07\x00"
+    svg_payload = b'<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><rect width="10" height="10"/></svg>'
+    gif_payload = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
+    png_sha = hashlib.sha256(valid_png).hexdigest()
+    jpg_sha = hashlib.sha256(valid_jpg).hexdigest()
+    webp_sha = hashlib.sha256(valid_webp).hexdigest()
+
+    # Media jail security: symlinked media/ dir, symlinked file, FIFO, tampered media on disk
+    sym_media_home = os.path.join(work, "home-sym-media")
+    os.makedirs(os.path.join(sym_media_home, "chats"), mode=0o700, exist_ok=True)
+    os.symlink(outside, os.path.join(sym_media_home, "chats", "media"))
+    st_sym_m = CHAT_STORE.ChatStore(sym_media_home, api_key=KEY)
+    sym_m_blocked = True
+    for fn in (
+        lambda: st_sym_m.put_media(valid_png, claimed_mime="image/png", name="pic.png"),
+        lambda: st_sym_m.get_media(png_sha + ".png"),
+    ):
+        try:
+            fn()
+            sym_m_blocked = False
+        except CHAT_STORE.StoreSecurityError:
+            pass
+    check(S, "media sec: symlinked chats/media/ fails closed on put_media and get_media", sym_m_blocked)
+
+    mjail_home = os.path.join(work, "home-media-jail")
+    os.makedirs(os.path.join(mjail_home, "chats", "media"), mode=0o700, exist_ok=True)
+    os.symlink(secret_file, os.path.join(mjail_home, "chats", "media", png_sha + ".png"))
+    os.mkfifo(os.path.join(mjail_home, "chats", "media", jpg_sha + ".jpg"))
+    # Tampered SVG file dropped directly on disk with valid-looking .png SHA name
+    tamper_sha = hashlib.sha256(svg_payload).hexdigest()
+    open(os.path.join(mjail_home, "chats", "media", tamper_sha + ".png"), "wb").write(svg_payload)
+    # Valid PNG stored under a mismatched SHA name (integrity tampering)
+    wrong_sha = "0" * 64
+    open(os.path.join(mjail_home, "chats", "media", wrong_sha + ".png"), "wb").write(valid_png)
+    # Valid JPEG stored under a .png extension (MIME mismatch tampering)
+    open(os.path.join(mjail_home, "chats", "media", jpg_sha + ".png"), "wb").write(valid_jpg)
+    st_mj = CHAT_STORE.ChatStore(mjail_home, api_key=KEY)
+    mj_ok = True
+    for fn in (
+        lambda: st_mj.put_media(valid_png, claimed_mime="image/png"),
+        lambda: st_mj.get_media(png_sha + ".png"),
+        lambda: st_mj.put_media(valid_jpg, claimed_mime="image/jpeg"),
+        lambda: st_mj.get_media(jpg_sha + ".jpg"),
+        lambda: st_mj.get_media(tamper_sha + ".png"),
+        lambda: st_mj.get_media(wrong_sha + ".png"),
+        lambda: st_mj.get_media(jpg_sha + ".png"),
+    ):
+        try:
+            fn()
+            mj_ok = False
+        except CHAT_STORE.StoreSecurityError:
+            pass
+    check(S, "media sec: symlinked media file, FIFO, tampered SVG/hash/ext on disk all fail closed",
+          mj_ok and open(secret_file).read() == '{"id":"secret","title":"OUTSIDE"}')
+
+    # Unit checks: magic-byte accept vs SVG/GIF/HTML/size limit rejection, 0600/0700 perms, dedup, attachment limits
+    munit_home = os.path.join(work, "home-media-unit")
+    st_mu = CHAT_STORE.ChatStore(munit_home, api_key=KEY)
+    bad_uploads = [
+        (b"", "image/png", CHAT_STORE.StoreError),
+        (svg_payload, "image/svg+xml", CHAT_STORE.StoreMediaTypeError),
+        (svg_payload, "image/png", CHAT_STORE.StoreMediaTypeError),       # spoofed Content-Type
+        (b"<html><script>alert(1)</script></html>", "image/jpeg", CHAT_STORE.StoreMediaTypeError),
+        (gif_payload, "image/gif", CHAT_STORE.StoreMediaTypeError),
+        (gif_payload, "image/png", CHAT_STORE.StoreMediaTypeError),       # GIF spoofed as PNG
+        (valid_png + b"\x00" * (CHAT_STORE.MAX_MEDIA_BYTES + 1), "image/png", CHAT_STORE.StoreLimitError),
+    ]
+    bad_up_ok = True
+    for payload_b, mime_s, etype in bad_uploads:
+        try:
+            st_mu.put_media(payload_b, claimed_mime=mime_s, name="bad")
+            bad_up_ok = False
+        except etype:
+            pass
+    check(S, "media sec: put_media rejects empty, SVG (even spoofed as PNG), HTML, GIF, and >6 MiB",
+          bad_up_ok and not os.path.exists(munit_home))
+
+    m_png = st_mu.put_media(valid_png, claimed_mime="image/png", name="/home/alice/secret/" + KEY + "-diagram.png")
+    m_png2 = st_mu.put_media(valid_png, claimed_mime="application/octet-stream", name="dup.png")
+    m_jpg = st_mu.put_media(valid_jpg, claimed_mime="image/jpeg", name="photo.jpeg")
+    m_webp = st_mu.put_media(valid_webp, claimed_mime="image/webp", name="shot.webp")
+    got_png, got_png_mime = st_mu.get_media(m_png["media_file"])
+    got_jpg, got_jpg_mime = st_mu.get_media(m_jpg["media_file"])
+    got_webp, got_webp_mime = st_mu.get_media(m_webp["media_file"])
+    media_dir_p = os.path.join(munit_home, "chats", "media")
+    png_disk_p = os.path.join(media_dir_p, m_png["media_file"])
+    check(S, "media store: PNG/JPEG/WebP saved atomically (0700/0600, SHA-256 names, dedup, path/key stripped from display name)",
+          m_png["media_file"] == png_sha + ".png" and m_png["deduplicated"] is False
+          and m_png2["media_file"] == png_sha + ".png" and m_png2["deduplicated"] is True
+          and m_jpg["media_file"] == jpg_sha + ".jpg" and m_webp["media_file"] == webp_sha + ".webp"
+          and got_png == valid_png and got_png_mime == "image/png"
+          and got_jpg == valid_jpg and got_jpg_mime == "image/jpeg"
+          and got_webp == valid_webp and got_webp_mime == "image/webp"
+          and (os.stat(media_dir_p).st_mode & 0o777) == 0o700
+          and (os.stat(png_disk_p).st_mode & 0o777) == 0o600
+          and "/home/alice" not in m_png["name"] and KEY not in m_png["name"]
+          and not [n for n in os.listdir(media_dir_p) if n.endswith(".tmp")])
+
+    # Chat attachments sanitization: max 4 images, max 4 text files, <= 512 KiB text, zero base64 dataUrl in chat JSON,
+    # and hostile traversal media_file values stripped before saving
+    c_att = st_mu.create_chat({
+        "id": "chat-attach",
+        "title": "Vision test",
+        "messages": [{
+            "role": "user",
+            "content": "Inspect these",
+            "had_image": True,
+            "attachments": [
+                {"kind": "image", "name": "../../etc/diagram.png", "mime": "image/png", "size": len(valid_png),
+                 "media_file": m_png["media_file"], "sha256": png_sha,
+                 "dataUrl": "data:image/png;base64," + base64.b64encode(valid_png).decode()},
+                {"kind": "image", "name": "evil-ref.png", "mime": "image/svg+xml",
+                 "media_file": "../../api-key"},
+                {"kind": "text", "name": "/home/alice/code.py", "mime": "text/x-python",
+                 "text": "token = '" + KEY + "'\npath = '/home/alice/secret.txt'\n", "lines": 2},
+            ],
+        }],
+    })
+    c_att_disk = open(os.path.join(munit_home, "chats", "chat-attach.json"), encoding="utf-8").read()
+    c_att_md = CHAT_STORE.export_chat_markdown(c_att, api_key=KEY)
+    evil_ref_att = c_att["messages"][0]["attachments"][1]
+    check(S, "attachments store: strips base64 dataUrl, traversal media_file, disallowed mime & host paths; redacts key",
+          "data:image/" not in c_att_disk and "base64" not in c_att_disk and KEY not in c_att_disk
+          and "api-key" not in c_att_disk and "svg" not in c_att_disk
+          and "media_file" not in evil_ref_att and "mime" not in evil_ref_att
+          and c_att["messages"][0]["attachments"][0]["name"] == "diagram.png"
+          and c_att["messages"][0]["attachments"][2]["name"] == "code.py"
+          and "/home/alice" not in c_att_md and KEY not in c_att_md and "[Attached image: diagram.png" in c_att_md)
+
+    att_limit_ok = True
+    for bad_atts, etype in (
+        ([{"kind": "image", "name": "a.png", "media_file": m_png["media_file"]}] * 5, CHAT_STORE.StoreLimitError),
+        ([{"kind": "text", "name": "a.txt", "text": "ok"}] * 5, CHAT_STORE.StoreLimitError),
+        ([{"kind": "text", "name": "big.txt", "text": "x" * (CHAT_STORE.MAX_TEXT_ATTACHMENT_BYTES + 1)}], CHAT_STORE.StoreLimitError),
+        ([{"kind": "text", "name": "bin.dat", "text": "abc\x00def"}], CHAT_STORE.StoreError),
+    ):
+        try:
+            st_mu.create_chat({"title": "bad", "messages": [{"role": "user", "content": "x", "attachments": bad_atts}]})
+            att_limit_ok = False
+        except etype:
+            pass
+    check(S, "attachments store: enforces max 4 images, max 4 text files, <=512 KiB text, and rejects NUL bytes", att_limit_ok)
+
+    # Live HTTP /ui/api/media security & roundtrip on loopback router, non-loopback router, and single-copy bline-ui
+    check(S, "http media: unauth POST/GET and ?key= query string -> 401 + Bearer",
+          req(rp, "POST", "/ui/api/media", body=valid_png, headers={"Content-Type": "image/png"})[0] == 401
+          and req(rp, "GET", "/ui/api/media/" + png_sha + ".png")[0] == 401
+          and req(rp, "GET", "/ui/api/media/" + png_sha + ".png?key=" + KEY)[0] == 401)
+    raw_unauth_big = raw_send(rp, b"POST /ui/api/media HTTP/1.1\r\nHost: x\r\nContent-Length: 7000000\r\nContent-Type: image/png\r\n\r\n")
+    raw_auth_big = raw_send(rp, b"POST /ui/api/media HTTP/1.1\r\nHost: x\r\n" + auth_hdr
+                            + b"Content-Length: " + str(CHAT_STORE.MAX_MEDIA_BYTES + 16).encode()
+                            + b"\r\nContent-Type: image/png\r\n\r\n")
+    check(S, "http media: unauth huge upload -> 401 before body; auth >6 MiB upload -> 413 before body",
+          parse_http(raw_unauth_big)[0] == 401 and parse_http(raw_auth_big)[0] == 413)
+    for bad_m in ("/ui/api/media/..%2fapi-key", "/ui/api/media/../api-key", "/ui/api/media/" + png_sha + ".svg",
+                  "/ui/api/media/" + png_sha + ".gif", "/ui/api/media/short.png", "/ui/api/media/a/b.png"):
+        check(S, "http media: traversal/disallowed ext %s -> 400" % bad_m, req(rp, "GET", bad_m, key=KEY)[0] == 400)
+    check(S, "http media: SVG upload (direct and spoofed as image/png) + GIF -> 415",
+          req(rp, "POST", "/ui/api/media", key=KEY, body=svg_payload, headers={"Content-Type": "image/svg+xml"})[0] == 415
+          and req(rp, "POST", "/ui/api/media", key=KEY, body=svg_payload, headers={"Content-Type": "image/png"})[0] == 415
+          and req(rp, "POST", "/ui/api/media", key=KEY, body=gif_payload, headers={"Content-Type": "image/png"})[0] == 415)
+
+    st_u1, h_u1, b_u1 = req(rp, "POST", "/ui/api/media", key=KEY, body=valid_png,
+                            headers={"Content-Type": "image/png", "X-Filename": "chart.png"})
+    st_u2, _, b_u2 = req(rp, "POST", "/ui/api/media", key=KEY, body=valid_png,
+                         headers={"Content-Type": "image/png", "X-Filename": "chart-dup.png"})
+    mu1 = json.loads(b_u1)
+    mu2 = json.loads(b_u2)
+    st_g1, h_g1, b_g1 = req(rp, "GET", "/ui/api/media/" + mu1["media_file"], key=KEY)
+    st_hd, h_hd, b_hd = req(rp, "HEAD", "/ui/api/media/" + mu1["media_file"], key=KEY)
+    check(S, "http media: PNG upload (201), dedup repeat (200), GET/HEAD return exact bytes + strict security headers",
+          st_u1 == 201 and mu1["media_file"] == png_sha + ".png" and mu1["deduplicated"] is False
+          and st_u2 == 200 and mu2["deduplicated"] is True
+          and st_g1 == 200 and b_g1 == valid_png and h_g1.get("content-type") == "image/png"
+          and h_g1.get("content-security-policy") == LIB.CSP
+          and h_g1.get("x-content-type-options") == "nosniff"
+          and h_g1.get("cache-control") == "no-store"
+          and h_g1.get("cross-origin-resource-policy") == "same-origin"
+          and st_hd == 200 and b_hd == b"" and int(h_hd.get("content-length", "0")) == len(valid_png),
+          (st_u1, st_u2, st_g1, h_g1))
+
+    # JPEG and WebP upload + fetch roundtrip over HTTP
+    st_j, _, b_j = req(rp, "POST", "/ui/api/media", key=KEY, body=valid_jpg, headers={"Content-Type": "image/jpeg"})
+    st_w, _, b_w = req(rp, "POST", "/ui/api/media", key=KEY, body=valid_webp, headers={"Content-Type": "image/webp"})
+    mj_meta = json.loads(b_j)
+    mw_meta = json.loads(b_w)
+    st_jg, h_jg, b_jg = req(rp, "GET", "/ui/api/media/" + mj_meta["media_file"], key=KEY)
+    st_wg, h_wg, b_wg = req(rp, "GET", "/ui/api/media/" + mw_meta["media_file"], key=KEY)
+    check(S, "http media: JPEG & WebP upload + fetch roundtrip with sniffed Content-Type",
+          st_j == 201 and st_jg == 200 and b_jg == valid_jpg and h_jg.get("content-type") == "image/jpeg"
+          and st_w == 201 and st_wg == 200 and b_wg == valid_webp and h_wg.get("content-type") == "image/webp")
+
+    # Non-loopback (0.0.0.0) refuses server-side media storage (403, zero disk dirs)
+    check(S, "http non-loopback: POST/GET /ui/api/media refused with 403 storage_disabled and zero disk writes",
+          req(rp_lan, "POST", "/ui/api/media", key=KEY, body=valid_png, headers={"Content-Type": "image/png"})[0] == 403
+          and req(rp_lan, "GET", "/ui/api/media/" + png_sha + ".png", key=KEY)[0] == 403
+          and not os.path.exists(lan_home))
+
+    # Single-copy bline-ui.py shares /ui/api/media identically
+    st_sui, _, b_sui = req(pu, "POST", "/ui/api/media", key=KEY, body=valid_png, headers={"Content-Type": "image/png"})
+    sui_meta = json.loads(b_sui)
+    st_suig, _, b_suig = req(pu, "GET", "/ui/api/media/" + sui_meta["media_file"], key=KEY)
+    check(S, "single bline-ui: POST + GET /ui/api/media work identically",
+          st_sui == 201 and st_suig == 200 and b_suig == valid_png)
+
+    # Zero agent/tool routes active by default (Task 2 never enables tools)
+    check(S, "sec: agent/tool routes remain disabled (404) in Task 2",
+          req(rp, "GET", "/ui/api/agent/config", key=KEY)[0] == 404
+          and req(rp, "POST", "/ui/api/agent/turn", key=KEY, body=b"{}")[0] == 404)
+
+    # Vision modality detection & data: URI forwarding end-to-end through router to fake-backend.py
+    st_mt, _, b_mt = req(rp, "GET", "/v1/models", key=KEY)
+    mt_mods = json.loads(b_mt)["data"][0].get("architecture", {}).get("input_modalities")
+    png_data_uri = "data:image/png;base64," + base64.b64encode(valid_png).decode()
+    webp_data_uri = "data:image/webp;base64," + base64.b64encode(valid_webp).decode()
+    st_novis, _, b_novis = req(rp, "POST", "/v1/chat/completions", key=KEY,
+                               body=json.dumps({
+                                   "model": "qwen4-35b-a3b",
+                                   "messages": [{"role": "user", "content": [
+                                       {"type": "text", "text": "describe"},
+                                       {"type": "image_url", "image_url": {"url": png_data_uri}},
+                                   ]}],
+                               }).encode(),
+                               headers={"Content-Type": "application/json"})
+    check(S, "vision modality off: /v1/models declares ['text']; image_url rejected with 400 XEN_VISION=1",
+          st_mt == 200 and mt_mods == ["text"] and st_novis == 400 and b"XEN_VISION=1" in b_novis,
+          (mt_mods, st_novis, b_novis[:160]))
+
+    pf_vis, _ = fake("visfake", extra=["--vision"])
+    err_vis = os.path.join(work, "router-vis.err")
+    rp_vis, _ = start_router([pf_vis], extra=["--sysfs", "", "--procfs", "", "--health-interval", "300"], errpath=err_vis)
+    st_mv, _, b_mv = req(rp_vis, "GET", "/v1/models", key=KEY)
+    mv_mods = json.loads(b_mv)["data"][0].get("architecture", {}).get("input_modalities")
+    st_vis, _, b_vis = req(rp_vis, "POST", "/v1/chat/completions", key=KEY,
+                           body=json.dumps({
+                               "model": "qwen4-35b-a3b",
+                               "messages": [{"role": "user", "content": [
+                                   {"type": "text", "text": "compare two images"},
+                                   {"type": "image_url", "image_url": {"url": png_data_uri}},
+                                   {"type": "image_url", "image_url": {"url": webp_data_uri}},
+                               ]}],
+                           }).encode(),
+                           headers={"Content-Type": "application/json"})
+    last_vis = json.loads(req(pf_vis, "GET", "/fake/last-chat")[2])["last_chat"]
+    time.sleep(0.1)
+    vis_logs = open(err_vis).read()
+    http_logs2 = open(err_http).read()
+    check(S, "vision modality on: /v1/models declares ['text','image'], data: URIs forward intact, zero keys/base64 in logs",
+          st_mv == 200 and mv_mods == ["text", "image"]
+          and st_vis == 200 and "saw 2 image(s)" in json.loads(b_vis)["choices"][0]["message"]["content"]
+          and last_vis["image_count"] == 2 and last_vis["all_data_uri"] is True
+          and last_vis["image_mimes"] == ["image/png", "image/webp"]
+          and last_vis["image_bytes"] == [len(valid_png), len(valid_webp)]
+          and KEY not in vis_logs and KEY not in http_logs2 and "data:image" not in vis_logs,
+          (mv_mods, st_vis, last_vis))
 
 
 # -------------------------------------------------------------- section: router
@@ -1401,15 +1703,15 @@ def sec_auditor(work):
     calls = re.findall(r"fetch\(\s*([A-Za-z_][\w.]*)", code_js)
     check(S, "every fetch() root across app.js + chat.js is an END_* constant",
           len(calls) >= 9 and all(c.startswith("END_") for c in calls), calls)
-    check(S, "fetch roots are exactly the nine END_* constants",
+    check(S, "fetch roots are exactly the ten END_* constants",
           set(calls) == {"END_MODELS", "END_CHAT", "END_STATUS", "END_HEALTH", "END_PICKER",
-                         "END_BENCH", "END_METRICS", "END_CHATS", "END_PRESETS"},
+                         "END_BENCH", "END_METRICS", "END_CHATS", "END_MEDIA", "END_PRESETS"},
           sorted(set(calls)))
     for const, val in (("END_MODELS", '"/v1/models"'), ("END_CHAT", '"/v1/chat/completions"'),
                        ("END_STATUS", '"/ui/api/status"'), ("END_PICKER", '"/ui/api/models"'),
                        ("END_HEALTH", '"/health"'), ("END_BENCH", '"/ui/api/bench"'),
                        ("END_METRICS", '"/ui/api/metrics"'), ("END_CHATS", '"/ui/api/chats"'),
-                       ("END_PRESETS", '"/ui/api/presets"')):
+                       ("END_MEDIA", '"/ui/api/media"'), ("END_PRESETS", '"/ui/api/presets"')):
         check(S, "constant %s is root-relative %s" % (const, val),
               ("var %s = %s;" % (const, val)) in all_js)
     check(S, "credit footer present", "B-Line, built on Niluthon's Xenithium" in html)
@@ -1429,15 +1731,17 @@ def sec_auditor(work):
           and "cat ~/.local/share/bline/api-key" in html
           and 'label: "B-Line installer"' in app_js
           and 'label: "B-Line Qwen4"' not in all_src)
-    check(S, "Chat Core controls: sidebar, search, presets, system prompt, sampling, context meter, export/import, agent mount slot",
+    check(S, "Chat Core & Attachment controls: sidebar, search, presets, system prompt, sampling, context meter, export/import, attachments, vision note, lightbox, agent slot",
           all(x in html for x in (
               'id="chat-sidebar"', 'id="chat-list"', 'id="new-chat-btn"', 'id="chat-search-input"',
               'id="clear-history-btn"', 'id="ctx-meter"', 'id="chat-settings-panel"', 'id="preset-select"',
               'id="system-prompt-input"', 'id="param-temperature"', 'id="param-top-p"', 'id="param-max-tokens"',
               'id="export-md-btn"', 'id="export-json-btn"', 'id="import-chat-btn"', 'id="agent-composer-slot"',
-              'id="composer-hint"'
-          )) and "Ctrl+Enter to send" in html and 'id="thinking-chk"' not in html
-          and '<option value="minimal">' not in html)
+              'id="composer-hint"', 'id="chat-composer"', 'id="attach-file-btn"', 'id="file-input"',
+              'id="attach-btn"', 'id="image-input"', 'id="vision-note"', 'id="img-lightbox"'
+          )) and "Ctrl+Enter to send" in html and "XEN_VISION=1" in html
+          and 'accept="image/png,image/jpeg,image/webp"' in html and "image/gif" not in html
+          and 'id="thinking-chk"' not in html and '<option value="minimal">' not in html)
 
 
 FAKE_BENCH = r"""#!/usr/bin/env python3
@@ -2432,8 +2736,10 @@ const ids = [
   "chat-settings-btn", "export-md-btn", "export-json-btn", "chat-settings-panel", "preset-select",
   "save-preset-btn", "reset-preset-btn", "delete-preset-btn", "preset-save-row", "preset-name-input",
   "preset-save-confirm", "preset-save-cancel", "system-prompt-input", "param-temperature", "param-top-p",
-  "param-max-tokens", "chat-log", "model-select", "effort-select", "attach-btn", "image-input", "attach-preview",
+  "param-max-tokens", "chat-log", "chat-composer", "composer-drop-hint", "model-select", "effort-select",
+  "attach-file-btn", "file-input", "attach-btn", "image-input", "vision-note", "attach-preview",
   "agent-composer-slot", "prompt-input", "send-btn", "stop-btn", "composer-hint", "enter-send-chk", "chat-msg",
+  "img-lightbox", "lightbox-img", "lightbox-caption", "lightbox-close",
   "summary-cards", "status-msg", "copy-cards", "gpu-cards",
   "mx-view-live", "mx-view-hour", "mx-dl-csv", "mx-dl-json", "mx-tiles", "mx-msg", "mx-charts", "mx-cards",
   "setup-meta", "setup-snippets", "hw-banner", "model-pills", "models-msg", "model-grid", "models-refresh",
@@ -2462,8 +2768,14 @@ let fakeModelsPayload = [{
 let fakeStatusCode = 200;
 let serverStorageMode = "disk";
 const serverChats = new Map();
+const serverMedia = new Map();
+const mediaFetchLog = [];
 let serverPresets = [];
 let serverPresetsRev = 0;
+let blobSeq = 0;
+const createdBlobUrls = [];
+const revokedBlobUrls = [];
+const nodeCrypto = require("crypto");
 
 function makeReader(chunks) {
   let idx = 0;
@@ -2555,6 +2867,40 @@ function fetch(url, opts) {
       }
     }
   }
+  if (url === "/ui/api/media" || url.startsWith("/ui/api/media/")) {
+    const auth = (opts && opts.headers && opts.headers.Authorization) || "";
+    mediaFetchLog.push({ method, url, hasBearer: auth === "Bearer fake-key-123", keyInUrl: url.indexOf("fake-key-123") >= 0 });
+    if (auth !== "Bearer fake-key-123") {
+      return Promise.resolve({ ok: false, status: 401, json: () => Promise.resolve({ error: { message: "unauth" } }) });
+    }
+    if (serverStorageMode === "browser") {
+      return Promise.resolve({ ok: false, status: 403, json: () => Promise.resolve({ error: { message: "disabled" } }) });
+    }
+    if (url === "/ui/api/media" && method === "POST") {
+      const buf = Buffer.from(opts.body);
+      const sha = nodeCrypto.createHash("sha256").update(buf).digest("hex");
+      const mime = (opts.headers && opts.headers["Content-Type"]) || "image/png";
+      const ext = mime === "image/jpeg" ? "jpg" : (mime === "image/webp" ? "webp" : "png");
+      const mediaFile = sha + "." + ext;
+      const dedup = serverMedia.has(mediaFile);
+      serverMedia.set(mediaFile, { bytes: new Uint8Array(buf), mime });
+      return Promise.resolve({
+        ok: true, status: dedup ? 200 : 201,
+        json: () => Promise.resolve({ schema_version: 1, media_file: mediaFile, sha256: sha, mime, size: buf.length, name: mediaFile, deduplicated: dedup })
+      });
+    }
+    if (url.startsWith("/ui/api/media/") && method === "GET") {
+      const name = url.slice("/ui/api/media/".length);
+      const rec = serverMedia.get(name);
+      if (!rec) return Promise.resolve({ ok: false, status: 404 });
+      return Promise.resolve({
+        ok: true, status: 200,
+        headers: { get: (k) => k.toLowerCase() === "content-type" ? rec.mime : null },
+        blob: () => Promise.resolve(new global.Blob([rec.bytes], { type: rec.mime })),
+        arrayBuffer: () => Promise.resolve(rec.bytes.buffer.slice(rec.bytes.byteOffset, rec.bytes.byteOffset + rec.bytes.byteLength))
+      });
+    }
+  }
   if (url === "/ui/api/presets") {
     if (method === "GET") {
       return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({
@@ -2607,8 +2953,11 @@ global.fetch = fetch;
 global.navigator = {};
 global.AbortController = class { constructor() { this.signal = {}; } abort() {} };
 global.TextDecoder = TextDecoder;
-global.Blob = class { constructor(parts) { this.parts = parts; } };
-global.URL = { createObjectURL: () => "blob:fake", revokeObjectURL: () => {} };
+global.Blob = class { constructor(parts, opts) { this.parts = parts; this.type = (opts && opts.type) || ""; } };
+global.URL = {
+  createObjectURL: () => { const u = "blob:fake-" + String(++blobSeq); createdBlobUrls.push(u); return u; },
+  revokeObjectURL: (u) => { revokedBlobUrls.push(u); }
+};
 global.setInterval = () => 0;
 global.setTimeout = (fn) => { return 0; };
 global.clearTimeout = () => {};
@@ -2625,7 +2974,8 @@ async function run() {
   await new Promise(r => realSetTimeout(r, 40));
   out.q4_efforts = elems["effort-select"].children.map(o => o.value);
   out.q4_default = elems["effort-select"].value;
-  out.q4_vision_hidden = elems["attach-btn"].hasAttribute("hidden");
+  out.q4_vision_disabled = elems["attach-btn"].disabled === true && !elems["attach-btn"].hasAttribute("hidden");
+  out.q4_vision_note_visible = !elems["vision-note"].hasAttribute("hidden");
   out.storage_disk = B.chatState.storageMode;
   out.max_model_len = B.maxModelLenForModel("qwen4-35b-a3b");
 
@@ -2787,6 +3137,149 @@ async function run() {
   elems["enter-send-chk"].dispatch("change", {});
   out.hint_enter = elems["composer-hint"].textContent;
 
+  // 10. Task 2: Vision modality detection, magic-byte checks, UTF-8 text files, SHA-256 cache, data: URI forwarding, blob URL revocation
+  const pngBytes = new Uint8Array([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde
+  ]);
+  const jpgBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9]);
+  const webpBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x1a, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x4c, 0x00, 0x00]);
+  const svgBytes = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+  const gifBytes = new TextEncoder().encode("GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00");
+
+  // Re-unlock in disk mode with a text-only model + a vision model
+  B.lockDown();
+  serverStorageMode = "disk";
+  serverChats.clear();
+  serverMedia.clear();
+  mediaFetchLog.length = 0;
+  createdBlobUrls.length = 0;
+  revokedBlobUrls.length = 0;
+  fakeModelsPayload = [
+    { id: "text-only", owned_by: "xenithium", max_model_len: 131072, architecture: { input_modalities: ["text"] } },
+    { id: "vision-model", owned_by: "xenithium", max_model_len: 262144, architecture: { input_modalities: ["text", "image"] } }
+  ];
+  B.verifyAndUnlock("fake-key-123");
+  await new Promise(r => realSetTimeout(r, 40));
+
+  // On text-only model: image attach is refused with XEN_VISION=1, while UTF-8 text files work
+  const imgOffRes = B.addPendingImageBytes(pngBytes, "shot.png", "image/png");
+  const binRes = B.addPendingTextBytes(new Uint8Array([0x41, 0x00, 0x42]), "bin.dat", "application/octet-stream");
+  const badUtf8Res = B.addPendingTextBytes(new Uint8Array([0xff, 0xfe, 0xfd]), "bad.txt", "text/plain");
+  const bigTxtRes = B.addPendingTextBytes(new Uint8Array(512 * 1024 + 1).fill(65), "huge.txt", "text/plain");
+  const okTxtRes = B.addPendingTextBytes(new TextEncoder().encode("def hi():\n    return '<script>x</script> /home/alice/k fake-key-123'\n"), "/home/alice/app.py", "text/x-python");
+  out.text_file_guards = !imgOffRes.ok && imgOffRes.error.indexOf("XEN_VISION=1") >= 0
+    && !binRes.ok && !badUtf8Res.ok && !bigTxtRes.ok
+    && okTxtRes.ok && okTxtRes.item.name === "app.py" && okTxtRes.item.lines === 3;
+
+  // Switch to vision-model: attach-btn enabled, vision-note hidden
+  elems["model-select"].value = "vision-model";
+  elems["model-select"].dispatch("change", {});
+  out.vision_on_ui = elems["attach-btn"].disabled === false && elems["vision-note"].hasAttribute("hidden");
+
+  // Magic-byte sniffing & limits (SVG/GIF/>6 MiB/>4 images rejected; PNG/JPEG/WebP accepted)
+  const svgRej = B.addPendingImageBytes(svgBytes, "evil.svg", "image/png");
+  const gifRej = B.addPendingImageBytes(gifBytes, "anim.gif", "image/gif");
+  const bigImgRej = B.addPendingImageBytes(new Uint8Array(6 * 1024 * 1024 + 1), "big.png", "image/png");
+  const p1 = B.addPendingImageBytes(pngBytes, "one.png", "image/png");
+  const p2 = B.addPendingImageBytes(jpgBytes, "two.jpg", "image/jpeg");
+  const p3 = B.addPendingImageBytes(webpBytes, "three.webp", "image/webp");
+  const p4 = B.addPendingImageBytes(pngBytes, "four.png", "image/png");
+  const p5 = B.addPendingImageBytes(pngBytes, "five.png", "image/png");
+  out.img_guards = !svgRej.ok && !gifRej.ok && !bigImgRej.ok
+    && p1.ok && p2.ok && p3.ok && p4.ok && !p5.ok
+    && B.chatState.pendingImages.length === 4;
+
+  // Pure-JS sha256Hex matches Node crypto sha256 bit-for-bit
+  const expectedPngSha = nodeCrypto.createHash("sha256").update(Buffer.from(pngBytes)).digest("hex");
+  const gotJsSha = await B.sha256Hex(pngBytes);
+  out.sha256_match = gotJsSha === expectedPngSha;
+
+  // Trim to 2 images (PNG + WebP) + 1 text file (app.py) and send in disk mode
+  B.removePendingAttachment("image", p4.item.id);
+  B.removePendingAttachment("image", p2.item.id);
+  elems["effort-select"].value = "off";
+  elems["prompt-input"].value = "Check these attachments";
+  fakeChatStream = [
+    { advanceMs: 50, text: 'data: {"choices":[{"delta":{"content":"Looks good"}}]}\n\n' },
+    { advanceMs: 50, text: 'data: [DONE]\n\n' }
+  ];
+  await B.sendChat();
+  await new Promise(r => realSetTimeout(r, 40));
+
+  const lastUserMsg = lastChatReq && lastChatReq.messages[lastChatReq.messages.length - 1];
+  const savedVisionChat = [...serverChats.values()][0];
+  const savedChatJson = JSON.stringify(savedVisionChat);
+  const mdAttExport = B.exportChatMarkdown(savedVisionChat);
+  const userArts = elems["chat-log"].findAll(n => n.className === "msg user");
+  const fileDetails = userArts[0].findAll(n => n.className === "msg-file");
+  out.disk_vision_send = Array.isArray(lastUserMsg.content)
+    && lastUserMsg.content[0].type === "text" && lastUserMsg.content[0].text.indexOf("Attached file: app.py") >= 0
+    && lastUserMsg.content[1].type === "image_url" && lastUserMsg.content[1].image_url.url.indexOf("data:image/png;base64,") === 0
+    && lastUserMsg.content[2].type === "image_url" && lastUserMsg.content[2].image_url.url.indexOf("data:image/webp;base64,") === 0
+    && savedChatJson.indexOf("data:image/") === -1
+    && savedVisionChat.messages[0].attachments.length === 3
+    && fileDetails.length === 1
+    && userArts[0].findAll(n => n.tagName === "SCRIPT").length === 0
+    && mdAttExport.indexOf("/home/alice") === -1 && mdAttExport.indexOf("fake-key-123") === -1
+    && mdAttExport.indexOf("[Attached image: one.png") >= 0;
+
+  // Reload saved vision chat: fetches /ui/api/media/<sha>.<ext> via Bearer into blob: URL, NEVER sets raw /ui/api/media in <img src>
+  const mediaBeforeReload = mediaFetchLog.length;
+  await B.selectSavedChat(savedVisionChat.id);
+  await new Promise(r => realSetTimeout(r, 40));
+  const reloadImgs = elems["chat-log"].findAll(n => n.className === "msg-img");
+  const getLogs = mediaFetchLog.slice(mediaBeforeReload).filter(x => x.method === "GET");
+  out.reload_bearer_blob = reloadImgs.length === 2
+    && reloadImgs.every(im => (im.getAttribute("src") || "").indexOf("blob:") === 0)
+    && getLogs.length === 2 && getLogs.every(x => x.hasBearer && !x.keyInUrl)
+    && mediaFetchLog.every(x => x.hasBearer && !x.keyInUrl);
+
+  // Follow-up turn on reloaded vision chat rehydrates prior image data: URIs when vision is ON,
+  // and gracefully omits image_url parts (avoiding 400) when switched to text-only model
+  const wireVis = await B.buildWireMessageFromDoc(savedVisionChat.messages[0], true);
+  const wireTextOnly = await B.buildWireMessageFromDoc(savedVisionChat.messages[0], false);
+  const badImp = B.parseImportJson(JSON.stringify({
+    chats: [{ title: "Evil import", messages: [{ role: "user", content: "hi", attachments: [
+      { kind: "image", name: "../../api-key", mime: "image/svg+xml", media_file: "../../api-key" }
+    ] }] }]
+  }));
+  const badImpAtt = badImp[0].messages[0].attachments[0];
+  out.rehydrate_and_import_safe = Array.isArray(wireVis.content)
+    && wireVis.content.filter(p => p.type === "image_url").length === 2
+    && typeof wireTextOnly.content === "string" && wireTextOnly.content.indexOf("omitted") >= 0
+    && badImpAtt.media_file === undefined && badImpAtt.mime === undefined && badImpAtt.name === "api-key";
+
+  // Lock revokes all created blob: URLs
+  const createdBeforeLock = createdBlobUrls.slice();
+  B.lockDown();
+  const revokedSet = new Set(revokedBlobUrls);
+  out.blobs_revoked_on_lock = createdBeforeLock.length > 0 && createdBeforeLock.every(u => revokedSet.has(u));
+
+  // Non-loopback browser mode: stores images in IndexedDB "media" (zero server /ui/api/media requests, zero API key)
+  serverStorageMode = "browser";
+  mediaFetchLog.length = 0;
+  B.verifyAndUnlock("fake-key-123");
+  await new Promise(r => realSetTimeout(r, 40));
+  elems["model-select"].value = "vision-model";
+  elems["model-select"].dispatch("change", {});
+  B.addPendingImageBytes(pngBytes, "lan.png", "image/png");
+  elems["prompt-input"].value = "LAN vision";
+  fakeChatStream = [
+    { advanceMs: 50, text: 'data: {"choices":[{"delta":{"content":"LAN ok"}}]}\n\n' },
+    { advanceMs: 50, text: 'data: [DONE]\n\n' }
+  ];
+  await B.sendChat();
+  await new Promise(r => realSetTimeout(r, 40));
+  const idbMediaDump = JSON.stringify([...fakeIDB._stores.media.values()]);
+  out.browser_vision_idb = mediaFetchLog.length === 0
+    && fakeIDB._stores.media.size >= 1
+    && idbMediaDump.indexOf("fake-key-123") === -1
+    && Array.isArray(lastChatReq.messages[lastChatReq.messages.length - 1].content)
+    && lastChatReq.messages[lastChatReq.messages.length - 1].content[1].image_url.url.indexOf("data:image/png;base64,") === 0;
+
   console.log(JSON.stringify(out));
 }
 run().catch(e => { console.error(e); process.exit(1); });
@@ -2813,8 +3306,11 @@ run().catch(e => { console.error(e); process.exit(1); });
           and d["srv_spec"]["levels"] == ["off", "low", "high", "xhigh"]
           and d["srv_toggle_spec"]["mode"] == "toggle",
           (d["q38_spec"], d["nb_spec"], d["srv_spec"], d["srv_toggle_spec"]))
-    check(S, "vision attach hidden on text-only model, enabled when image modality is declared",
-          d["q4_vision_hidden"] is True and d["vision_true"] is True and d["vision_false"] is False)
+    check(S, "vision attach disabled with XEN_VISION=1 note on text-only model, enabled when image modality is declared",
+          d["q4_vision_disabled"] is True and d["q4_vision_note_visible"] is True
+          and d["vision_true"] is True and d["vision_false"] is False
+          and d["vision_on_ui"] is True,
+          (d["q4_vision_disabled"], d["q4_vision_note_visible"], d["vision_on_ui"]))
     check(S, "presets & sampling: system prompt prepended before first user (sticky_key), temp/top_p/max_tokens sent",
           d["preset_sys_first"] is True and d["preset_sampling"] == {"temperature": 0.2, "top_p": 0.9, "max_tokens": 1024},
           d["preset_sampling"])
@@ -2856,6 +3352,17 @@ run().catch(e => { console.error(e); process.exit(1); });
     check(S, "Ctrl+Enter hint visible by default and updates when Enter sends is checked",
           "Ctrl+Enter" in d["hint_default"] and "Shift+Enter" in d["hint_enter"],
           (d["hint_default"], d["hint_enter"]))
+    check(S, "UTF-8 text/code file attachments enforce <=512 KiB and reject binary/NUL/invalid UTF-8; vision off refuses images with XEN_VISION=1",
+          d["text_file_guards"] is True, d["text_file_guards"])
+    check(S, "image attachment guards accept PNG/JPEG/WebP up to 4/msg and reject SVG, GIF, >6 MiB, and 5th image",
+          d["img_guards"] is True and d["sha256_match"] is True, (d["img_guards"], d["sha256_match"]))
+    check(S, "disk vision send forwards data: URIs, stores only SHA-256 media_file in chat JSON, renders text file without XSS, scrubs export",
+          d["disk_vision_send"] is True, d["disk_vision_send"])
+    check(S, "saved vision chat fetches /ui/api/media/<sha>.<ext> via Bearer into blob: URL (zero key in URL) and revokes all blob: URLs on Lock",
+          d["reload_bearer_blob"] is True and d["blobs_revoked_on_lock"] is True and d["rehydrate_and_import_safe"] is True,
+          (d["reload_bearer_blob"], d["blobs_revoked_on_lock"], d["rehydrate_and_import_safe"]))
+    check(S, "non-loopback browser mode stores images in IndexedDB media store (zero server media calls, zero API key in IDB)",
+          d["browser_vision_idb"] is True, d["browser_vision_idb"])
 
 
 SEC_FUNS = {"lib": sec_lib, "chat": sec_chat, "router": sec_router, "single": sec_single, "backend": sec_backend,
