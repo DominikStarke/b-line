@@ -75,6 +75,8 @@ void usage() {
       "  --bench-runs D  the benchmark runs dir (default $XEN_BENCH_RUNS, else ~/.xenithium/bench/runs)\n"
       "  --experts DIR   MoE expert files, one folder per model (default <root>/.cache/experts)\n"
       "  --model-envs DIR per-model settings files <id>.env (default <root>/models)\n"
+      "  --api-key-file F the Chat tab's Bearer key file (the server's --api-key-file; the key is\n"
+      "                   never printed; default: XEN_API_KEY_FILE, then B-Line's layout / api-key)\n"
       "  --check         print catalog warnings and the file's invalid settings, exit 1 if any\n"
       "  --render WxH    draw one frame as text after --keys (tests); --live watches processes\n");
 }
@@ -102,6 +104,7 @@ int main(int argc, char **argv) {
     else if (a == "--bench-runs") cfg.bench_runs = val();
     else if (a == "--experts") cfg.experts_dir = val();
     else if (a == "--model-envs") cfg.model_envs_dir = val();
+    else if (a == "--api-key-file") cfg.api_key_file = val();
     else if (a == "--check") check = true;
     else if (a == "--render") render = val();
     else if (a == "--keys") keys = val();

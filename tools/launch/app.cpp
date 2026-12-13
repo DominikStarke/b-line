@@ -597,11 +597,12 @@ struct Rect {
 // ---- the app --------------------------------------------------------------------------------
 
 struct App::Impl {
-  // The tabs, in the header's order. The Chat tab is hidden for now: the screen, its keys and its tests stay in the
-  // tree and the flag alone brings it back. A hidden tab keeps its enum number and loses its header slot - the digits
-  // name the visible tabs in order, so hiding Chat leaves Settings 1, Logs 2, Benchmark 3.
+  // The tabs, in the header's order, all four shown: Settings 1, Logs 2, Chat 3, Benchmark 4. The
+  // Chat tab was hidden until the Bearer API-key auth (chat.hpp: read_api_key_file + send's api_key
+  // and model) proved it works against a keyed server. The tab_shown machinery stays: a hidden tab
+  // keeps its enum number and loses its header slot, and the digits then name the visible tabs in order.
   enum Tab { kSettings = 0, kServer = 1, kChat = 2, kBench = 3, kTabs = 4 };
-  static constexpr bool kShowChatTab = false;
+  static constexpr bool kShowChatTab = true;
   static bool tab_shown(int t) { return kShowChatTab || t != kChat; }
   // The (pos+1)-th visible tab number, or -1 when the digit stands past the last tab.
   static int shown_tab_at(int pos) {
@@ -4053,12 +4054,42 @@ struct App::Impl {
     } else {
       port = chat_port ? chat_port : std::max(1, std::atoi(val("XEN_PORT").c_str()));
     }
-    if (!chat.send(text, port)) {
+    // The Bearer key and the served model name. The key file, in order: --api-key-file, then
+    // XEN_API_KEY_FILE from the open settings file, then the environment (live only), then B-Line's
+    // own home - the layout's keyfile= line, else its api-key file (live only: a test never reads
+    // the user's real key files). The key itself is never shown, toasted or logged - it only rides
+    // the Authorization header (chat.cpp).
+    const std::string api_key = read_api_key_file(chat_key_file());
+    std::string served = val("XEN_SERVED_NAME");
+    if (served.empty()) served = model.name;
+    if (!chat.send(text, port, api_key, served)) {
       say("wait for the answer first (esc stops)", th::warn);
       return;
     }
     chat_input.set("");
     chat_scroll = 0;  // follow the new answer
+  }
+
+  // The chat's API key file, or "" when none is named or found. bline-ctl.sh reads the same layout
+  // (its keyfile= line) and install.sh writes the key to $BLINE_HOME/api-key.
+  std::string chat_key_file() const {
+    if (!cfg.api_key_file.empty()) return cfg.api_key_file;  // --api-key-file wins
+    const std::string from_file = val("XEN_API_KEY_FILE");
+    if (!from_file.empty()) return from_file;
+    if (!cfg.live) return "";  // tests stay isolated: no reading the real environment or the user's key files
+    const char *env = std::getenv("XEN_API_KEY_FILE");
+    if (env && *env) return env;
+    const char *bh = std::getenv("BLINE_HOME");
+    const std::string home = bh && *bh ? std::string(bh) : join_path(home_dir(), ".local/share/bline");
+    std::string text;
+    if (read_text(join_path(home, "layout"), text)) {
+      const Values layout = EnvFile::parse(text).values();
+      const auto it = layout.find("keyfile");
+      if (it != layout.end() && !it->second.empty()) return it->second;
+    }
+    const std::string def_key = join_path(home, "api-key");
+    if (is_file(def_key)) return def_key;
+    return "";
   }
 
   bool handle_chat(const Key &k) {
@@ -4153,7 +4184,8 @@ std::string App::models_dir() const { return p_->models_dir(); }
 std::string App::preview() const { return p_->preview_cmd; }
 
 void App::set_chat_port(int port) { p_->chat_port = port; }
-void App::show_tab(int t) { p_->tab_ = t; }  // (tests) open a tab by its number, also one the header hides
+void App::set_chat_api_key_file(const std::string &path) { p_->cfg.api_key_file = path; }
+void App::show_tab(int t) { p_->tab_ = t; }  // (tests) open a tab by its number (all four are shown)
 bool App::tab_click_point(int t, int &x, int &y) const {
   for (const auto &[r, tt] : p_->tab_at)
     if (tt == t) {

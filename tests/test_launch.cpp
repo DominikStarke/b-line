@@ -20,6 +20,7 @@
 
 #include "app.hpp"
 #include "bench.hpp"
+#include "chat.hpp"
 #include "proc.hpp"
 #include "settings.hpp"
 #include "term.hpp"
@@ -47,10 +48,13 @@ Key ch(char c) { return Key::chr(static_cast<char32_t>(c)); }
 
 // A fake /v1/chat/completions server: answers every request with the same SSE stream (in tiny
 // chunked pieces, so the client's incremental parser is exercised), and records the requests.
+// require_bearer: when non-empty, a request without "Authorization: Bearer <require_bearer>" gets
+// a HTTP/1.1 401 with a JSON error instead - what a server started with --api-key-file does.
 struct FakeChat {
   int fd = -1, port = 0;
   std::thread th;
   std::vector<std::string> reqs;
+  std::string require_bearer;
 
   bool start() {
     fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -84,6 +88,27 @@ struct FakeChat {
           }
         }
         reqs.push_back(req);
+        if (!require_bearer.empty()) {
+          const size_t he = req.find("\r\n\r\n");
+          const std::string head = req.substr(0, he == std::string::npos ? req.size() : he);
+          // The Bearer header must be there in full: head ends with the last header's text (its
+          // \r\n is part of the \r\n\r\n separator), so the match must end at head's end or a \r.
+          const std::string want = "Authorization: Bearer " + require_bearer;
+          const size_t at = head.find(want);
+          const bool ok = at != std::string::npos && (at + want.size() == head.size() || head[at + want.size()] == '\r');
+          if (!ok) {
+            const std::string body = "{\"error\":{\"message\":\"invalid api key\"}}";
+            std::string resp = "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: " +
+                               std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            for (size_t off = 0; off < resp.size();) {
+              const ssize_t r = ::send(c, resp.data() + off, resp.size() - off, MSG_NOSIGNAL);
+              if (r <= 0) break;
+              off += static_cast<size_t>(r);
+            }
+            ::close(c);
+            continue;
+          }
+        }
         // The SSE stream: reasoning then content deltas, the finish chunk, usage, [DONE].
         std::string body;
         body += "data: {\"id\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"hmm \"},\"logprobs\":null,\"finish_reason\":null}]}\n\n";
@@ -1190,11 +1215,14 @@ void test_app(const std::string &root) {
   read_text(menv, text);
   expect(app.values().at("XEN_MODEL") == models + "/dense-b" && has(text, "XEN_PORT=8123"), "discard and switch: the old model's file unchanged");
   s = run({Key::of(Key::Esc)});
-  // Logs tab without a server, then the Benchmark tab, then back (the Chat tab is hidden for now: Tab skips it).
+  // Logs tab without a server, then the Chat tab, then the Benchmark tab, then back: all four tabs
+  // are shown, so Tab walks Settings -> Logs -> Chat -> Benchmark -> Settings.
   s = run({Key::of(Key::Tab)});
   expect(app.tab() == 1 && has(s, "NO SERVER") && has(s, "Log"), "Logs tab: no server yet");
   s = run({Key::of(Key::Tab)});
-  expect(app.tab() == 3 && has(s, "Benchmark"), "Benchmark tab: one Tab from the Logs tab, the hidden Chat tab skipped");
+  expect(app.tab() == 2 && has(s, "starts over"), "Chat tab: one Tab from the Logs tab (the Chat tab is shown now)");
+  s = run({Key::of(Key::Tab)});
+  expect(app.tab() == 3 && has(s, "Benchmark"), "Benchmark tab: one Tab from the Chat tab");
   s = run({Key::of(Key::Tab)});
   expect(app.tab() == 0, "Tab cycles back to Settings");
   // Launch checks (test mode: no process is started).
@@ -1224,8 +1252,10 @@ void test_app(const std::string &root) {
   (void)!std::system(cmd.c_str());
 }
 
-// The Chat tab against a fake SSE server: tab keys, sending, the streamed answer, tokens from the
-// usage chunk, the history re-sent on the next turn, the refused-connection error, and F4.
+// The Chat tab against a fake SSE server: the shown tab's keys, sending, the streamed answer, tokens
+// from the usage chunk, the history re-sent on the next turn, the refused-connection error, F4, and
+// the Bearer API-key auth (a matching key file, a wrong key, a missing key) with the served model
+// field - and the key never appearing on the rendered screen.
 void test_chat(const std::string &root) {
   std::string tmpl = "/tmp/xenithium-launch-chat-XXXXXX";  // owned: mkdtemp writes the name into it
   const char *tdir = mkdtemp(&tmpl[0]);
@@ -1238,7 +1268,7 @@ void test_chat(const std::string &root) {
   expect(fc.start(), "fake chat server starts");
 
   const std::string env = t + "/server.env";
-  write(env, "# chat test\nXEN_PORT=8123\n");
+  write(env, "# chat test\nXEN_PORT=8123\nXEN_SERVED_NAME=chat-test-model\n");
   AppConfig cfg;
   cfg.root = root;
   cfg.env_path = env;
@@ -1265,9 +1295,19 @@ void test_chat(const std::string &root) {
       app.draw(c);
     }
   };
-  app.show_tab(2);  // the Chat tab is hidden from the tab keys for now: the test opens it by its number
-  std::string s = run({});
-  expect(app.tab() == 2 && has(s, "starts over"), "chat: the Chat tab renders (opened by number while hidden)");
+  // The Chat tab is shown now: the header lists all four tabs, the digits and Tab reach it.
+  std::string s = run({ch('3')});
+  expect(app.tab() == 2 && has(s, "1 Settings") && has(s, "2 Logs") && has(s, "3 Chat") && has(s, "4 Benchmark"),
+         "chat: the header shows all four tabs; digit 3 opens the Chat tab");
+  expect(has(s, "starts over"), "chat: the Chat tab renders at 120x36");
+  s = run({Key::of(Key::Tab)});
+  expect(app.tab() == 3 && has(s, "Benchmark"), "chat: Tab from the Chat tab reaches the Benchmark tab");
+  s = run({Key::of(Key::Tab)});
+  expect(app.tab() == 0 && has(s, "Settings"), "chat: Tab from Benchmark cycles back to Settings");
+  s = run({ch('4')});
+  expect(app.tab() == 3 && has(s, "Benchmark"), "chat: digit 4 opens the Benchmark tab");
+  s = run({ch('3')});
+  expect(app.tab() == 2 && has(s, "starts over"), "chat: digit 3 returns to the Chat tab");
   // Send a message.
   expect(app.frame_wait_ms() == 200, "chat: idle frames sleep long");
   s = run({ch('h'), ch('e'), ch('l'), ch('l'), ch('o'), Key::of(Key::Enter)});
@@ -1314,6 +1354,67 @@ void test_chat(const std::string &root) {
     m.my = y;
     s = run({m});
     expect(app.tab() == 0, "chat: a left click on the header leaves the Chat tab");
+  }
+  // Bearer auth: the key file's key rides the Authorization header, the fake server checks it, and
+  // the key itself never reaches the screen (fake keys here, never a real one).
+  {
+    expect(read_api_key_file(t + "/no-such-key-file") == "", "chat: read_api_key_file of a missing file is empty (no key, no header)");
+    const std::string keyfile = t + "/api-key";
+    write(keyfile, "sk-fake-launch-key-0001\n");  // the trailing newline is stripped, as the server strips it
+    expect(read_api_key_file(keyfile) == "sk-fake-launch-key-0001", "chat: read_api_key_file strips the trailing newline");
+    write(t + "/api-key-ws", " \tsk-fake-launch-key-0002\r\n ");
+    expect(read_api_key_file(t + "/api-key-ws") == "sk-fake-launch-key-0002",
+           "chat: read_api_key_file strips leading and trailing spaces, tabs and CR");
+    FakeChat fc2;
+    expect(fc2.start(), "chat: the auth fake server starts");
+    fc2.require_bearer = "sk-fake-launch-key-0001";
+    app.set_chat_api_key_file(keyfile);
+    app.set_chat_port(fc2.port);
+    s = run({ch('3')});  // back to the Chat tab (the mouse check above left it on Settings)
+    expect(app.tab() == 2, "chat: digit 3 returns to the Chat tab for the auth checks");
+    s = run({ch('h'), ch('i'), Key::of(Key::Enter)});
+    settle();
+    expect(!app.chat_busy() && !app.chat_failed() && app.chat_answer() == "Hello xenithium",
+           "chat: the matching key file's key gets the answer (the trailing newline stripped)");
+    expect(fc2.reqs.size() == 1 && has(fc2.reqs[0], "Authorization: Bearer sk-fake-launch-key-0001"),
+           "chat: the request carries Authorization: Bearer <the key file's key>");
+    expect(has(fc2.reqs[0], "\"model\":\"chat-test-model\""),
+           "chat: the request names the served model (XEN_SERVED_NAME) in its model field");
+    {
+      const size_t bh = fc2.reqs[0].find("\r\n\r\n");  // the key rides the header, never the body
+      expect(bh != std::string::npos && fc2.reqs[0].substr(bh).find("sk-fake-launch-key-0001") == std::string::npos,
+             "chat: the key is in the header only, not in the request body");
+    }
+    app.draw(c);
+    s = screen(c);
+    expect(!has(s, "sk-fake-launch-key-0001"), "chat: the key never appears on the rendered screen");
+    // A wrong key: the server refuses with 401; the error is plain English and the key stays hidden.
+    // F4 first: the answer the matching key just streamed must not mask the failed one.
+    run({Key::of(Key::F4)});
+    write(t + "/api-key-wrong", "sk-fake-launch-key-9999\n");
+    app.set_chat_api_key_file(t + "/api-key-wrong");
+    s = run({ch('d'), ch('e'), ch('a'), ch('d'), Key::of(Key::Enter)});
+    settle();
+    expect(!app.chat_busy() && app.chat_failed() && app.chat_answer().empty(),
+           "chat: a wrong key fails the request cleanly (no crash, no partial answer)");
+    app.draw(c);
+    s = screen(c);
+    expect(has(s, "authentication failed (HTTP 401)") && has(s, "check your API key file"),
+           "chat: the 401 becomes a plain-English authentication error");
+    expect(!has(s, "sk-fake-launch-key-9999") && !has(s, "sk-fake-launch-key-0001"),
+           "chat: neither the wrong key nor the earlier key appears anywhere on the screen");
+    // No key file at all: no header goes out, the server's 401 is reported the same way.
+    app.set_chat_api_key_file(t + "/api-key-missing");
+    s = run({ch('x'), Key::of(Key::Enter)});
+    settle();
+    app.draw(c);
+    s = screen(c);
+    expect(app.chat_failed() && has(s, "authentication failed (HTTP 401)"),
+           "chat: a missing key file sends no header and the 401 is reported the same way");
+    expect(!has(s, "sk-fake-launch-key"), "chat: no key fragment on the screen after the missing-key run");
+    expect(fc2.reqs.size() == 3 && fc2.reqs[2].find("Authorization:") == std::string::npos,
+           "chat: the missing-key request carries no Authorization header at all");
+    app.set_chat_api_key_file("");  // back to no named key file
   }
   std::string cmd = "rm -rf '" + t + "'";
   (void)!std::system(cmd.c_str());
@@ -1378,9 +1479,9 @@ void test_bench(const std::string &root) {
     app.draw(c);
     return screen(c);
   };
-  std::string s = run({ch('3')});  // Benchmark is the third shown tab while Chat stays hidden
+  std::string s = run({ch('4')});  // Benchmark is the fourth shown tab: Settings 1, Logs 2, Chat 3, Benchmark 4
   expect(app.tab() == 3 && has(s, "Benchmark") && has(s, "beta") && has(s, "alpha") && has(s, "3 runs"),
-         "bench: key 3 opens the Benchmark tab (the digits name the shown tabs), runs grouped by model with a run count");
+         "bench: key 4 opens the Benchmark tab (the digits name the shown tabs), runs grouped by model with a run count");
   // A mouse regression: a left click on a header chip switches tabs from any tab - the Benchmark tab used to swallow
   // every mouse event for its scroll handling.
   auto click_tab = [&](int t) {
@@ -1449,7 +1550,7 @@ void test_bench(const std::string &root) {
   expect(app.tab() == 1 && !app.popup_open() && !has(s, "m model"), "logs: m does nothing there (the model list is the Settings tab's key)");
   s = run({ch('1'), ch('m')});
   expect(app.tab() == 0 && app.popup_open(), "settings: m opens the model list");
-  run({Key::of(Key::Esc), ch('3')});
+  run({Key::of(Key::Esc), ch('4')});
   std::string level_err;
   const std::string levels = bench_stream_levels("48, 1 8,,8 24", level_err);
   std::string e0, e1, e2, e3, e4;
