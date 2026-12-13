@@ -21,6 +21,14 @@ struct AppConfig {
   std::string bench_runs;  // where its runs go and are listed from (default $XEN_BENCH_RUNS, else ~/.xenithium/bench/runs)
   std::string experts_dir;  // MoE expert files, one folder per model (default <root>/.cache/experts; docs/server-env.md)
   std::string model_envs_dir;  // per-model settings files <id>.env (default <root>/models; docs/server-env.md)
+  std::string api_key_file;  // the Chat tab's Bearer key file (--api-key-file; the same file the
+                             // server's --api-key-file reads; empty = XEN_API_KEY_FILE and B-Line's
+                             // home are tried next, their env / file lookups live mode only)
+  std::string bline_home;  // B-Line's home for the unified mode (--bline-home DIR; empty = $BLINE_HOME or
+                           // ~/.local/share/bline, live mode only). When <home>/layout exists the launcher reads
+                           // and writes that layout and <home>/copies.env instead of server.env (bline-ctl.sh mode).
+  bool standalone = false;  // --standalone: never the unified mode, always the server.env / profiles mode
+  bool env_forced = false;  // --env FILE was passed: that file is the one to edit, so the unified mode stays off
   bool live = true;  // watch processes, launch and stop servers (off in tests)
 };
 
@@ -46,7 +54,9 @@ class App {
   std::string preview() const;
   // Chat tab (tests): the port chat_send targets in test mode (0 = XEN_PORT's value).
   void set_chat_port(int port);
-  // (tests) open a tab by its number, also one the header hides (the Chat tab is hidden for now; kChat = 2).
+  // Chat tab (tests): the API key file chat_send reads the Bearer key from ("" = none named).
+  void set_chat_api_key_file(const std::string &path);
+  // (tests) open a tab by its number (all four tabs are shown: Settings 1, Logs 2, Chat 3, Benchmark 4; kChat = 2).
   void show_tab(int t);
   // (tests) a click point of the shown tab's header chip of the given tab number, from the last frame (false when none).
   bool tab_click_point(int t, int &x, int &y) const;

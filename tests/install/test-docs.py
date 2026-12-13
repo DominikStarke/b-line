@@ -202,10 +202,10 @@ check("docs/trained-k8v4-qsa.md fixes missing benchmark/README.md link",
       "benchmark/README.md" not in qsa_doc
       and "bench-guide.md" in qsa_doc
       and "bench.md" in qsa_doc)
-check("docs/launcher.md updates Docker heading reference and 1-3 tab keys",
+check("docs/launcher.md updates Docker heading reference and 1-4 tab keys",
       "Run with Docker Compose" not in launcher_doc
-      and "| `Tab`, `1`-`3` |" in launcher_doc
-      and "Three visible tabs, `1`-`3`" in launcher_doc)
+      and "| `Tab`, `1`-`4` |" in launcher_doc
+      and "Four tabs, `1`-`4`" in launcher_doc)
 check("docs/install.md removes stale rc8 PLACEHOLDER wording and links connect.md",
       "rc8 ships the pin" not in install_doc
       and "all host gates pass in the current build" in install_doc

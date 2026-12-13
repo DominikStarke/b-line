@@ -1,6 +1,9 @@
 // The chat worker: a raw HTTP/1.1 POST to the local server with an incremental
 // reader of the chunked SSE answer. Raw sockets, not http:request, because the answer must be
 // shown while it streams and Esc must abort it mid-flight (http:request reads to the end).
+// With an API key (read_api_key_file's result) the POST carries an "Authorization: Bearer"
+// header - the scheme the server's --api-key-file checks - and a 401 / 403 becomes a plain
+// "authentication failed" error. The key itself never enters an error string, a log or the UI.
 #include "chat.hpp"
 
 #include <fcntl.h>
@@ -14,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <stdexcept>
 
 #include "xenithium/util/json.hpp"
@@ -193,6 +197,26 @@ struct SseReader {
 
 }  // namespace
 
+std::string read_api_key_file(const std::string &path) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f) return "";
+  std::string key((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  if (key.size() >= 3 && static_cast<unsigned char>(key[0]) == 0xEF && static_cast<unsigned char>(key[1]) == 0xBB &&
+      static_cast<unsigned char>(key[2]) == 0xBF)
+    key.erase(0, 3);  // strip an optional UTF-8 BOM (as the server does)
+  const auto is_ws = [](char ch) { return ch == '\n' || ch == '\r' || ch == ' ' || ch == '\t'; };
+  size_t lead = 0;
+  while (lead < key.size() && is_ws(key[lead])) ++lead;
+  key.erase(0, lead);
+  while (!key.empty() && is_ws(key.back())) key.pop_back();
+  // A key file that holds more than one line must never inject a second header: the key rides
+  // "Authorization: Bearer <key>", so a \r or a \n left inside would end that header and start another.
+  // The first line break ends the key (the server reads one line too); what follows is dropped.
+  const size_t br = key.find_first_of("\r\n");
+  if (br != std::string::npos) key.resize(br);
+  return key;
+}
+
 ChatSession::ChatSession() = default;
 
 ChatSession::~ChatSession() {
@@ -212,7 +236,7 @@ bool ChatSession::busy() const {
   return status_ == Status::running;
 }
 
-bool ChatSession::send(const std::string &text, int port) {
+bool ChatSession::send(const std::string &text, int port, const std::string &api_key, const std::string &model) {
   if (th_.joinable()) th_.join();
   {
     std::lock_guard<std::mutex> g(mu_);
@@ -239,12 +263,13 @@ bool ChatSession::send(const std::string &text, int port) {
     }
   }
   req.set("messages", std::move(arr));
+  if (!model.empty()) req.set("model", json::Value::string(model));  // the served name the server knows the model as
   req.set("stream", json::Value::boolean(true));
   json::Value so = json::Value::object();
   so.set("include_usage", json::Value::boolean(true));
   req.set("stream_options", std::move(so));
   cancel_ = false;
-  th_ = std::thread([this, body = json::dump(req), port] { run(std::move(body), port); });
+  th_ = std::thread([this, body = json::dump(req), port, api_key] { run(std::move(body), port, api_key); });
   return true;
 }
 
@@ -265,7 +290,7 @@ void ChatSession::clear() {
   tokens_ = -1;
 }
 
-void ChatSession::run(std::string body, int port) {
+void ChatSession::run(std::string body, int port, std::string api_key) {
   const auto t0 = Clock::now();
   auto finish = [&](Status st, std::string err) {
     const double el = std::chrono::duration<double>(Clock::now() - t0).count();
@@ -282,9 +307,13 @@ void ChatSession::run(std::string body, int port) {
   };
 
   Fd s;
+  // The key rides the Authorization header only: it never enters the body, an error string, a log
+  // or the UI (the server compares it in constant time against its own --api-key-file's key).
+  std::string auth;
+  if (!api_key.empty()) auth = "Authorization: Bearer " + api_key + "\r\n";
   const std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
                           "Content-Type: application/json\r\nContent-Length: " +
-                          std::to_string(body.size()) + "\r\nAccept: text/event-stream\r\n\r\n" + body;
+                          std::to_string(body.size()) + "\r\nAccept: text/event-stream\r\n" + auth + "\r\n" + body;
   try {
     s.fd = connect_to(port, cancel_);  // throws on cancel / timeout
     if (s.fd < 0) {
@@ -351,12 +380,19 @@ void ChatSession::run(std::string body, int port) {
       if (done || rd.finished) break;
     }
     if (http_bad) {
-      std::string msg = "the server refused (HTTP " + std::to_string(rd.status) + ")";
-      json::Value v;
-      std::string perr;
-      if (json::parse(rd.evbuf, v, &perr))
-        if (const json::Value *e = v.get_object("error"))
-          if (const std::string *m = e->get_string("message"); m && !m->empty()) msg = *m;
+      std::string msg;
+      if (rd.status == 401 || rd.status == 403) {
+        // Authentication failed: a fixed plain-English error, deliberately not the server's body
+        // (and never the key): the server says nothing about which key it expected.
+        msg = "authentication failed (HTTP " + std::to_string(rd.status) + "): check your API key file";
+      } else {
+        msg = "the server refused (HTTP " + std::to_string(rd.status) + ")";
+        json::Value v;
+        std::string perr;
+        if (json::parse(rd.evbuf, v, &perr))
+          if (const json::Value *e = v.get_object("error"))
+            if (const std::string *m = e->get_string("message"); m && !m->empty()) msg = *m;
+      }
       throw std::runtime_error(msg);
     }
     finish(done ? Status::done : Status::error, done ? "" : "the stream ended before the answer finished");

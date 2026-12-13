@@ -11,9 +11,13 @@
 #                                         the values install.sh saved (clocks.saved, aspm.saved); needs root (sudo), once
 #   scripts/bline-ctl.sh restore-clocks   only that last part, without stopping anything
 #   scripts/bline-ctl.sh restart
-#   scripts/bline-ctl.sh status           what runs, and whether each answers /health
+#   scripts/bline-ctl.sh status [--watch] what runs, and whether each answers /health; --watch redraws it every
+#                                         ${BLINE_WATCH_INTERVAL:-2} s (BLINE_WATCH_COUNT=N stops after N refreshes)
 #   scripts/bline-ctl.sh ui               print the web dashboard URL and key file path (never prints the key)
 #   scripts/bline-ctl.sh logs [NAME]      follow a log (NAME: copy1, copy2, ..., router, ui, supervisor; default all)
+#   scripts/bline-ctl.sh launch ARGS...   the interactive launcher against this B-Line home (passes --root and
+#                                         --bline-home, then ARGS: --check, --render WxH, ...; --dry-run prints
+#                                         the command it would run and exits, even without a build)
 #   scripts/bline-ctl.sh models ARGS...   the model picker: models list | models info ID | models install ID;
 #                                         works even before install.sh has written a layout
 #   scripts/bline-ctl.sh agent ARGS...    opt-in agent workspace allow-list: agent status | enable DIR... |
@@ -46,10 +50,10 @@ if [ "$(id -u)" = 0 ] && [ "${BLINE_ALLOW_ROOT:-0}" != 1 ]; then echo "bline-ctl
 cmd=${1:-status}
 # stop works from the pid files alone (also after the layout is gone); models, agent, doctor and the update/settings
 # commands work without a layout too (the repo is then this script's folder); everything else needs the layout
-USAGE="usage: bline-ctl.sh start|stop [--restore-clocks]|restore-clocks|restart|status|ui|logs [NAME]|models|agent|doctor [--live|--json]|unit|update|check-settings|reset-settings"
+USAGE="usage: bline-ctl.sh start|stop [--restore-clocks]|restore-clocks|restart|status [--watch]|ui|logs [NAME]|models|agent|doctor [--live|--json]|launch [--dry-run] [ARGS...]|unit|update|check-settings|reset-settings|supervise"
 case $cmd in
   -h|--help|help) echo "$USAGE"; exit 0 ;;
-  start|restart|status|ui|logs|unit|supervise)
+  start|restart|status|ui|logs|launch|unit|supervise)
     [ -f "$LAYOUT" ] || { echo "bline-ctl: no $LAYOUT: run scripts/install.sh first" >&2; exit 1; } ;;
   stop|restore-clocks|models|agent|doctor|update|check-settings|reset-settings) ;;
   *) echo "$USAGE" >&2; exit 2 ;;
@@ -90,6 +94,21 @@ if [ "$cmd" = agent ]; then
     agent_args+=(--key-file "$KEYFILE")
   fi
   exec python3 -I "$REPO/scripts/bline_agent_lib.py" "${agent_args[@]}" "$@"
+fi
+# launch: the interactive launcher against this B-Line home (the layout above is required, like start and status)
+if [ "$cmd" = launch ]; then
+  shift
+  if [ "${1:-}" = --dry-run ]; then
+    shift
+    printf '%q ' "$REPO/build/xenithium-launch" --root "$REPO" --bline-home "$BLINE_HOME" "$@"
+    printf '\n'
+    exit 0
+  fi
+  if [ ! -x "$REPO/build/xenithium-launch" ]; then
+    echo "bline-ctl: $REPO/build/xenithium-launch is missing or not executable; run scripts/build-host.sh xenithium-launch" >&2
+    exit 1
+  fi
+  exec "$REPO/build/xenithium-launch" --root "$REPO" --bline-home "$BLINE_HOME" "$@"
 fi
 # behind a router or single-port UI front door the copies listen on 127.0.0.1 only; a bare single copy listens on the host you chose
 if [ -z "$COPY_HOST" ]; then
@@ -311,6 +330,52 @@ settings_check() {
   [ -f "$REPO/scripts/bline-update.py" ] || return 0
   python3 -I "$REPO/scripts/bline-update.py" check-settings --bline-home "$BLINE_HOME" --repo "$REPO" --quiet-ok 2>/dev/null || true
 }
+# status once: what runs, and whether each answers /health; the exit status is 0 only when every entry is healthy
+status_once() {
+  rc=0
+  if alive supervisor; then echo "supervisor: running (pid $(cat "$RUN/supervisor.pid"))"; else echo "supervisor: not running"; rc=1; fi
+  for c in "${COPIES[@]}"; do
+    read -r name cards port _ <<<"$c"
+    st=down; alive "$name" && st=process-up
+    health "$port" "$(reach "$COPY_HOST")" && st=healthy
+    printf '%-8s cards %-7s port %-5s %s\n' "$name" "$cards" "$port" "$st"
+    [ "$st" = healthy ] || rc=1
+  done
+  if [ -n "$ROUTER_PORT" ]; then
+    st=down; alive router && st=process-up; health "$ROUTER_PORT" "$(reach "$HOST_L")" && st=healthy
+    printf '%-8s port %-7s %s   <- the one to use\n' router "$ROUTER_PORT" "$st"
+    [ "$st" = healthy ] || rc=1
+  fi
+  if [ -n "$UI_PORT" ]; then
+    if [ "$UI_PORT" = "$PORT_L" ]; then
+      st=down; alive ui && st=process-up; health "$UI_PORT" "$(reach "$HOST_L")" && st=healthy
+      printf '%-8s port %-5s %s   <- the one to use (API + web dashboard: http://%s:%s/ui)\n' ui "$UI_PORT" "$st" "$(reach "$HOST_L")" "$UI_PORT"
+    else
+      st=down; alive ui && st=process-up; health "$UI_PORT" 127.0.0.1 && st=healthy
+      printf '%-8s port %-5s %s   <- the web dashboard: http://127.0.0.1:%s/ui (loopback only)\n' ui "$UI_PORT" "$st" "$UI_PORT"
+    fi
+    [ "$st" = healthy ] || rc=1
+  fi
+  settings_check
+  return $rc
+}
+# status --watch: print the status once, then redraw it every BLINE_WATCH_INTERVAL seconds (default 2; the value
+# must be a positive integer, anything else falls back to the default). BLINE_WATCH_COUNT=N (a positive integer)
+# makes it finite: N refreshes, then the exit status of a plain status run. SIGINT / SIGTERM exit 0, cleanly.
+watch_status() {
+  local interval=${BLINE_WATCH_INTERVAL:-2} count=${BLINE_WATCH_COUNT:-} n=0 rc=0
+  [[ $interval =~ ^[1-9][0-9]*$ ]] || interval=2
+  [[ $count =~ ^[1-9][0-9]*$ ]] || count=
+  trap 'exit 0' INT TERM
+  while :; do
+    if [ -t 1 ]; then printf '\033[H\033[2J'; fi
+    rc=0
+    status_once || rc=$?
+    n=$((n + 1))
+    if [ -n "$count" ] && [ "$n" -ge "$count" ]; then return "$rc"; fi
+    sleep "$interval"
+  done
+}
 case $cmd in
   supervise) need_key; supervise ;;
   start)
@@ -338,30 +403,7 @@ case $cmd in
   restart) "$0" stop; "$0" start ;;
   status)
     rc=0
-    if alive supervisor; then echo "supervisor: running (pid $(cat "$RUN/supervisor.pid"))"; else echo "supervisor: not running"; rc=1; fi
-    for c in "${COPIES[@]}"; do
-      read -r name cards port _ <<<"$c"
-      st=down; alive "$name" && st=process-up
-      health "$port" "$(reach "$COPY_HOST")" && st=healthy
-      printf '%-8s cards %-7s port %-5s %s\n' "$name" "$cards" "$port" "$st"
-      [ "$st" = healthy ] || rc=1
-    done
-    if [ -n "$ROUTER_PORT" ]; then
-      st=down; alive router && st=process-up; health "$ROUTER_PORT" "$(reach "$HOST_L")" && st=healthy
-      printf '%-8s port %-7s %s   <- the one to use\n' router "$ROUTER_PORT" "$st"
-      [ "$st" = healthy ] || rc=1
-    fi
-    if [ -n "$UI_PORT" ]; then
-      if [ "$UI_PORT" = "$PORT_L" ]; then
-        st=down; alive ui && st=process-up; health "$UI_PORT" "$(reach "$HOST_L")" && st=healthy
-        printf '%-8s port %-5s %s   <- the one to use (API + web dashboard: http://%s:%s/ui)\n' ui "$UI_PORT" "$st" "$(reach "$HOST_L")" "$UI_PORT"
-      else
-        st=down; alive ui && st=process-up; health "$UI_PORT" 127.0.0.1 && st=healthy
-        printf '%-8s port %-5s %s   <- the web dashboard: http://127.0.0.1:%s/ui (loopback only)\n' ui "$UI_PORT" "$st" "$UI_PORT"
-      fi
-      [ "$st" = healthy ] || rc=1
-    fi
-    settings_check
+    if [ "${2:-}" = --watch ]; then watch_status || rc=$?; else status_once || rc=$?; fi
     exit $rc
     ;;
   ui)

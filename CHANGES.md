@@ -98,6 +98,17 @@ did.
   packs `bmg` and `b60` tarballs, verifies `SHA256SUMS` and manifests, builds the image, and pushes GHCR images on `v*`
   tags. Tests: `tests/install/test-docker.py`, `tests/install/test-prebuilt.py`, `tests/install/test-install.sh`.
 
+### Unified TUI launcher and Chat tab
+
+- **B-Line unified mode (`docs/launcher.md`):** `bline-ctl.sh launch` (plus `--dry-run`) and `scripts/launch.sh`
+  open `xenithium-launch` against `$BLINE_HOME/layout` and `$BLINE_HOME/copies.env` (`--env`, `--standalone`, or an
+  explicit `--bline-home` keep standalone behavior); `s` saves layout-owned keys atomically to `layout` (including
+  port updates) without duplicating them into `copies.env`, and `r`/`x` drive `bline-ctl.sh start`/`stop`.
+- **Re-enabled Chat tab (`3`) and `status --watch`:** Chat tab (`1`-`4`: Settings, Logs, Chat, Benchmark) streams
+  conversations using Bearer auth read from the key file (never displayed or logged) and the served model field;
+  `bline-ctl.sh status --watch` redraws status periodically. Tests: `launch` host gate (`44` `bline:` checks),
+  `tests/install/test-tui-unify.sh`.
+
 ### Documentation and Connect your tools
 
 - The README opens with a 3-step Quick Start on the first screen, the reunited Qwen4 results table and
