@@ -1468,6 +1468,47 @@ def sec_n2_n7_n8(work):
           guard("(foo[0-9]|bar[0-9])+") is None and guard("(foo[0-9]|ba[0-9]r)+") is None,
           (guard("(foo[0-9]|bar[0-9])+"), guard("(foo[0-9]|ba[0-9]r)+")))
 
+    # ---------------------------------------------------------------- c649 lead-audit fixes (3 findings)
+    # (1) A negated [...] subset at branch position 0 used to pass as a disjoint ("cls","W"/"D")
+    #     prefix: ([^a-z]|A)+ and ([^0-5]|9)+ are ambiguous alternations the guard must reject.
+    audit_rej = {p: guard(p) for p in ["([^a-z]|A)+", "([^0-5]|9)+", "([a-z]|[A-Z])+", "(a.c|abc)+"]}
+    check(S, "c649(1) guard rejects negated character-class subsets at branch position 0",
+          all(v for v in audit_rej.values()), audit_rej)
+    # (2) A literal run stops growing after a non-literal atom, but escaped literals keep it growing.
+    check(S, "c649(2) literal run stops at '.': (abc|a.c)+ and (ab|a.c)+ are rejected",
+          guard("(abc|a.c)+") is not None and guard("(ab|a.c)+") is not None,
+          (guard("(abc|a.c)+"), guard("(ab|a.c)+")))
+    check(S, "c649(2) escaped literal still grows the run: (a\\.|a,)+ accepted, (a\\.|a.b)+ rejected",
+          guard(r"(a\.|a,)+") is None and guard(r"(a\.|a.b)+") is not None,
+          (guard(r"(a\.|a,)+"), guard(r"(a\.|a.b)+")))
+    check(S, "c649(2) linear alternations stay accepted after the lit_open change",
+          all(guard(p) is None for p in ["(GET|POST)+", "(foo[0-9]|bar[0-9])+", r"(a\.|b\.)+",
+                                         r"(x|y|z)+", r"([a-z]+_[0-9]+)"]),
+          {p: guard(p) for p in ["(GET|POST)+", "(foo[0-9]|bar[0-9])+", r"(a\.|b\.)+",
+                                 r"(x|y|z)+", r"([a-z]+_[0-9]+)"]})
+    # (3) A start() that loses the abort race must close the child's pipes instead of leaking them.
+    ev = threading.Event()
+    ev.set()
+    w3 = real_worker("fo+", 0, 5.0, ev)
+    captured = {}
+    real_popen = AG.subprocess.Popen
+
+    def spy_popen(*a, **kw):
+        p = real_popen(*a, **kw)
+        captured["proc"] = p
+        return p
+
+    AG.subprocess.Popen = spy_popen
+    try:
+        r3 = w3.start()
+    finally:
+        AG.subprocess.Popen = real_popen
+    p3 = captured.get("proc")
+    check(S, "c649(3) raced start() returns None, reaps the child and closes its stdin+stdout pipes",
+          r3 is None and w3.last_error == "stopped" and p3 is not None
+          and p3.poll() is not None and p3.stdin.closed and p3.stdout.closed,
+          (r3, w3.last_error, p3 is not None and (p3.poll(), p3.stdin.closed, p3.stdout.closed)))
+
     # ---------------------------------------------------------------- N7(a): a failed batch is an error
     w = real_worker("a{3}b{2,1}", 0, 5.0, None)     # passes the scanner, re.compile() refuses it
     w.start()

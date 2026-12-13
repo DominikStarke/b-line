@@ -1294,6 +1294,11 @@ def _check_regex_safe(pattern):
     alternations of 4 or more disjoint branches (`(a|b|c|d)+`, `(GET|POST|PUT|DELETE)+`,
     `(foo[0-9]|bar[0-9])+`), escaped literals (`r"\\1"`, `(\\.|,)+`) and shorthand classes used as
     a branch prefix (`(?:\\w|-)+`).
+    A `[...]` class as the FIRST atom of a branch records ("any", None), never a named class:
+    a negated subset like `([^a-z]|A)+` or `([^0-5]|9)+` overlaps a literal branch even though
+    `_char_class_code` cannot prove it. A branch's leading literal run also stops growing after
+    any non-literal atom (`.`, a class, a group, an anchor or a quantifier), so `(abc|a.c)+` is
+    caught, while escaped literals keep growing the run and `(a\\.|a,)+` stays accepted.
     The whole opener is stepped past (`(?:`/`(?=`/`(?!` -> 1 char, `(?<=`/`(?<!` -> 2 chars) so the
     group body is scanned without the opener polluting a branch prefix: `(?:a|aa)+` is rejected as
     overlapping alternation while `(?:foo|bar)+` stays accepted.
@@ -1304,7 +1309,8 @@ def _check_regex_safe(pattern):
         return "pattern longer than %d chars" % MAX_REGEX_PATTERN_CHARS
     i = 0
     n = len(pattern)
-    stack = []            # each frame: [has_inner_quantifier, prefixes, leading_token or None]
+    stack = []            # each frame: [has_inner_quantifier, prefixes, leading_token or None,
+                          #             lit_open -- the leading literal run may still grow]
     closed = None         # group info popped by the most recent ')'
     prev_kind = "none"    # "none" | "atom" | "group" | "quant" -- what may legally repeat next
     while i < n:
@@ -1318,14 +1324,25 @@ def _check_regex_safe(pattern):
             if stack and stack[-1][2] is None:
                 if nxt in _CLS_SHORTHAND:
                     stack[-1][2] = ("cls", nxt)
+                    stack[-1][3] = False        # shorthand class: the literal run is over
                 elif nxt in "bBAZz":
-                    pass                        # zero-width: nothing here can be quantified
+                    stack[-1][3] = False        # zero-width: nothing here can be quantified
                 elif nxt in _ESC_CHAR:
                     stack[-1][2] = ("lit", _ESC_CHAR[nxt])
                 elif nxt in "xXuUN0":
                     stack[-1][2] = ("any", None)
+                    stack[-1][3] = False
                 else:
                     stack[-1][2] = ("lit", nxt)
+            elif stack and stack[-1][2][0] == "lit" and stack[-1][3]:
+                # An escaped literal keeps growing the leading run (`a\\.` stays 'a.'), while every
+                # other escape ends it -- that is what separates (a\\.|a,)+ from (abc|a.c)+.
+                if nxt in _ESC_CHAR:
+                    stack[-1][2] = ("lit", stack[-1][2][1] + _ESC_CHAR[nxt])
+                elif nxt not in _CLS_SHORTHAND and nxt not in "bBAZz" and nxt not in "xXuUN0":
+                    stack[-1][2] = ("lit", stack[-1][2][1] + nxt)
+                else:
+                    stack[-1][3] = False
             i += 2
             prev_kind = "none" if nxt in "bBAZz" else "atom"
             closed = None
@@ -1342,8 +1359,12 @@ def _check_regex_safe(pattern):
                 return "unterminated character class"
             # Only the FIRST atom of a branch is its prefix: `(foo[0-9]|bar[0-9])+` must keep 'f'
             # and 'b' instead of having every class overwrite them with a wildcard.
-            if stack and stack[-1][2] is None:
-                stack[-1][2] = ("cls", _char_class_code(pattern[i + 1:j]))
+            # A class at branch position 0 records ("any", None): a negated subset like
+            # `([^a-z]|A)+` or `([^0-5]|9)+` overlaps a literal branch and must not slip past.
+            if stack:
+                if stack[-1][2] is None:
+                    stack[-1][2] = ("any", None)
+                stack[-1][3] = False            # a class is not a literal: the run is over
             i = j + 1
             prev_kind = "atom"
             closed = None
@@ -1379,8 +1400,10 @@ def _check_regex_safe(pattern):
                         j = k + 1                       # '(?=' / '(?!' / '(?:' -- step past the opener
                     else:
                         j = k                           # '(?#...' or unknown '(?x' -- let re.error decide
+            if stack:
+                stack[-1][3] = False            # a group is not a literal: the parent's run is over
             if push:
-                stack.append([False, [], None])
+                stack.append([False, [], None, True])
             closed = None
             i = j
             prev_kind = "none"
@@ -1399,6 +1422,8 @@ def _check_regex_safe(pattern):
             # must not make the next sequential quantifier look nested.
             if frame[0] and stack:
                 stack[-1][0] = True
+            if stack:
+                stack[-1][3] = False            # the closed group ended the parent's literal run
             i += 1
             prev_kind = "group"
             continue
@@ -1406,6 +1431,7 @@ def _check_regex_safe(pattern):
             if stack:
                 stack[-1][1].append(stack[-1][2])
                 stack[-1][2] = None
+                stack[-1][3] = True             # a fresh branch: its literal run has not started
             closed = None
             i += 1
             prev_kind = "none"
@@ -1416,6 +1442,8 @@ def _check_regex_safe(pattern):
                 j = pattern.find("}", i + 1)
                 body = pattern[i + 1:j] if j > 0 else ""
                 if j < 0 or not _QUANT_RE.fullmatch(body):
+                    if stack:
+                        stack[-1][3] = False    # a literal '{' is not recorded: the run is over
                     i += 1
                     prev_kind = "atom"
                     closed = None
@@ -1437,27 +1465,33 @@ def _check_regex_safe(pattern):
             # group so that quantifying the GROUP later is caught through closed[0].
             if stack:
                 stack[-1][0] = True
+                stack[-1][3] = False            # a quantifier ends the parent's literal run
             prev_kind = "quant"
             closed = None
             i = next_i
             continue
         if c in "^$":
+            if stack:
+                stack[-1][3] = False            # an anchor is zero-width: the run is over
             prev_kind = "none"
             closed = None
             i += 1
             continue
         if c == ".":
             # `.` is a wildcard, not the literal '.': `^(.|a)+b$` is the classic overlap shape.
-            if stack and stack[-1][2] is None:
-                stack[-1][2] = ("any", None)
+            if stack:
+                if stack[-1][2] is None:
+                    stack[-1][2] = ("any", None)
+                stack[-1][3] = False            # the wildcard breaks the run: (abc|a.c)+ is caught
             prev_kind = "atom"
             closed = None
             i += 1
             continue
-        if stack and stack[-1][2] is None:
-            stack[-1][2] = ("lit", c)
-        elif stack and stack[-1][2][0] == "lit":
-            stack[-1][2] = ("lit", stack[-1][2][1] + c)   # keep growing the leading literal run
+        if stack:
+            if stack[-1][2] is None:
+                stack[-1][2] = ("lit", c)
+            elif stack[-1][2][0] == "lit" and stack[-1][3]:
+                stack[-1][2] = ("lit", stack[-1][2][1] + c)   # keep growing the leading literal run
         prev_kind = "atom"
         closed = None
         i += 1
@@ -1521,6 +1555,14 @@ class _RegexMatchWorker:
                 self.proc = proc
                 raced = False
         if raced:
+            # Close our copies of the child's pipes before killing it: a start() that lost the
+            # abort race must not leak the stdin/stdout FDs (finish()/abort() close them too).
+            for stream in (proc.stdin, proc.stdout):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except (OSError, ValueError):
+                    pass
             self._kill_reap(proc)
             return None
         return proc
