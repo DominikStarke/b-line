@@ -95,7 +95,6 @@ _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 # F6: the token class must stop at JSON/quote delimiters, otherwise redacting a serialized
 # tool-call payload eats the closing quote/brace and `json.loads()` raises JSONDecodeError.
 _BEARER_RE = re.compile(r"(Authorization\s*:\s*Bearer\s+)[^\s\"'`}\]]+", re.IGNORECASE)
-_BACKREF_RE = re.compile(r"\\[1-9]")
 _QUANT_RE = re.compile(r"[0-9]{0,3}(,[0-9]{0,3})?")
 
 
@@ -467,8 +466,14 @@ def load_agent_config(config_path=None, bline_home=None, key_file=None):
         )
     # F10a: rebuild the hard-deny list now that agent.json is parsed, so mcp_config and the web
     # search key file are jailed even when they sit inside an allow-listed workspace directory.
+    # N8.1: `true` means "$BLINE_HOME/mcp.json", exactly like bline_agent_web.py resolves it.
     mcp_cfg_raw = data.get("mcp_config")
-    mcp_cfg = mcp_cfg_raw if isinstance(mcp_cfg_raw, str) and mcp_cfg_raw.strip() else None
+    if mcp_cfg_raw is True:
+        mcp_cfg = os.path.join(os.path.abspath(os.path.expanduser(eff_home)), "mcp.json")
+    elif isinstance(mcp_cfg_raw, str) and mcp_cfg_raw.strip():
+        mcp_cfg = os.path.abspath(os.path.expanduser(mcp_cfg_raw.strip()))
+    else:
+        mcp_cfg = None
     web_key_raw = data.get("web_search_api_key_file")
     web_key_file = web_key_raw if isinstance(web_key_raw, str) and web_key_raw.strip() else None
     hard_deny = _build_hard_deny_paths(eff_home, key_file, eff_path, mcp_cfg, web_key_file)
@@ -1159,19 +1164,118 @@ main()
 """
 
 
+_ESC_CHAR = {"n": "\n", "t": "\t", "r": "\r", "f": "\f", "v": "\v"}
+_CLS_SHORTHAND = ("w", "d", "s", "W", "D", "S")
+# Character-class pairs that can never match the same character (used for two ("cls", ...) tokens).
+_CLS_DISJOINT = frozenset({
+    ("d", "s"), ("s", "d"), ("w", "s"), ("s", "w"), ("w", "W"), ("W", "w"),
+    ("d", "D"), ("D", "d"), ("s", "S"), ("S", "s"),
+})
+
+
+def _char_kind(ch):
+    """'d' digit | 'w' word | 's' space | 'other' -- one character's shorthand-class membership."""
+    if ch.isdigit():
+        return "d"
+    if ch.isalnum() or ch == "_":
+        return "w"
+    if ch.isspace():
+        return "s"
+    return "other"
+
+
+def _char_class_code(body):
+    """w / W / d / D / s / S when a `[...]` body is exactly that shorthand class, else 'x'.
+
+    'x' means "a set this scanner cannot name": it is then treated as overlapping everything, so an
+    unnameable class is never the reason a dangerous alternation slips through.
+    """
+    negated = body.startswith("^")
+    body = body[1:] if negated else body
+    kinds = set()
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if ch == "\\":
+            i += 1
+            if i >= n:
+                kinds.add("other")
+                break
+            esc = body[i]
+            if esc in "dDwWsS":
+                kinds.add({"d": "d", "D": "W", "w": "w", "W": "W", "s": "s", "S": "S"}[esc])
+            elif esc == "b":
+                kinds.add("other")             # \b inside [...] is a backspace, not a word boundary
+            else:
+                kinds.add(_char_kind(_ESC_CHAR.get(esc, esc)))
+            i += 1
+            continue
+        if i + 2 < n and body[i + 1] == "-" and body[i + 2] != "]":
+            lo, hi = ord(ch), ord(body[i + 2])
+            if lo > hi:
+                lo, hi = hi, lo
+            span = {_char_kind(chr(v)) for v in range(lo, min(hi, lo + 4096) + 1)}
+            kinds.update(span if len(span) == 1 else {"other"})
+            i += 3
+            continue
+        kinds.add(_char_kind(ch))
+        i += 1
+    if len(kinds) != 1:
+        return "x"
+    code = {"d": "d", "w": "w", "s": "s"}.get(next(iter(kinds)), "x")
+    if code == "x":
+        return "x"
+    return code.upper() if negated else code
+
+
+def _cls_matches(code, ch):
+    """True when character `ch` can be the first character of a ("cls", code) branch prefix."""
+    if code == "w":
+        return ch.isalnum() or ch == "_"
+    if code == "W":
+        return not (ch.isalnum() or ch == "_")
+    if code == "d":
+        return ch.isdigit()
+    if code == "D":
+        return not ch.isdigit()
+    if code == "s":
+        return ch.isspace()
+    if code == "S":
+        return not ch.isspace()
+    return True                               # "x": an unnamed set may hold anything
+
+
+def _tokens_overlap(a, b):
+    """True when two exact branch-prefix tokens can match the same first character.
+
+    A token is None (nothing recorded / a nullable branch), ("any", None) for `.`, ("cls", code) or
+    ("lit", run) holding the branch's leading run of literal characters. Two literal runs overlap
+    when one is a prefix of the other -- that is what makes `(a|aa)+` and `(a|a)+` ambiguous while
+    `(GET|POST|PUT|DELETE)+` and `(foo[0-9]|bar[0-9])+` stay linear-time.
+    """
+    if a is None or b is None:
+        return True                           # a nullable branch overlaps every other branch
+    if a[0] == "any" or b[0] == "any":
+        return True                           # `.` can stand in for any first character
+    if a[0] == "lit" and b[0] == "lit":
+        return b[1].startswith(a[1]) or a[1].startswith(b[1])
+    if a[0] == "cls" and b[0] == "lit":
+        return _cls_matches(a[1], b[1][0])
+    if a[0] == "lit" and b[0] == "cls":
+        return _cls_matches(b[1], a[1][0])
+    if (a[1], b[1]) in _CLS_DISJOINT or (b[1], a[1]) in _CLS_DISJOINT:
+        return False
+    return True
+
+
 def _branch_overlaps(prefixes):
     """True when two alternation branches can match the same text (classic (a|aa)+ ReDoS)."""
-    clean = [p for p in prefixes if p is not None]
-    if not clean:
-        return False
-    if any(p == "" or p == "*" for p in clean):
-        return True                      # nullable or wildcard branch overlaps everything
-    firsts = [p[0] for p in clean]
-    if len(set(firsts)) != len(firsts):
-        return True                      # two branches start with the same character
-    for a in clean:
-        for b in clean:
-            if a != b and (b.startswith(a) or a.startswith(b)):
+    if any(p is None for p in prefixes):
+        return True                           # an empty/nullable branch overlaps everything
+    for i in range(len(prefixes)):
+        for j in range(i + 1, len(prefixes)):
+            if _tokens_overlap(prefixes[i], prefixes[j]):
                 return True
     return False
 
@@ -1179,13 +1283,17 @@ def _branch_overlaps(prefixes):
 def _check_regex_safe(pattern):
     """Return None when `pattern` looks linear-time, else a short reason string (F7 static guard).
 
-    Rejects nested quantifiers (`(a+)+`, `([a-z]+)*`, `(.*a){10}`), quantified alternations with
-    overlapping branches (`(a|aa)+`) and backreferences (`\\1`..`\\9`). This is a fast pre-filter,
-    not a proof: the isolated worker + wall-clock deadline is the real backstop.
+    Rejects nested quantifiers (`(a+)+`, `([a-z]+)*`, `(.*a){10}`), quantified alternations whose
+    branches can start with the same text (`(a|aa)+`, `^(.|a)+b$`, `(\\wx|ax)+`) and backreferences
+    (`\\1`..`\\9`, `(?P=name)`). This is a fast pre-filter, not a proof: the isolated worker +
+    wall-clock deadline is the real backstop.
 
     It must not reject ordinary linear-time regexes: group prefixes (`(?:`, `(?=`, `(?!`, `(?<=`,
     `(?<!`, `(?P<name>`, `(?i)` / `(?aiLmsux-imsx:)`), lazy quantifiers (`.*?`, `\\w+?`, `a{1,3}?`)
-    and several sequential quantifiers inside one group (`(\\w+\\s+\\w+)`, `([a-z]+_[0-9]+)`).
+    and several sequential quantifiers inside one group (`(\\w+\\s+\\w+)`, `([a-z]+_[0-9]+)`),
+    alternations of 4 or more disjoint branches (`(a|b|c|d)+`, `(GET|POST|PUT|DELETE)+`,
+    `(foo[0-9]|bar[0-9])+`), escaped literals (`r"\\1"`, `(\\.|,)+`) and shorthand classes used as
+    a branch prefix (`(?:\\w|-)+`).
     The whole opener is stepped past (`(?:`/`(?=`/`(?!` -> 1 char, `(?<=`/`(?<!` -> 2 chars) so the
     group body is scanned without the opener polluting a branch prefix: `(?:a|aa)+` is rejected as
     overlapping alternation while `(?:foo|bar)+` stays accepted.
@@ -1194,20 +1302,32 @@ def _check_regex_safe(pattern):
         return "empty pattern"
     if len(pattern) > MAX_REGEX_PATTERN_CHARS:
         return "pattern longer than %d chars" % MAX_REGEX_PATTERN_CHARS
-    if _BACKREF_RE.search(pattern):
-        return "backreference"
     i = 0
     n = len(pattern)
-    stack = []            # each frame: [has_inner_quantifier, prefixes, current_prefix]
+    stack = []            # each frame: [has_inner_quantifier, prefixes, leading_token or None]
     closed = None         # group info popped by the most recent ')'
     prev_kind = "none"    # "none" | "atom" | "group" | "quant" -- what may legally repeat next
     while i < n:
         c = pattern[i]
         if c == "\\":
-            if i + 1 < n and pattern[i + 1].isdigit():
+            if i + 1 < n and pattern[i + 1] in "123456789":
                 return "backreference"
+            nxt = pattern[i + 1] if i + 1 < n else ""
+            # An escape is a real leading token, so it is recorded once per branch -- but only the
+            # escape-aware walk sees `\\1` as a literal backslash plus '1', never as a backreference.
+            if stack and stack[-1][2] is None:
+                if nxt in _CLS_SHORTHAND:
+                    stack[-1][2] = ("cls", nxt)
+                elif nxt in "bBAZz":
+                    pass                        # zero-width: nothing here can be quantified
+                elif nxt in _ESC_CHAR:
+                    stack[-1][2] = ("lit", _ESC_CHAR[nxt])
+                elif nxt in "xXuUN0":
+                    stack[-1][2] = ("any", None)
+                else:
+                    stack[-1][2] = ("lit", nxt)
             i += 2
-            prev_kind = "atom"
+            prev_kind = "none" if nxt in "bBAZz" else "atom"
             closed = None
             continue
         if c == "[":
@@ -1220,8 +1340,10 @@ def _check_regex_safe(pattern):
                 j += 2 if pattern[j] == "\\" else 1
             if j >= n:
                 return "unterminated character class"
-            if stack and len(stack[-1][1]) < 3:
-                stack[-1][2] = "*"
+            # Only the FIRST atom of a branch is its prefix: `(foo[0-9]|bar[0-9])+` must keep 'f'
+            # and 'b' instead of having every class overwrite them with a wildcard.
+            if stack and stack[-1][2] is None:
+                stack[-1][2] = ("cls", _char_class_code(pattern[i + 1:j]))
             i = j + 1
             prev_kind = "atom"
             closed = None
@@ -1258,7 +1380,7 @@ def _check_regex_safe(pattern):
                     else:
                         j = k                           # '(?#...' or unknown '(?x' -- let re.error decide
             if push:
-                stack.append([False, [], ""])
+                stack.append([False, [], None])
             closed = None
             i = j
             prev_kind = "none"
@@ -1267,8 +1389,12 @@ def _check_regex_safe(pattern):
             if not stack:
                 return "unbalanced ')'"
             frame = stack.pop()
-            frame[1].append(frame[2] or "")
+            frame[1].append(frame[2])
             closed = frame
+            # A closed group stands for its own leading token: one branch -> that branch's token,
+            # several branches -> "any" (the group can start with any of them).
+            if stack and stack[-1][2] is None:
+                stack[-1][2] = frame[1][0] if len(frame[1]) == 1 else ("any", None)
             # Only a group that ACTUALLY repeats may taint its parent: a plain '(\w+\s+\w+)'
             # must not make the next sequential quantifier look nested.
             if frame[0] and stack:
@@ -1278,8 +1404,8 @@ def _check_regex_safe(pattern):
             continue
         if c == "|":
             if stack:
-                stack[-1][1].append(stack[-1][2] or "")
-                stack[-1][2] = ""
+                stack[-1][1].append(stack[-1][2])
+                stack[-1][2] = None
             closed = None
             i += 1
             prev_kind = "none"
@@ -1320,8 +1446,18 @@ def _check_regex_safe(pattern):
             closed = None
             i += 1
             continue
-        if stack and len(stack[-1][1]) < 3 and not stack[-1][2]:
-            stack[-1][2] = c
+        if c == ".":
+            # `.` is a wildcard, not the literal '.': `^(.|a)+b$` is the classic overlap shape.
+            if stack and stack[-1][2] is None:
+                stack[-1][2] = ("any", None)
+            prev_kind = "atom"
+            closed = None
+            i += 1
+            continue
+        if stack and stack[-1][2] is None:
+            stack[-1][2] = ("lit", c)
+        elif stack and stack[-1][2][0] == "lit":
+            stack[-1][2] = ("lit", stack[-1][2][1] + c)   # keep growing the leading literal run
         prev_kind = "atom"
         closed = None
         i += 1
@@ -1350,10 +1486,15 @@ class _RegexMatchWorker:
         self._deadline = time.monotonic() + self.timeout_s
         self.last_error = None      # None | "timeout" | "stopped" | "eof" | "worker_error"
         self.compile_error = None
+        # N2: abort() can run on another thread (AgentRuntime.close(), stop_turn()) while this worker
+        # is still inside start() or run_batch(). Every self.proc hand-off goes through _lock, and
+        # _aborted makes a start() that lost the race kill its own child instead of leaking it.
+        self._lock = threading.Lock()
+        self._aborted = False
 
     def start(self):
         env = scrub_subprocess_env()
-        self.proc = subprocess.Popen(
+        proc = subprocess.Popen(
             [sys.executable, "-I", "-B", "-c", _GREP_WORKER_SRC],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -1363,14 +1504,30 @@ class _RegexMatchWorker:
         self._deadline = time.monotonic() + self.timeout_s
         head = json.dumps({"pattern": self.pattern, "flags": self.flags}).encode("utf-8") + b"\n"
         try:
-            self.proc.stdin.write(head)
-            self.proc.stdin.flush()
+            proc.stdin.write(head)
+            proc.stdin.flush()
         except (OSError, ValueError):
-            pass
-        return self.proc
+            # N7: a child that cannot read its header is a worker failure, never a silent "0 matches".
+            with self._lock:
+                if self.last_error is None:
+                    self.last_error = "worker_error"
+        with self._lock:
+            if self._aborted or (self.stop_event is not None and self.stop_event.is_set()):
+                # abort() won the race: drop the child here and kill it, so no orphan is left behind.
+                self.proc = None
+                self.last_error = "stopped"
+                raced = True
+            else:
+                self.proc = proc
+                raced = False
+        if raced:
+            self._kill_reap(proc)
+            return None
+        return proc
 
     def pid(self):
-        return None if self.proc is None else self.proc.pid
+        with self._lock:
+            return None if self.proc is None else self.proc.pid
 
     def _poll(self):
         """Return 'timeout' | 'stopped' | 'ready' | 'wait' for one poll window."""
@@ -1380,35 +1537,64 @@ class _RegexMatchWorker:
         if time.monotonic() > self._deadline:
             self.last_error = "timeout"
             return "timeout"
-        if self.proc is None:
+        with self._lock:
+            proc = self.proc
+        if proc is None:
             return "eof"
         try:
-            ready, _, _ = select.select([self.proc.stdout], [], [], GREP_REGEX_WORKER_POLL_S)
+            ready, _, _ = select.select([proc.stdout], [], [], GREP_REGEX_WORKER_POLL_S)
         except (OSError, ValueError):
-            ready = [self.proc.stdout]
+            ready = [proc.stdout]
         return "ready" if ready else "wait"
 
     def run_batch(self, items, cap):
         """Feed one batch; return the match list, or None when the worker timed out / was stopped."""
-        if self.proc is None:
+        with self._lock:
+            proc = self.proc
+        if proc is None:
+            # N7: an unpublished (aborted or never started) worker must never read as "no matches".
+            if self.last_error is None:
+                self.last_error = "stopped" if (self.stop_event is not None and self.stop_event.is_set()) \
+                    else "worker_error"
             return None
         payload = json.dumps({"items": items, "cap": int(cap)}, ensure_ascii=False).encode("utf-8") + b"\n"
         try:
-            self.proc.stdin.write(payload)
-            self.proc.stdin.flush()
+            proc.stdin.write(payload)
+            proc.stdin.flush()
         except (OSError, ValueError):
+            # N7: a dead child or a closed stdin is a worker failure, not an empty result.
+            if self.last_error is None:
+                self.last_error = "stopped" if (self.stop_event is not None and self.stop_event.is_set()) \
+                    else "worker_error"
             return None
         while True:
             state = self._poll()
             if state == "timeout" or state == "stopped":
                 return None
             if state == "wait":
-                if self.proc.poll() is not None and not self._buf:
+                with self._lock:
+                    proc = self.proc
+                if proc is None:
+                    if self.last_error is None:
+                        self.last_error = "worker_error"
                     return None
+                if proc.poll() is not None and not self._buf:
+                    # The child exited without answering. One non-blocking look first: a JSON error
+                    # line may already be sitting in the pipe, and that is a compile_error, not a
+                    # generic worker failure.
+                    try:
+                        rd, _, _ = select.select([proc.stdout], [], [], 0)
+                    except (OSError, ValueError):
+                        rd = []
+                    if not rd:
+                        if self.last_error is None:
+                            self.last_error = "worker_error"
+                        return None
+                    # a line is already buffered: the next poll reads it as "ready"
                 continue
             chunk = b""
             try:
-                chunk = os.read(self.proc.stdout.fileno(), 65536)
+                chunk = os.read(proc.stdout.fileno(), 65536)
             except OSError:
                 chunk = b""
             if not chunk:
@@ -1434,8 +1620,10 @@ class _RegexMatchWorker:
 
     def finish(self):
         """Close stdin, then kill + reap the child so no zombie is left behind."""
-        proc = self.proc
-        self.proc = None
+        with self._lock:
+            self._aborted = True
+            proc = self.proc
+            self.proc = None
         if proc is None:
             return
         try:
@@ -1471,8 +1659,10 @@ class _RegexMatchWorker:
 
     def abort(self):
         """Kill the child immediately (timeout / stop) and reap it."""
-        proc = self.proc
-        self.proc = None
+        with self._lock:
+            self._aborted = True
+            proc = self.proc
+            self.proc = None
         if proc is None:
             return
         self._kill_reap(proc)
@@ -1741,18 +1931,23 @@ def build_workspace_tools(jail, config):
                 if truncated:
                     return
 
-        regex_state = None      # None | "ok" | "timeout" | "stopped" | "worker_error"
+        regex_state = None      # None | "ok" | "timeout" | "stopped" | "compile_error" | "worker_error"
         if use_regex:
             # F7(b): untrusted matching happens in the isolated, deadline-limited child process.
             stop_evt = None if ctx is None else getattr(ctx, "stop_event", None)
             worker = _RegexMatchWorker(query, rx_flags, config.grep_regex_timeout_s, stop_evt)
             try:
+                # N2: register BEFORE start() so a concurrent stop_turn()/close() aborts the child
+                # even if it lands between the register and the Popen.
+                if ctx is not None:
+                    ctx.register_worker(worker)
                 worker.start()
                 batch = []
                 batch_bytes = 0
+                batch_failed = False      # N7: a batch that returned None is a failure, never "0 hits"
 
                 def _flush(force=False):
-                    nonlocal truncated, batch, batch_bytes
+                    nonlocal truncated, batch, batch_bytes, batch_failed
                     if not batch:
                         return True
                     if len(hits) >= max_matches:
@@ -1764,6 +1959,7 @@ def build_workspace_tools(jail, config):
                     batch = []
                     batch_bytes = 0
                     if res is None:
+                        batch_failed = True
                         return False
                     for rel, idx, line in res:
                         hits.append("%s:%d: %s" % (rel, idx, line))
@@ -1787,14 +1983,20 @@ def build_workspace_tools(jail, config):
                     _flush()
                 if worker.last_error == "timeout":
                     regex_state = "timeout"
+                elif worker.last_error == "compile_error":
+                    # N7: the child refused the pattern; say so instead of reporting 0 matches.
+                    regex_state = "compile_error"
                 elif worker.last_error == "stopped" or (stop_evt is not None and stop_evt.is_set()):
                     regex_state = "stopped"
-                elif worker.last_error in ("eof", "worker_error"):
+                elif worker.last_error in ("eof", "worker_error") or batch_failed:
+                    # N7: a failed batch can NEVER fall through to regex_state = "ok".
                     regex_state = "worker_error"
                 elif regex_state is None:
                     regex_state = "ok"
             finally:
                 worker.abort()
+                if ctx is not None:
+                    ctx.unregister_worker(worker)
         else:
             for rel_path, data in _iter_files():
                 _scan_bytes(rel_path, data)
@@ -1811,6 +2013,9 @@ def build_workspace_tools(jail, config):
             )
         if regex_state == "stopped":
             return ToolResult(False, "Error: grep stopped (turn cancelled).", error_code="stopped")
+        if regex_state == "compile_error":
+            return ToolResult(False, "Error: invalid regex: %s" % (worker.compile_error or "syntax error"),
+                              error_code="invalid_regex")
         if regex_state == "worker_error":
             return ToolResult(False, "Error: regex worker failed; refusing to run untrusted regex in-process.",
                               error_code="tool_error")
@@ -2088,10 +2293,39 @@ class _TurnContext:
         self.web_approved_once = False   # Extension hook for Task 4 (first web call per chat asks approval).
         self._conn_lock = threading.Lock()
         self._active_conn = None
+        # N2: every _RegexMatchWorker this turn started, so stop_turn()/close() can kill the child
+        # even when the turn thread itself is gone (router SIGTERM kills the daemon handler threads).
+        self._active_workers = set()
 
     def set_conn(self, conn):
         with self._conn_lock:
             self._active_conn = conn
+
+    def register_worker(self, worker):
+        """Track a grep worker before it starts; abort it at once if the turn is already stopped."""
+        with self._conn_lock:
+            self._active_workers.add(worker)
+            already_stopped = self.stop_event.is_set()
+        if already_stopped:
+            try:
+                worker.abort()
+            except Exception:
+                pass
+
+    def unregister_worker(self, worker):
+        with self._conn_lock:
+            self._active_workers.discard(worker)
+
+    def abort_workers(self):
+        """Kill and reap every grep worker child this turn started (never raises)."""
+        with self._conn_lock:
+            ws = list(self._active_workers)
+            self._active_workers.clear()
+        for w in ws:
+            try:
+                w.abort()
+            except Exception:
+                pass
 
     def abort_upstream(self):
         with self._conn_lock:
@@ -2241,8 +2475,29 @@ class AgentRuntime:
                 if t.decision is None:
                     t.decision = "cancelled"
                 t.event.set()
+        ctx.abort_workers()
         ctx.abort_upstream()
         return 200, {"ok": True, "turn_id": turn_id, "stopped": True}
+
+    def close(self):
+        """Stop every live turn, cancel every pending Ask card and kill every child it started.
+
+        N2: bline-router.py / bline-ui.py call this from shutdown_resources() on SIGTERM. The HTTP
+        handler threads are daemons, so a turn still inside grep_text(regex=True) never reaches its
+        own finally: without this, the _RegexMatchWorker child is orphaned and burns 100% CPU.
+        """
+        with self._lock:
+            ctxs = list(self._turns.values())
+            tickets = list(self._approvals.values())
+            for ctx in ctxs:
+                ctx.stop_event.set()
+            for t in tickets:
+                if t.decision is None:
+                    t.decision = "cancelled"
+                t.event.set()
+        for ctx in ctxs:
+            ctx.abort_upstream()
+            ctx.abort_workers()
 
     def _build_system_prompt(self, mode, ws_name, user_system=None):
         lines = []
@@ -2252,7 +2507,11 @@ class AgentRuntime:
         # "no network access" when Task 4 registered web / MCP / skills tools.
         with self._lock:
             active = list(self._tools.values())
-        cats = sorted({t.category for t in active if t.category and t.category != "workspace"})
+        # N8.2a: Plan mode only ever hands out read_only tools (tools_for_mode filters them), so the
+        # "extra categories" claim must be built from the same set -- otherwise a registered MCP tool
+        # (read_only=False) makes Plan mode announce a category it cannot use.
+        scoped = [t for t in active if t.read_only] if mode == "plan" else active
+        cats = sorted({t.category for t in scoped if t.category and t.category != "workspace"})
         extra_note = ""
         if cats:
             extra_note = " Active extra tool categories: %s." % ", ".join(cats)
@@ -2956,9 +3215,11 @@ class AgentRuntime:
         except OSError:
             # Client closed the SSE stream: cancel any upstream request cleanly.
             ctx.stop_event.set()
+            ctx.abort_workers()
             ctx.abort_upstream()
         finally:
             ctx.stop_event.set()
+            ctx.abort_workers()
             ctx.abort_upstream()
             with self._lock:
                 self._turns.pop(turn_id, None)

@@ -1324,11 +1324,16 @@ def sec_reg_fixes(work):
     check(S, "F10a concurrent register_tool + tools_for_mode/public_config: zero RuntimeError",
           not errors, errors[:3])
     lib_src = open(os.path.join(SCRIPTS, "bline_agent_lib.py"), encoding="utf-8").read()
-    lock_at = lib_src.find("self._lock = threading.Lock()")
-    reg_at = lib_src.find("for spec in extra_tools or ():")
+    # Scoped to the AgentRuntime body: _RegexMatchWorker has its own _lock (N2), so a whole-file
+    # count would flag that unrelated, correct lock.
+    rt_at = lib_src.index("class AgentRuntime:")
+    rt_end = lib_src.find("\n# ---", rt_at)
+    rt_src = lib_src[rt_at:rt_end if rt_end > 0 else len(lib_src)]
+    lock_at = rt_src.find("self._lock = threading.Lock()")
+    reg_at = rt_src.find("for spec in extra_tools or ():")
     check(S, "F10a AgentRuntime creates self._lock BEFORE the first register_tool() call",
-          lock_at > 0 and reg_at > lock_at and lib_src.count("self._lock = threading.Lock()") == 1,
-          (lock_at, reg_at))
+          lock_at > 0 and reg_at > lock_at and rt_src.count("self._lock = threading.Lock()") == 1,
+          (lock_at, reg_at, rt_src.count("self._lock = threading.Lock()")))
 
     # ---------------------------------------------------------------- F12a/F13a: chat_id + turn state
     try:
@@ -1399,6 +1404,225 @@ def sec_reg_fixes(work):
           r2.stdout[-300:])
 
 
+
+
+# ============================================================ Section 6: c649 N2 (close()/SIGTERM teardown), N7 (worker errors + guard), N8.1, N8.2a
+# SLOW_PAT is 16 sequential quantifiers and no nested group, so it PASSES the static guard, yet it
+# backtracks for ~5.9 s in the child on "a"*16+"!" (measured twice: 5.90 s / 5.87 s). That window is
+# what keeps a real _RegexMatchWorker child alive long enough to be closed / SIGTERM'd mid-flight.
+SLOW_PAT = "a*" * 16 + "b"
+
+
+def pid_alive(pid):
+    """True when pid exists and is not a zombie (a reaped child must not count as 'still there')."""
+    if pid is None:
+        return False
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            return f.read().rsplit(") ", 1)[1].split()[0] not in ("Z", "X")
+    except OSError:
+        return False
+
+
+def sec_n2_n7_n8(work):
+    S = "n2n7n8"
+    bhome = os.path.join(work, "n2-bhome")
+    ws = os.path.join(work, "n2-ws")
+    os.makedirs(bhome, mode=0o700, exist_ok=True)
+    os.makedirs(ws, exist_ok=True)
+    kfile = os.path.join(bhome, "api-key")
+    with open(kfile, "w") as f:
+        f.write(KEY + "\n")
+    os.chmod(kfile, 0o600)
+    with open(os.path.join(ws, "bomb.txt"), "w") as f:
+        f.write("a" * 16 + "!\n")
+    with open(os.path.join(ws, "note.txt"), "w") as f:
+        f.write("foo bar\n")
+    cfg_path = os.path.join(bhome, "agent.json")
+    write_cfg(cfg_path, {"enabled": True, "workspaces": [ws], "max_rounds": 4,
+                         "grep_regex_timeout_s": 30})
+    cfg = AG.load_agent_config(cfg_path, bhome, kfile)
+    tools = {t.name: t for t in AG.build_workspace_tools(
+        AG.WorkspaceJail(cfg.workspaces, hard_deny=cfg.hard_deny), cfg)}
+    ctx = AG._TurnContext("t-n7", "plan", cfg.workspaces[0].id)
+    real_worker = AG._RegexMatchWorker
+
+    # ---------------------------------------------------------------- N7(b): static guard, exact leading tokens
+    guard = AG._check_regex_safe
+    must_accept = ["(a|b|c|d)+", "(GET|POST|PUT|DELETE)+", "(foo[0-9]|bar[0-9])+", r"(\.|,)+",
+                   r"(?:\w|-)+", r"\\1", "(?:foo|bar)+", r"(\w+\s+\w+)", r"([a-z]+_[0-9]+)",
+                   ".*?", "(?i)hello", "a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b"]
+    acc = {p: guard(p) for p in must_accept}
+    check(S, "N7 guard accepts 4+-branch disjoint alternations, escaped literals and class prefixes",
+          all(v is None for v in acc.values()), acc)
+    must_reject = ["^(a+)+$", "([a-z]+)*", "(a|aa)+", "(?:a|aa)+", "(.*a){10}", r"\1", "(?P=x)",
+                   "^(.|a)+b$", r"(\wx|ax)+", r"(\da|1a)+", r"(\.|.)+"]
+    rej = {p: guard(p) for p in must_reject}
+    check(S, "N7 guard rejects every overlapping / nested / backreference shape (no false negative)",
+          all(v for v in rej.values()), rej)
+    check(S, "N7 guard names '^(.|a)+b$' as quantified alternation with overlapping branches",
+          "overlapping" in (rej["^(.|a)+b$"] or ""), rej["^(.|a)+b$"])
+    check(S, "N7 guard rejects the \\1 backreference but accepts the escaped literal backslash + '1'",
+          guard(r"\1") is not None and guard(r"\\1") is None, (guard(r"\1"), guard(r"\\1")))
+    check(S, "N7 guard keeps a character class from overwriting an already-recorded branch prefix",
+          guard("(foo[0-9]|bar[0-9])+") is None and guard("(foo[0-9]|ba[0-9]r)+") is None,
+          (guard("(foo[0-9]|bar[0-9])+"), guard("(foo[0-9]|ba[0-9]r)+")))
+
+    # ---------------------------------------------------------------- N7(a): a failed batch is an error
+    w = real_worker("a{3}b{2,1}", 0, 5.0, None)     # passes the scanner, re.compile() refuses it
+    w.start()
+    res_ce = w.run_batch([("note.txt", "foo bar\n")], 10)
+    check(S, "N7 _RegexMatchWorker reads the child's JSON error line as compile_error",
+          res_ce is None and w.last_error == "compile_error" and bool(w.compile_error),
+          (res_ce, w.last_error, w.compile_error))
+    w.abort()
+
+    w2 = real_worker("fo+", 0, 5.0, None)
+    w2.start()
+    p2 = w2.pid()
+    os.kill(p2, 9)
+    time.sleep(0.2)
+    res_dead = w2.run_batch([("note.txt", "foo bar\n")], 10)
+    check(S, "N7 a child that died without answering sets last_error 'worker_error' (not a bare None)",
+          res_dead is None and w2.last_error == "worker_error", (res_dead, w2.last_error))
+    w2.abort()
+
+    class DeadStdinWorker(real_worker):
+        """Child stdin closed before the first batch: run_batch must fail, never report 0 matches."""
+
+        def start(self):
+            proc = real_worker.start(self)
+            if proc is not None:
+                try:
+                    proc.stdin.close()
+                except (OSError, ValueError):
+                    pass
+            return proc
+
+    AG._RegexMatchWorker = DeadStdinWorker
+    try:
+        r_dead = tools["grep_text"].execute({"query": "fo+", "regex": True, "path": "note.txt"}, ctx)
+    finally:
+        AG._RegexMatchWorker = real_worker
+    check(S, "N7 grep_text with a dead worker stdin: ok=False tool_error, never '0 match(es)'",
+          r_dead.ok is False and r_dead.error_code == "tool_error" and "0 match" not in r_dead.output,
+          (r_dead.ok, r_dead.error_code, r_dead.output[:120]))
+
+    class BadCompileWorker(real_worker):
+        """exec_grep_text compiles the query in the parent first, so the child-side compile_error
+        mapping is reached by handing the CHILD a pattern the parent never sees."""
+
+        def start(self):
+            self.pattern = "a{3}b{2,1}"
+            return real_worker.start(self)
+
+    AG._RegexMatchWorker = BadCompileWorker
+    try:
+        r_ce = tools["grep_text"].execute({"query": "fo+", "regex": True, "path": "note.txt"}, ctx)
+    finally:
+        AG._RegexMatchWorker = real_worker
+    check(S, "N7 grep_text maps a worker compile_error to ok=False invalid_regex with the child's text",
+          r_ce.ok is False and r_ce.error_code == "invalid_regex" and "min repeat" in r_ce.output,
+          (r_ce.ok, r_ce.error_code, r_ce.output[:140]))
+
+    # ---------------------------------------------------------------- N2: AgentRuntime.close()
+    if not hasattr(AG.AgentRuntime, "close"):
+        check(S, "N2 AgentRuntime.close() exists (bline-router shutdown_resources calls it)", False,
+              "AgentRuntime has no close()")
+    else:
+        rt = AG.AgentRuntime(AG.AgentConfig(enabled=True,
+                                            workspaces=(AG.WorkspaceEntry("wsN2", "n2-ws", ws),),
+                                            hard_deny=cfg.hard_deny, grep_regex_timeout_s=30.0),
+                             chat_url="http://127.0.0.1:1/chat/completions")
+        n2_ctx = AG._TurnContext("t-n2", "plan", "wsN2")
+        with rt._lock:
+            rt._turns["t-n2"] = n2_ctx
+        n2_tools = {t.name: t for t in rt.tools_for_mode("plan")}
+        seen = []
+        real_start = real_worker.start
+
+        def spy_start(self):
+            real_start(self)
+            seen.append(self.pid())
+
+        outcome = {}
+
+        def run_grep():
+            try:
+                outcome["r"] = n2_tools["grep_text"].execute(
+                    {"query": SLOW_PAT, "regex": True, "path": "bomb.txt"}, n2_ctx)
+            except Exception as exc:
+                outcome["exc"] = repr(exc)
+
+        AG._RegexMatchWorker.start = spy_start
+        try:
+            th = threading.Thread(target=run_grep)
+            th.start()
+            end = time.time() + 5.0
+            while time.time() < end and not seen:
+                time.sleep(0.02)
+            check(S, "N2 a real _RegexMatchWorker child is mid-backtrack when the turn is closed",
+                  pid_alive(seen[0] if seen else None), seen)
+            t0 = time.time()
+            rt.close()
+            dt_close = time.time() - t0
+            end = time.time() + 2.0
+            while time.time() < end and pid_alive(seen[0] if seen else None):
+                time.sleep(0.02)
+            th.join(10)
+            r_n2 = outcome.get("r")
+            check(S, "N2 AgentRuntime.close() stops the turn and kills+reaps the worker (0 orphans)",
+                  bool(seen) and not pid_alive(seen[0]) and dt_close < 2.0 and not th.is_alive()
+                  and r_n2 is not None and r_n2.ok is False,
+                  {"pids": seen, "alive_after": [pid_alive(p) for p in seen], "dt": round(dt_close, 2),
+                   "thread_alive": th.is_alive(),
+                   "result": (r_n2.error_code if r_n2 is not None else outcome.get("exc"))})
+        finally:
+            AG._RegexMatchWorker.start = real_start
+
+    # ---------------------------------------------------------------- N8.1: mcp_config: true
+    mcp_home = os.path.join(work, "n8-bhome")
+    mcp_ws = os.path.join(work, "n8-ws")
+    os.makedirs(mcp_home, mode=0o700, exist_ok=True)
+    os.makedirs(mcp_ws, exist_ok=True)
+    write_cfg(os.path.join(mcp_home, "agent.json"),
+              {"enabled": True, "workspaces": [mcp_ws], "mcp_config": True})
+    mcfg = AG.load_agent_config(os.path.join(mcp_home, "agent.json"), mcp_home, kfile)
+    want_mcp = os.path.join(os.path.abspath(mcp_home), "mcp.json")
+    check(S, "N8.1 mcp_config=true loads as <bline_home>/mcp.json (was silently 'off')",
+          mcfg.mcp_config == want_mcp, (mcfg.mcp_config, want_mcp))
+    r_ctl = subprocess.run([CTL, "agent", "status"], env=dict(os.environ, BLINE_HOME=mcp_home),
+                           capture_output=True, text=True, timeout=20)
+    check(S, "N8.1 `bline-ctl.sh agent status` prints mcp_config=set for mcp_config=true",
+          r_ctl.returncode == 0 and "mcp_config=set" in r_ctl.stdout,
+          (r_ctl.returncode, r_ctl.stdout[-300:], r_ctl.stderr[-200:]))
+    write_cfg(os.path.join(mcp_home, "agent.json"),
+              {"enabled": True, "workspaces": [mcp_ws], "mcp_config": os.path.join(mcp_home, "sub", "mcp.json")})
+    scfg = AG.load_agent_config(os.path.join(mcp_home, "agent.json"), mcp_home, kfile)
+    write_cfg(os.path.join(mcp_home, "agent.json"), {"enabled": True, "workspaces": [mcp_ws], "mcp_config": False})
+    fcfg = AG.load_agent_config(os.path.join(mcp_home, "agent.json"), mcp_home, kfile)
+    write_cfg(os.path.join(mcp_home, "agent.json"), {"enabled": True, "workspaces": [mcp_ws]})
+    acfg = AG.load_agent_config(os.path.join(mcp_home, "agent.json"), mcp_home, kfile)
+    check(S, "N8.1 a string mcp_config still absolutises; false and absent are still off",
+          scfg.mcp_config == os.path.join(mcp_home, "sub", "mcp.json")
+          and fcfg.mcp_config is None and acfg.mcp_config is None,
+          (scfg.mcp_config, fcfg.mcp_config, acfg.mcp_config))
+
+    # ---------------------------------------------------------------- N8.2a: Plan-mode categories
+    rt2 = AG.AgentRuntime(AG.AgentConfig(enabled=True,
+                                         workspaces=(AG.WorkspaceEntry("wsP", "n2-ws", ws),)),
+                          chat_url="http://127.0.0.1:1/chat/completions")
+    rt2.register_tool(AG.ToolSpec("mcp_lookup", "MCP lookup", {"type": "object", "properties": {}},
+                                  lambda a, c: AG.ToolResult(True, ""), read_only=False,
+                                  requires_approval=True, category="mcp"))
+    plan_p = rt2._build_system_prompt("plan", "n2-ws")
+    ask_p = rt2._build_system_prompt("ask", "n2-ws")
+    check(S, "N8.2a Plan-mode prompt claims no extra category for an Ask-only (read_only=False) tool",
+          "Active extra tool categories" not in plan_p, plan_p[-220:])
+    check(S, "N8.2a Ask-mode prompt still claims the 'mcp' category",
+          "Active extra tool categories: mcp." in ask_p, ask_p[-220:])
+
+
 def main():
     work = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="bline-test-agent-"))
     os.makedirs(work, exist_ok=True)
@@ -1409,7 +1633,7 @@ def main():
 
     t0 = time.time()
     sections = [("jail", sec_jail), ("sec-http", sec_security_http), ("loop", sec_loop),
-                ("cli-ui", sec_cli_and_ui), ("regfix", sec_reg_fixes)]
+                ("cli-ui", sec_cli_and_ui), ("regfix", sec_reg_fixes), ("n2n7n8", sec_n2_n7_n8)]
     try:
         for name, fn in sections:
             print("=== section %s ===" % name)

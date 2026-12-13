@@ -1081,7 +1081,8 @@ def make_handler(pool, key, args, tracker=None):
 
     def shutdown_resources():
         """Tear down everything this handler started, so a SIGTERM (bline-ctl.sh stop) leaves no orphan behind:
-        the MCP stdio children (agent_web.close), a running benchmark (BenchRunner.stop, then its whole process
+        a running agent turn and its grep worker children (agent.close), the MCP stdio children
+        (agent_web.close), a running benchmark (BenchRunner.stop, then its whole process
         group - the child is started with start_new_session=True, so terminating it alone can leave its own
         children running) and the metrics sampler thread (metrics.stop). Every step has its own try/except: one
         failure never stops the others from being cleaned up. Called from main()'s finally:."""
@@ -1123,6 +1124,10 @@ def make_handler(pool, key, args, tracker=None):
             if pgid is not None:
                 _killpg_quiet(pgid, signal.SIGKILL)
 
+        # N2: the agent's grep worker is a child of THIS process and its turn runs on a daemon handler
+        # thread that never reaches its own finally:, so close() has to run before anything else that
+        # could outlive it (agent_web.close, the benchmark group, the metrics thread).
+        _step("agent.close", agent.close if agent is not None else None)
         _step("agent_web.close", agent_web.close if agent_web is not None else None)
         _step("bench", _stop_bench)
         _step("metrics.stop", metrics.stop if metrics is not None else None)

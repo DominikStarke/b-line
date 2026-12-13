@@ -539,6 +539,114 @@ try:
           and mod.turn_limit_text(1048575) == "1048575 bytes",
           [mod.turn_limit_text(x) for x in (36 * 1024 * 1024, 1024 * 1024, 512 * 1024, 1048575)])
 
+    # --- c649 N2: SIGTERM must not orphan an in-flight grep worker -------------------------------
+    # SLOW_PAT is 16 sequential quantifiers with no nested group, so it PASSES _check_regex_safe, yet
+    # it backtracks for ~5.9 s inside the _RegexMatchWorker child on "a"*16+"!" (measured twice:
+    # 5.90 s / 5.87 s). A real child is therefore alive when SIGTERM lands, and shutdown_resources()
+    # has to kill it: the turn runs on a daemon handler thread that never reaches its own finally:.
+    SLOW_PAT = "a*" * 16 + "b"
+
+    def children_of(pid, only_c=True):
+        """Live child pids of `pid`; only_c keeps just the `-c` children (the grep worker)."""
+        out = []
+        for e in os.listdir("/proc"):
+            if not e.isdigit():
+                continue
+            try:
+                with open("/proc/%s/stat" % e) as f:
+                    ppid = int(f.read().rsplit(") ", 1)[1].split()[1])
+                if ppid != int(pid):
+                    continue
+                if only_c and b"-c" not in open("/proc/%s/cmdline" % e, "rb").read():
+                    continue
+                out.append(int(e))
+            except (OSError, IndexError, ValueError):
+                continue
+        return out
+
+    n2_home = os.path.join(work, "n2-home")
+    n2_ws = os.path.join(work, "n2-ws")
+    os.makedirs(n2_home, mode=0o700, exist_ok=True)
+    os.makedirs(n2_ws, exist_ok=True)
+    with open(os.path.join(n2_ws, "bomb.txt"), "w") as f:
+        f.write("a" * 16 + "!\n")
+    n2_cfg = os.path.join(n2_home, "agent.json")
+    with open(n2_cfg, "w") as f:
+        json.dump({"enabled": True, "workspaces": [n2_ws], "max_rounds": 4,
+                   "approval_timeout_s": 5.0, "grep_regex_timeout_s": 30}, f)
+    os.chmod(n2_cfg, 0o600)
+    n2_port = free_port()
+    n2_backend = spawn([sys.executable, "-I", FAKE, "--port", str(n2_port), "--name", "n2ag",
+                        "--key-file", keyfile, "--script-mode"])
+    wait_port(n2_port)
+    c = http.client.HTTPConnection("127.0.0.1", n2_port, timeout=10)
+    c.request("POST", "/fake/script", body=json.dumps({"turns": [
+        {"tool_calls": [{"id": "n2g1", "name": "grep_text",
+                         "arguments": {"query": SLOW_PAT, "regex": True, "path": "bomb.txt"}}]},
+        {"content": "done"}]}).encode(), headers={"Content-Type": "application/json"})
+    c.getresponse().read(); c.close()
+    n2rp = free_port()
+    n2err = os.path.join(work, "sigterm-n2.err")
+    n2h = open(n2err, "w")     # kept open for the life of the test: the child writes its log here
+    n2p = spawn([sys.executable, "-I", ROUTER, "--listen", "127.0.0.1:%d" % n2rp, "--key-file", keyfile,
+                 "--health-interval", "60", "--health-fails", "2",
+                 "--backend", "http://127.0.0.1:%d" % n2_port, "--bline-home", n2_home,
+                 "--sysfs", "", "--procfs", ""], stderr=n2h)
+    wait_port(n2rp)
+    n2_stop = threading.Event()
+
+    def n2_turn():
+        try:
+            cc = http.client.HTTPConnection("127.0.0.1", n2rp, timeout=60)
+            cc.request("POST", "/ui/api/agent/turn",
+                       body=json.dumps({"model": "qwen4-35b-a3b", "mode": "plan",
+                                        "messages": [{"role": "user", "content": "grep the bomb"}]}).encode(),
+                       headers={"Authorization": "Bearer " + KEY, "Content-Type": "application/json"})
+            rr = cc.getresponse()
+            while not n2_stop.is_set() and rr.fp.readline():
+                pass
+            cc.close()
+        except OSError:
+            pass
+
+    n2_th = threading.Thread(target=n2_turn, daemon=True)
+    n2_th.start()
+    kids = []
+    end = time.time() + 15
+    while time.time() < end and not kids:
+        kids = children_of(n2p.pid)
+        time.sleep(0.05)
+    check("N2: a real _RegexMatchWorker child is running under the router during the turn",
+          bool(kids) and all(pid_running(x) for x in kids), kids)
+    n2_stop.set()
+    n2p.send_signal(signal.SIGTERM)
+    time.sleep(1.5)
+    fast_orphans = [x for x in kids if pid_running(x)]
+    check("N2: 1.5 s after SIGTERM every grep worker child is already dead (not mid-backtrack)",
+          not fast_orphans, {"kids": kids, "still_running": fast_orphans})
+    t0 = time.time()
+    try:
+        rc_n2 = n2p.wait(timeout=20)
+    except subprocess.TimeoutExpired:
+        rc_n2 = "still running after 20 s"
+        n2p.kill()
+        n2p.wait()
+    dt_n2 = time.time() - t0
+    late_orphans = [x for x in kids if pid_running(x)]
+    check("N2: SIGTERM ends the router cleanly (exit 0) with 0 orphaned grep workers",
+          rc_n2 == 0 and not late_orphans, {"rc": rc_n2, "dt": round(dt_n2, 2), "kids": kids,
+                                            "orphans": late_orphans})
+    for x in kids:
+        if pid_running(x):
+            try:
+                os.kill(x, signal.SIGKILL)
+            except OSError:
+                pass
+    n2_th.join(5)
+    n2log = open(n2err).read()
+    check("N2: the clean SIGTERM teardown logs no 'shutdown: agent.close' failure",
+          "shutdown: agent.close" not in n2log, n2log[-300:])
+
     # key file empty -> refuses to start
     open(os.path.join(work, "empty"), "w").write("\n")
     try:
