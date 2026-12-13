@@ -974,6 +974,17 @@ const char *brief_of(std::string_view key) {
        "`max=1,min=1,count=128`  one token 128 times in a row\n"
        "\n"
        "A request's own `repetition_detection` (or `null` = off) wins. Read by the server from its environment (--repetition-detection)."},
+      {"XEN_DEFAULT_THINKING",
+       "What a chat request that does not ask gets (--default-thinking; the flag wins).\n"
+       "\n"
+       "`empty` / `on`  the template's own default: Qwen4 thinks at `high` (the default)\n"
+       "`off`  a request that sends neither `enable_thinking` nor a reasoning effort: as if it sent `enable_thinking: false`, "
+       "the answer comes straight away\n"
+       "`low` / `high` / `xhigh`  a request that sends no reasoning effort thinks at that effort; `XEN_THINKING_BUDGET_TABLE` "
+       "keys on it, and `XEN_EFFORT_RAISE=1` still renders `high` as `xhigh`\n"
+       "\n"
+       "A request's own `enable_thinking`, `chat_template_kwargs.enable_thinking`, `reasoning_effort` or `reasoning.effort` "
+       "wins. Refused at start on any other value. Read by the server from its environment (--default-thinking)."},
       {"XEN_MAX_QUEUE",
        "How many requests may wait for a free slot. One more gets HTTP 429 (busy).\n"
        "\n"
@@ -2394,6 +2405,13 @@ std::vector<Spec> schema() {
     s.allow_empty = true;
     s.choices = {"", "max=1,min=1,count=128"};
     s.names = {{"", "off"}};
+  }
+  {  // read by the server from its environment (--default-thinking), next to the repetition stop
+    auto &s = add("XEN_DEFAULT_THINKING", "Default thinking", smp, Kind::Text);
+    s.diag = true;
+    s.allow_empty = true;
+    s.choices = {"", "off", "low", "high", "xhigh"};
+    s.names = {{"", "on: the template's default (Qwen4: high)"}, {"off", "off unless asked"}};
   }
   {
     auto &s = add("XEN_SAMPLE_THREADS", "Sampler threads", rt, Kind::Int);

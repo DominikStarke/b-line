@@ -1518,18 +1518,7 @@ struct Server::Impl final : core::EventSink {
       text::ChatOptions opt;
       const Value* kw = r.get_object("chat_template_kwargs");
       Value alias_effort;  // shared with the offline token tool (server/chat_request.hpp)
-      const Value* et = chat_reasoning_options(r, kw, opt, alias_effort);
-      {  // --default-thinking: what a request that does not ask gets (off, or an effort); its own field wins
-        static const Value kOff = Value::boolean(false), kOn = Value::boolean(true);
-        static const Value kLow = Value::string("low"), kHigh = Value::string("high"), kXhigh = Value::string("xhigh");
-        const std::string& dt = cfg.default_thinking;
-        if (dt == "off") {
-          if (!et) et = &kOff;
-        } else if ((dt == "low" || dt == "high" || dt == "xhigh") && (!opt.reasoning_effort || opt.reasoning_effort->is_null())) {
-          opt.reasoning_effort = dt == "low" ? &kLow : dt == "high" ? &kHigh : &kXhigh;
-          if (!et) et = &kOn;
-        }
-      }
+      const Value* et = chat_reasoning_options(r, kw, opt, alias_effort, cfg.default_thinking);  // + --default-thinking
       opt.enable_thinking = text::flag_of(et);
       opt.preserve_thinking = text::flag_of(kw ? kw->get("preserve_thinking") : nullptr);
       opt.kwargs = kw;
