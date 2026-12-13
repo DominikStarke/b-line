@@ -150,6 +150,26 @@ class StepModelAdapter final : public core::StepModel {
   // simulation on recorded sampled traffic, at 8 step graphs per stream count (recorded at warm-up:
   // conf_graph_layouts). Their verify takes one drafter pass, as n x 4.
   static constexpr int kConfDepth = 3, kConfWide = kConfDepth + 1, kConfNarrow = 2;
+  static_assert(core::conf::kWideDrafts == kConfDepth, "the wide layouts draft the same block as the 7-8 stream ones");
+  // Opt-in (XEN_CONF_ROWS_WIDE=1, with --conf-rows): the same at 9-16 streams on the 32-row step (--step-rows 32), where
+  // a step's rows are 32 and every stream would check one draft (draft_depth(n) < kConfDepth). The drafter drafts
+  // kConfDepth for every stream (conf_draft_depth: the engine uses it in place of the adaptive depth) and the step's
+  // 32 rows go to the drafts most likely accepted: conf::wide_layouts (k streams 3 or 4 rows, the rest 1 or 2, and
+  // today's n x 2). extra_ms: the drafter's second pass these steps run (a pass holds 32 rows: 16 x 4 block rows need two,
+  // today's 16 x 2 one), added to conf_update_ms of every layout (the replay simulation used +0.5 ms). Off: nothing changes.
+  void set_conf_wide(bool on, double extra_ms = kConfWideExtraMs) {
+    conf_wide_ = on;
+    conf_extra_ms_ = extra_ms;
+  }
+  bool conf_wide() const { return conf_wide_; }
+  static constexpr int kConfWideFrom = core::conf::kWideFrom, kConfWideTo = core::conf::kWideTo;
+  static constexpr double kConfWideExtraMs = 0.5;
+  // Whether the wide layouts take the step of n streams: the opt-in, DFlash alone, the 32-row budget, 9-16 streams,
+  // today's draft depth below kConfDepth, the user's depth cap and the segment limit allow a 4-row block.
+  bool conf_wide_applies(int n) const {
+    return core::conf::wide_applies(conf_wide_, m_.has_dflash() && !m_.mtp_drafts(n), n, step_rows_at(n), draft_depth(n), depth_, seg_rows_max());
+  }
+  int conf_draft_depth(int n) const override { return conf_wide_applies(n) ? kConfDepth : 0; }
   std::vector<core::StepModel::RowClasses> conf_layouts(int n) const override;
   bool conf_replays(std::span<const int> slots, std::span<const int> rows) const override { return m_.verify_replays(slots, rows); }
   // The update (verify + the drafter's pass) by rows, least squares over probe seqs' two-class layouts with the
@@ -160,6 +180,8 @@ class StepModelAdapter final : public core::StepModel {
   // Every (rows, segment word) conf_layouts gives at 1..slots streams, for the warm-up to record (Model::record_layout_graphs).
   std::vector<std::pair<int, int>> conf_graph_layouts() const;
   int layout_depth(int n) const override { return m_.mtp_drafts(std::max(1, n)) ? 1 : draft_depth(1); }
+  bool conf_wide_ = false;
+  double conf_extra_ms_ = kConfWideExtraMs;
   // Past 8 rows (the 16-row shape) the verify is the 8-row fit at 8 rows + kShape16Ms + kRow16Ms per further row.
   double spec_cost_rows(int n, int rows, bool drafting) const override {
     if ((!m_.has_dflash() && !m_.has_drafter()) || n < 1 || rows < n) return 0;
