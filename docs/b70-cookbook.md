@@ -155,6 +155,18 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision cb9d9b21871526620506c9a6fb
 
 The drafter's page lists Apache-2.0 (checked 8 Dec 2026; none on 4 Dec); read [drafting.md](drafting.md) before you share it.
 
+**Optional, for agent and tool work (B-Line rc9 or later):** our retrain of RadixArk's drafter,
+[nxtlvltech/DBlaze-FT-Qwen4-35B-A3B](https://huggingface.co/nxtlvltech/DBlaze-FT-Qwen4-35B-A3B) (Apache-2.0; same size,
+same `config.json`; faster on agent conversations and tool calls, flat on chat, code and maths; results and credits in
+[drafting.md](drafting.md#dblaze-ft-a-drafter-tuned-for-agent-and-tool-work-optional)):
+
+```bash
+hf download nxtlvltech/DBlaze-FT-Qwen4-35B-A3B --revision e51eddfdceab82247fa024e14487ce8f47d159cf \
+  --local-dir ~/models-src/DBlaze-FT-Qwen4-35B-A3B
+(cd ~/models-src/DBlaze-FT-Qwen4-35B-A3B && sha256sum -c SHA256SUMS)
+# then use DRAFTER=~/models-src/DBlaze-FT-Qwen4-35B-A3B in step 6 (--drafter-feat-tap 1 is required; serve-1card.sh and serve-2card.sh pass it in B-Line rc9 or later)
+```
+
 For answer quality (reasoning effort `xhigh`, thinking budget), see [qwen4-best-answers.md](qwen4-best-answers.md).
 
 ### 5. Bake the 4-bit model (CPU only)
@@ -516,6 +528,34 @@ repository. In this image, "16 users at once" counts every row the same way: tot
 70 (2 cards) and 48 (1 card) for the B70s. The tables above give the decode speed each stream sees while it streams:
 80 and 56. Both come from the same runs (1,122 / 16 and 773 / 16 for the image).
 
+### Drafter comparison: RadixArk vs DBlaze-FT (our own measurement)
+
+Not a community result. 2 x Arc Pro B70, B-Line rc8 plus the Tier-2 reload fix (in B-Line rc9), ThinkingCap
+(BottleCap AI) int4, same cards, run order RadixArk, DBlaze-FT, an earlier version of it, RadixArk again (works on
+B-Line rc9 or later). Method: one server per drafter, same flags (`--drafter-feat-tap 1`), the same recorded requests
+replayed, decode tok/s from the server's own per-request log, reply text compared with RadixArk's. All 112 greedy and
+fixed-seed replies were identical byte for byte. RadixArk's figure is the mean of its two runs, which differed by up to
+2 %, so changes under about 2 % are noise.
+
+| One user, decode tok/s | RadixArk | DBlaze-FT | Change |
+|---|---:|---:|---:|
+| agent conversations with tools (thinking on) | 314.5 | 360.7 | +14.7 % |
+| - of which tool-calling conversations | 335 | 392 | +17.0 % |
+| - of which customer-service agent conversations | 310 | 354 | +14.2 % |
+| short replies, thinking off, greedy | 576.6 | 611.9 | +6.1 % |
+| mixed prompts, thinking on, greedy | 426.1 | 442.7 | +3.9 % |
+| code and maths, thinking off, greedy | 501.2 | 508.1 | +1.4 % |
+| chat / code / maths / prose, thinking on | 435 / 370 / 472 / 267 | 437 / 367 / 474 / 267 | -0.2 % overall (flat) |
+| `xenithium-bench`, T 1.0, thinking on / thinking off | 180.6 / 426.2 | 180.3 / 429.9 | -0.2 % / +0.9 % (flat) |
+
+Re-measured on B-Line rc9 (`a7e4885`) with the method of the speed charts above (mostly thinking-off chat, code, maths
+and stories), on 2 cards and 1 card: 1-user and T 0.6 rows read -0.9 % to +3.3 % against RadixArk's, within noise. A
+2-card, 16-user benchmark row first read -3.3 % while another test shared the CPU cores; alone it reads 1,075 tok/s with
+DBlaze-FT and 1,078 with RadixArk's (-0.25 %, 113.8 vs 113.4 tok/s per user, +0.3 %). On stock Qwen4 and Swift (2 cards)
+agent work gains +11.3 % and +8.2 % (Swift 16 users together: 1,051 vs 1,048 tok/s, +0.3 %). Other engines load it as-is
+but need the same feature tap for this speed-up. Full tables and credits:
+[drafting.md](drafting.md#dblaze-ft-a-drafter-tuned-for-agent-and-tool-work-optional).
+
 ### Community results
 
 A tester's own numbers, from nxtlvlyt/b-line issue #12 (shared with their OK; their setup in their words):
@@ -728,16 +768,24 @@ Quality and stability:
 
 ## Credit and licence
 
-Xenithium is Niluthon's engine (Apache-2.0); this is our Qwen4 port and patches on it. DFlash2 drafter by RadixArk.
-Qwen4 by Qwen.
+B-Line is our modified fork of Niluthon's Xenithium (Apache-2.0). DFlash2 drafter by RadixArk (Apache-2.0); the optional
+DBlaze-FT drafter is our retrain of it (Apache-2.0) on Qwen4 models' answers to NVIDIA's public prompts
+(Nemotron-Agentic-v1 and Nemotron-Post-Training-Dataset-v2, CC BY 4.0). ThinkingCap by BottleCap AI (Apache-2.0). Qwen4
+by Alibaba Cloud's Qwen team (Apache-2.0).
 
 - **Engine:** Apache-2.0, Copyright 2026 Niluthon. The port's `NOTICE` keeps Niluthon's notices and states what we
   changed; `CHANGES.md` lists the changes.
-- **Qwen4-35B-A3B:** by Qwen, Apache-2.0 (its model card). The 4-bit bake is a modified copy: if you share it, keep the
+- **Qwen4-35B-A3B:** by Alibaba Cloud's Qwen team, Apache-2.0 (its model card). The 4-bit bake is a modified copy: if you share it, keep the
   model's `LICENSE` (the bake copies it) and say that it was quantized.
 - **Qwen4-35B-A3B-Dflash2:** by RadixArk, <https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2>. Its repository
   lists Apache-2.0 on its model page as of 8 Dec 2026 (it published none on 4 Dec). We do not re-host its weights or
   config; the cookbook gives the download with a pinned revision. Keep its licence with any copy you share. Details: [drafting.md](drafting.md).
+- **DBlaze-FT-Qwen4-35B-A3B (optional):** our retrain of RadixArk's DFlash2 drafter (Apache-2.0),
+  <https://huggingface.co/nxtlvltech/DBlaze-FT-Qwen4-35B-A3B>. Prompts from NVIDIA's Nemotron-Agentic-v1 and
+  Nemotron-Post-Training-Dataset-v2 (CC BY 4.0); target ThinkingCap by BottleCap AI (Apache-2.0) and Qwen4-35B-A3B by
+  Alibaba Cloud's Qwen team (Apache-2.0); trained with SpecForge (sgl-project, MIT). Apache-2.0 `LICENSE` and `NOTICE`
+  are on the Hugging Face page; none of the upstream authors has reviewed or endorsed it. Weights are on Hugging Face,
+  not in this repository. Details: [drafting.md](drafting.md#dblaze-ft-a-drafter-tuned-for-agent-and-tool-work-optional).
 - **DDTree** (the draft-tree idea): Liran Ringel and Yaniv Romano, arXiv:2604.12989; the engine's own implementation,
   credited in `NOTICE`.
 - **This cookbook, `scripts/b70/` and `proof/`:** Apache-2.0, Copyright 2026 nxtlvltech (the repository's `LICENSE`).

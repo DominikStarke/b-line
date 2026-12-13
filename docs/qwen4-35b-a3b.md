@@ -93,7 +93,8 @@ drafters and vision off, 16 slots on an explicit 1,048,576-token KV pool.
 | `XEN_KV` | preset `int8-v4` | `bf16` / `int8` / `int8-v4` all work |
 | `XEN_VISION` | preset 0 | 1 loads the 333-tensor vision tower |
 | `XEN_QWEN38_MROPE` | on for Qwen4 | M-RoPE positions for image rows; 0 = off |
-| `XEN_MTP` / `XEN_DRAFTER_MODEL` | preset empty | drafters off by default |
+| `XEN_MTP` / `XEN_DRAFTER_MODEL` | preset empty | drafters off by default; `serve-1card.sh` and `serve-2card.sh`'s `DRAFTER=` sets `XEN_DRAFTER_MODEL` |
+| `DRAFTER=<DBlaze-FT folder>` | RadixArk's folder | optional agent-tuned drafter ([nxtlvltech/DBlaze-FT-Qwen4-35B-A3B](https://huggingface.co/nxtlvltech/DBlaze-FT-Qwen4-35B-A3B), Apache-2.0) on B-Line rc9 or later; needs `--drafter-feat-tap 1` (`serve-1card.sh`, `serve-2card.sh` and `serve-smallcard.sh` pass it): [drafting.md](drafting.md#dblaze-ft-a-drafter-tuned-for-agent-and-tool-work-optional) |
 | `--effort-raise` / `XEN_EFFORT_RAISE` | 0 | `high` and an unset effort render as `xhigh` |
 | `xenithium-bake assemble --act-bits 16 --natives optional` | 8 / required | the RTN flow |
 

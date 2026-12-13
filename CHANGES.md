@@ -18,6 +18,30 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
+## Docs only (Dec 2026, Eastern): the optional DBlaze-FT drafter
+
+No engine, script or preset change; works on **B-Line rc9 or later** (no new tag needed). B-Line is our modified fork of
+Niluthon's Xenithium (Apache-2.0). Docs for DBlaze-FT-Qwen4-35B-A3B (Apache-2.0), our retrain of RadixArk's DFlash2
+drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`, Apache-2.0) on Qwen4 models' answers to NVIDIA's public prompts
+(`nvidia/Nemotron-Agentic-v1`, `nvidia/Nemotron-Post-Training-Dataset-v2`; CC BY 4.0 on every trained row; target
+`Qwen4-35B-A3B` by Alibaba Cloud's Qwen team and `ThinkingCap-Qwen4-35B-A3B` by BottleCap AI; trained with SpecForge,
+MIT). Weights are on Hugging Face ([nxtlvltech/DBlaze-FT-Qwen4-35B-A3B](https://huggingface.co/nxtlvltech/DBlaze-FT-Qwen4-35B-A3B),
+revision `e51eddfdceab82247fa024e14487ce8f47d159cf`), none here. Drop-in drafter folder (`DRAFTER=<folder>` for
+`serve-1card.sh` and `serve-2card.sh`, `XEN_DRAFTER_MODEL=<folder>` for `serve-smallcard.sh` or `start-server.sh`, with
+`--drafter-feat-tap 1`, which all three serve scripts pass in B-Line rc9 or later); RadixArk's drafter stays the
+default. On 2 x Arc Pro B70 with ThinkingCap int4 (rc8 plus the Tier-2 reload fix, which is in rc9), one user: agent
+conversations 314.5 to 360.7 tok/s (+14.7 %), tool calls 335 to 392 (+17.0 %), customer-service agent 310 to 354
+(+14.2 %), short thinking-off replies 576.6 to 611.9 (+6.1 %), mixed thinking-on 426.1 to 442.7 (+3.9 %), thinking-off
+code and maths 501.2 to 508.1 (+1.4 %); chat, code, maths and prose with thinking on (333.2 to 332.6, -0.2 %) and the
+temperature-1.0 bench (180.6 to 180.3, -0.2 %; thinking off 426.2 to 429.9, +0.9 %) flat; on stock Qwen4 and Swift,
+agent work +11.3 % and +8.2 % (Swift 16 users 1,051 vs 1,048 tok/s, +0.3 %). Re-measured on B-Line rc9 (`a7e4885`) with
+the speed charts' method (1 and 2 cards, mostly thinking-off chat, code, maths and stories): 1-user and T 0.6 rows
+-0.9 % to +3.3 %, within noise (a 2-card 16-user benchmark row read -3.3 % under CPU contention; alone, 1,075 vs 1,078
+tok/s, -0.25 %, and 113.8 vs 113.4 tok/s per user, +0.3 %). All replies identical byte for byte. Other engines load it
+as-is but need the same feature tap for this speed-up (not measured there). Pages: `README.md`, `docs/drafting.md` (new
+section with the tables), `docs/qwen4-35b-a3b.md`, `docs/b70-cookbook.md` (step 4, comparison table, credits),
+`CHANGES.md`.
+
 ## rc9 (Dec 2026, Eastern, unreleased): Tier-2 reload fix (a session could be restored from another one's saved state), spill index across restarts, media input fixes
 
 With KV spill off and no image or video input, rc9 gives the same answers as rc8. With spill on, a reload from disk now
