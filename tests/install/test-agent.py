@@ -1621,6 +1621,68 @@ def sec_n2_n7_n8(work):
         finally:
             AG._RegexMatchWorker.start = real_start
 
+    # ---------------------------------------------------------------- c649 lead-audit: N7 abort race in run_batch()
+    # (a) abort() between the stdin write and the next poll: _poll() reports "eof" (self.proc was
+    #     cleared under the lock), and run_batch() must return None with last_error "stopped" --
+    #     never fall through to os.read() on a pipe abort() has already closed.
+    w4 = real_worker("fo+", 0, 5.0, None)
+    w4.start()
+    _real_poll4 = w4._poll
+
+    def _abort_race_poll():
+        state = _real_poll4()
+        if state in ("ready", "wait"):
+            w4.abort()            # clears w4.proc, kills the child, closes its pipes
+            return "eof"          # what _poll() returns once self.proc is None
+        return state
+
+    w4._poll = _abort_race_poll
+    raced = {}
+    try:
+        raced["r"] = w4.run_batch([("note.txt", "foo bar\n")], 10)
+    except Exception as exc:
+        raced["exc"] = repr(exc)  # pre-fix code: ValueError: I/O operation on closed file
+    w4._poll = _real_poll4
+    check(S, "c649 N7 abort race (eof): run_batch returns None, last_error 'stopped', no exception",
+          "exc" not in raced and raced.get("r") is None and w4.last_error == "stopped",
+          (raced, w4.last_error))
+
+    # (b) abort() after _poll() says "ready" but before the read: proc.stdout.fileno()/os.read()
+    #     raise ValueError on the closed pipe; run_batch() must swallow it as "stopped".
+    w5 = real_worker("fo+", 0, 5.0, None)
+    w5.start()
+    _real_poll5 = w5._poll
+
+    def _close_at_read_poll():
+        state = _real_poll5()
+        if state == "ready":
+            w5.abort()            # closes proc.stdout right before run_batch()'s os.read()
+            return "ready"
+        return state
+
+    w5._poll = _close_at_read_poll
+    raced2 = {}
+    try:
+        raced2["r"] = w5.run_batch([("note.txt", "foo bar\n")], 10)
+    except Exception as exc:
+        raced2["exc"] = repr(exc)
+    w5._poll = _real_poll5
+    check(S, "c649 N7 abort race (pipe closed at read): no ValueError, None, last_error 'stopped'",
+          "exc" not in raced2 and raced2.get("r") is None and w5.last_error == "stopped",
+          (raced2, w5.last_error))
+
+    # (c) AgentRuntime._closed: after close(), a late run_turn() gets 503 and never registers a turn.
+    rt3 = AG.AgentRuntime(AG.AgentConfig(enabled=True,
+                                         workspaces=(AG.WorkspaceEntry("wsClosed", "n2-ws", ws),),
+                                         hard_deny=cfg.hard_deny),
+                          chat_url="http://127.0.0.1:1/chat/completions")
+    rt3.close()
+    code3, err3 = rt3.run_turn({"mode": "plan", "messages": [{"role": "user", "content": "hello"}]},
+                               lambda b: None)
+    check(S, "c649 run_turn after close() returns 503 service_unavailable, active_turn_count stays 0",
+          code3 == 503 and isinstance(err3, dict) and err3.get("error", {}).get("code") == 503
+          and rt3.active_turn_count() == 0, (code3, err3, rt3.active_turn_count()))
+
     # ---------------------------------------------------------------- N8.1: mcp_config: true
     mcp_home = os.path.join(work, "n8-bhome")
     mcp_ws = os.path.join(work, "n8-ws")

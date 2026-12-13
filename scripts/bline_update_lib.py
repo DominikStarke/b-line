@@ -5,7 +5,7 @@
 # bline_update_lib.py - the transactional update engine behind "scripts/bline-ctl.sh update"
 # (docs/install.md, "Updating B-Line"). Imported by scripts/bline-update.py; standard library only.
 # The API key is read from the key file into memory only and never printed, logged or snapshotted.
-import collections, fcntl, fnmatch, hashlib, json, os, re, shutil, subprocess, sys, tarfile, time, urllib.error, urllib.request
+import collections, fcntl, fnmatch, hashlib, http.client, json, os, re, shutil, subprocess, sys, tarfile, time, urllib.error, urllib.request
 
 EXIT_OK, EXIT_FAILED, EXIT_PREFLIGHT, EXIT_UNHEALTHY, EXIT_ROLLBACK_ERROR = 0, 1, 2, 3, 4
 GIB = 1024 ** 3
@@ -487,23 +487,53 @@ def rollback(snap, bline_home, health_timeout=60, restart=None):
     return res
 
 
+def _url_host(host):
+    """An IPv6 host needs [brackets] inside a URL, or "http://::1:8123/health" is not a parseable URL."""
+    host = host or ""
+    return "[%s]" % host if (":" in host and not host.startswith("[")) else host
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse every 3xx instead of following it: a redirect target is never this B-Line, and following one
+    would carry the Authorization header to whatever server the redirect names."""
+
+    def _refuse(self, req, fp, code, msg, headers):
+        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+
+    http_error_301 = http_error_302 = http_error_303 = http_error_307 = http_error_308 = _refuse
+
+
+# No proxy (HTTP_PROXY/http_proxy/HTTPS_PROXY/https_proxy are ignored) and no redirects: the smoke
+# test's Bearer key must never reach a proxy or a redirect target (same pattern as bline-doctor.py).
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+
+
 def _health_ok(host, port, timeout=3):
     try:
-        with urllib.request.urlopen("http://%s:%s/health" % (host, port), timeout=timeout) as r:
+        with _NO_PROXY_OPENER.open("http://%s:%s/health" % (_url_host(host), port), timeout=timeout) as r:
             return r.status == 200
-    except (OSError, urllib.error.URLError):
+    except (OSError, urllib.error.URLError, http.client.HTTPException):
         return False
 
 
 # ---- part 3: engine staging, swap, smoke test, prune, the cmd_update orchestrator ---------------------------------
 def _http(method, url, headers=None, body=None, timeout=30):
-    """(status, body-bytes); an HTTP error status is returned as its code, a connection failure raises OSError."""
+    """(status, body-bytes); an HTTP error status is returned as its code, a connection failure raises OSError.
+    Goes through _NO_PROXY_OPENER: HTTP_PROXY is ignored and a 3xx is reported, never followed."""
     req = urllib.request.Request(url, data=body, method=method, headers=headers or {"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _NO_PROXY_OPENER.open(req, timeout=timeout) as r:
             return r.status, r.read()
     except urllib.error.HTTPError as e:
-        return e.code, e.read()
+        try:
+            err_body = e.read()
+        except (OSError, http.client.HTTPException):
+            err_body = b""
+        try:
+            e.close()
+        except Exception:
+            pass
+        return e.code, err_body
 
 
 LAYOUT_ENV_MAP = (
@@ -684,7 +714,7 @@ def run_smoke_test(lay, bline_home, timeout_s=None):
     router = lay.get("router_port")
     ui_front = lay.get("ui_port") if (not router and lay.get("ui_port") and lay.get("ui_port") == lay.get("port")) else None
     front_port = router or ui_front
-    base = "http://%s:%s" % (front if front_port else copy_host, front_port or copies[0][2])
+    base = "http://%s:%s" % (_url_host(front if front_port else copy_host), front_port or copies[0][2])
     targets = [(copy_host, c[2]) for c in copies] + ([(front, front_port)] if front_port else [])
     pending, deadline = list(targets), time.time() + timeout_s
     while pending and time.time() < deadline:
@@ -721,7 +751,7 @@ def run_smoke_test(lay, bline_home, timeout_s=None):
             raise UpdateError("a request without the key got HTTP %s (expected 401)" % code, EXIT_FAILED)
     except UpdateError:
         raise
-    except (OSError, ValueError, KeyError, IndexError) as e:
+    except (OSError, http.client.HTTPException, ValueError, KeyError, IndexError) as e:
         raise UpdateError("the smoke test could not complete: %s" % e, EXIT_FAILED)
     emit("ok", "smoke test: the model answered (%d chars); no key -> refused (401)" % len(str(answer)))
 

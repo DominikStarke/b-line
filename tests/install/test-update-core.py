@@ -498,6 +498,104 @@ check("prune_backups: covers settings-* too (newest kept)",
       "settings-20260101T000002A" in os.listdir(bdir) and "settings-20260101T000003A" in os.listdir(bdir)
       and "settings-20260101T000001A" not in os.listdir(bdir))
 
+# N1 sibling: the smoke-test HTTP helpers must ignore HTTP_PROXY/http_proxy and never follow a 3xx,
+# so the Bearer key can never reach a proxy or a redirect target; IPv6 hosts are bracketed in URLs.
+import http.client, http.server, threading, urllib.request
+
+_trap_hits = []        # every request the trap "proxy" sees (path, lowercased header names)
+_target_hits = []      # every request the 302 redirect target sees
+
+
+class _TrapProxyHandler(http.server.BaseHTTPRequestHandler):
+    def _record(self):
+        _trap_hits.append((self.path, {k.lower() for k in self.headers}))
+        self.send_response(502)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    do_GET = do_CONNECT = _record
+
+    def log_message(self, *a):
+        pass
+
+
+class _RedirectTargetHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        _target_hits.append((self.path, {k.lower() for k in self.headers}))
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"ok")
+
+    def log_message(self, *a):
+        pass
+
+
+_redir_port = [0]
+
+
+class _RedirectorHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(302)
+        self.send_header("Location", "http://127.0.0.1:%d/steal" % _redir_port[0])
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *a):
+        pass
+
+
+_trap_srv = http.server.HTTPServer(("127.0.0.1", 0), _TrapProxyHandler)
+_target_srv = http.server.HTTPServer(("127.0.0.1", 0), _RedirectTargetHandler)
+_redir_port[0] = _target_srv.server_address[1]
+_redir_srv = http.server.HTTPServer(("127.0.0.1", 0), _RedirectorHandler)
+_srv_threads = [threading.Thread(target=s.serve_forever, daemon=True)
+                for s in (_trap_srv, _target_srv, _redir_srv)]
+for _t in _srv_threads:
+    _t.start()
+_PROXY_KEYS = ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY",
+               "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY")
+_saved_proxy_env = {k: os.environ.get(k) for k in _PROXY_KEYS}
+try:
+    for _k in ("http_proxy", "HTTP_PROXY"):
+        os.environ[_k] = "http://127.0.0.1:%d" % _trap_srv.server_address[1]
+    for _k in ("no_proxy", "NO_PROXY"):
+        os.environ.pop(_k, None)
+    # Drop any global opener a sibling test may have installed: urllib.request caches the opener it
+    # builds, so a no-proxy global would hide the env proxies and let bare urlopen() slip past the trap.
+    urllib.request.install_opener(None)
+    try:
+        LIB._http("GET", "http://127.0.0.1:1/v1/models",
+                  headers={"Authorization": "Bearer update-secret-probe"}, timeout=2)
+        _proxied = False
+    except (OSError, http.client.HTTPException):
+        _proxied = True                      # refused :1 directly == the proxy was NOT used
+    check("N1: _http ignores HTTP_PROXY (connect to :1 fails, trap proxy sees 0 requests)",
+          _proxied and len(_trap_hits) == 0)
+    check("N1: trap proxy saw 0 Authorization headers",
+          not any("authorization" in hs for _, hs in _trap_hits))
+    check("N1: _health_ok ignores HTTP_PROXY (False, trap proxy still sees 0 requests)",
+          LIB._health_ok("127.0.0.1", 1, timeout=2) is False and len(_trap_hits) == 0)
+    _code302, _ = LIB._http("GET", "http://127.0.0.1:%d/v1/models" % _redir_srv.server_address[1],
+                            headers={"Authorization": "Bearer update-secret-probe"}, timeout=2)
+    check("N1: _http reports the 302 itself instead of following it", _code302 == 302)
+finally:
+    for _k, _v in _saved_proxy_env.items():
+        if _v is None:
+            os.environ.pop(_k, None)
+        else:
+            os.environ[_k] = _v
+    urllib.request.install_opener(None)
+    for _s in (_trap_srv, _target_srv, _redir_srv):
+        _s.shutdown()
+        _s.server_close()
+    for _t in _srv_threads:
+        _t.join(5)
+check("N1: the 302 redirect target saw 0 requests (0 Authorization headers)", len(_target_hits) == 0)
+check("N1: _url_host brackets a bare IPv6 host and leaves IPv4 alone",
+      LIB._url_host("::1") == "[::1]" and LIB._url_host("127.0.0.1") == "127.0.0.1"
+      and LIB._url_host("[::1]") == "[::1]")
+
 # cmd_update: failures that are not UpdateError must still roll back; exit codes 3 and 4; non-TTY refusal
 import io as _io2, subprocess as _sp
 print("== section 4: cmd_update rollback gap, exit codes 3/4, non-TTY refusal")

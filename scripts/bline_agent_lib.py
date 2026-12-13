@@ -1173,62 +1173,6 @@ _CLS_DISJOINT = frozenset({
 })
 
 
-def _char_kind(ch):
-    """'d' digit | 'w' word | 's' space | 'other' -- one character's shorthand-class membership."""
-    if ch.isdigit():
-        return "d"
-    if ch.isalnum() or ch == "_":
-        return "w"
-    if ch.isspace():
-        return "s"
-    return "other"
-
-
-def _char_class_code(body):
-    """w / W / d / D / s / S when a `[...]` body is exactly that shorthand class, else 'x'.
-
-    'x' means "a set this scanner cannot name": it is then treated as overlapping everything, so an
-    unnameable class is never the reason a dangerous alternation slips through.
-    """
-    negated = body.startswith("^")
-    body = body[1:] if negated else body
-    kinds = set()
-    i = 0
-    n = len(body)
-    while i < n:
-        ch = body[i]
-        if ch == "\\":
-            i += 1
-            if i >= n:
-                kinds.add("other")
-                break
-            esc = body[i]
-            if esc in "dDwWsS":
-                kinds.add({"d": "d", "D": "W", "w": "w", "W": "W", "s": "s", "S": "S"}[esc])
-            elif esc == "b":
-                kinds.add("other")             # \b inside [...] is a backspace, not a word boundary
-            else:
-                kinds.add(_char_kind(_ESC_CHAR.get(esc, esc)))
-            i += 1
-            continue
-        if i + 2 < n and body[i + 1] == "-" and body[i + 2] != "]":
-            lo, hi = ord(ch), ord(body[i + 2])
-            if lo > hi:
-                lo, hi = hi, lo
-            span = {_char_kind(chr(v)) for v in range(lo, min(hi, lo + 4096) + 1)}
-            kinds.update(span if len(span) == 1 else {"other"})
-            i += 3
-            continue
-        kinds.add(_char_kind(ch))
-        i += 1
-    if len(kinds) != 1:
-        return "x"
-    code = {"d": "d", "w": "w", "s": "s"}.get(next(iter(kinds)), "x")
-    if code == "x":
-        return "x"
-    return code.upper() if negated else code
-
-
 def _cls_matches(code, ch):
     """True when character `ch` can be the first character of a ("cls", code) branch prefix."""
     if code == "w":
@@ -1295,8 +1239,8 @@ def _check_regex_safe(pattern):
     `(foo[0-9]|bar[0-9])+`), escaped literals (`r"\\1"`, `(\\.|,)+`) and shorthand classes used as
     a branch prefix (`(?:\\w|-)+`).
     A `[...]` class as the FIRST atom of a branch records ("any", None), never a named class:
-    a negated subset like `([^a-z]|A)+` or `([^0-5]|9)+` overlaps a literal branch even though
-    `_char_class_code` cannot prove it. A branch's leading literal run also stops growing after
+    a negated subset like `([^a-z]|A)+` or `([^0-5]|9)+` overlaps a literal branch and no named
+    class code can prove disjointness. A branch's leading literal run also stops growing after
     any non-literal atom (`.`, a class, a group, an anchor or a quantifier), so `(abc|a.c)+` is
     caught, while escaped literals keep growing the run and `(a\\.|a,)+` stays accepted.
     The whole opener is stepped past (`(?:`/`(?=`/`(?!` -> 1 char, `(?<=`/`(?<!` -> 2 chars) so the
@@ -1613,6 +1557,16 @@ class _RegexMatchWorker:
             state = self._poll()
             if state == "timeout" or state == "stopped":
                 return None
+            if state == "eof":
+                # N7 race: abort()/finish() on another thread cleared self.proc between the stdin
+                # write and this poll. Report the stop here; never fall through to os.read() on a
+                # pipe that abort() has already closed.
+                with self._lock:
+                    aborted = self._aborted
+                if self.last_error is None:
+                    self.last_error = "stopped" if (aborted or (self.stop_event is not None
+                                  and self.stop_event.is_set())) else "eof"
+                return None
             if state == "wait":
                 with self._lock:
                     proc = self.proc
@@ -1637,11 +1591,17 @@ class _RegexMatchWorker:
             chunk = b""
             try:
                 chunk = os.read(proc.stdout.fileno(), 65536)
-            except OSError:
+            except (OSError, ValueError):
+                # N7: a concurrent abort() closes the pipe; fileno()/os.read() then raise
+                # ValueError("I/O operation on closed file"), which must not escape run_batch().
                 chunk = b""
             if not chunk:
                 self._eof_seen = True
-                self.last_error = "eof"
+                with self._lock:
+                    aborted = self._aborted
+                if self.last_error is None or self.last_error == "eof":
+                    self.last_error = "stopped" if (aborted or (self.stop_event is not None
+                                  and self.stop_event.is_set())) else "eof"
                 return None
             self._buf += chunk
             if b"\n" in self._buf:
@@ -2422,6 +2382,7 @@ class AgentRuntime:
             self.register_tool(spec)
         self._turns = {}       # turn_id -> _TurnContext
         self._approvals = {}   # approval_id -> _ApprovalTicket
+        self._closed = False   # N2: set by close(); run_turn() refuses new turns with 503 afterwards
 
     def register_tool(self, spec):
         """Register an additional ToolSpec (Task 4 plug-in hook for web/skills/MCP)."""
@@ -2529,6 +2490,7 @@ class AgentRuntime:
         own finally: without this, the _RegexMatchWorker child is orphaned and burns 100% CPU.
         """
         with self._lock:
+            self._closed = True
             ctxs = list(self._turns.values())
             tickets = list(self._approvals.values())
             for ctx in ctxs:
@@ -2881,6 +2843,10 @@ class AgentRuntime:
         ws_entry = req["workspace"]
         ctx = _TurnContext(turn_id, req["mode"], ws_entry.id if ws_entry else None, chat_id=req.get("chat_id"))
         with self._lock:
+            if self._closed:
+                # N2: close() won the race -- a handler thread that entered run_turn() after shutdown
+                # must not spawn a new turn or grep worker.
+                return 503, {"error": {"message": "agent runtime is shutting down", "type": "service_unavailable", "code": 503}}
             if len(self._turns) >= MAX_CONCURRENT_TURNS:
                 return 429, {"error": {"message": "too many active agent turns; try again shortly", "type": "rate_limit_error", "code": 429}}
             self._turns[turn_id] = ctx
