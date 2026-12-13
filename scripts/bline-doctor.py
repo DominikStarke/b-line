@@ -356,6 +356,84 @@ def _sys_has_lib(libname):
         return False
 
 
+VER_DIR_RE = re.compile(r"^\d{4}\.\d+")
+DNNL_PATS = ("libdnnl.so", "libdnnl.so.*")     # what install.sh:1294 accepts: .so, .so.3, .so.3.x, ...
+SYCL_PATS = ("libsycl.so", "libsycl.so.*")
+PREBUILT_MARKER = os.path.join("build", ".bline-prebuilt.json")
+
+
+def _lib_matches(dirpath, patterns):
+    """True when <dirpath>/lib/ (or dirpath itself) holds a file matching any pattern. A runtime-only host
+    carries libdnnl.so.3 and NO unversioned libdnnl.so - that symlink ships with the -devel package - so
+    matching the glob is what keeps `doctor` from warning on a host that runs the prebuilt engine fine."""
+    if not dirpath or not os.path.isdir(dirpath):
+        return False
+    for base in (os.path.join(dirpath, "lib"), dirpath):
+        for pat in patterns:
+            try:
+                if glob.glob(os.path.join(base, pat)):
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def _has_dnnl(dirpath):
+    return _lib_matches(dirpath, DNNL_PATS)
+
+
+def _ver_key(name):
+    return tuple(int(x) for x in re.findall(r"\d+", name)) or (0,)
+
+
+def _oneapi_runtime_dirs(root):
+    """Every directory under ROOT that has a lib/ and could be a oneAPI release: the umbrella layout's
+    ROOT/<ver> and the apt component layout's ROOT/<component>/<ver> (install.sh:1291-1314)."""
+    out = []
+    if not root or not os.path.isdir(root):
+        return out
+    try:
+        tops = sorted(os.listdir(root))
+    except OSError:
+        return out
+    for name in tops:
+        d = os.path.join(root, name)
+        if not os.path.isdir(d):
+            continue
+        if os.path.isdir(os.path.join(d, "lib")):
+            out.append((d, name))
+        try:
+            subs = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for sub in subs:
+            sd = os.path.join(d, sub)
+            if os.path.isdir(os.path.join(sd, "lib")):
+                out.append((sd, sub))
+    return out
+
+
+def _oneapi_runtime_ver(root):
+    """The newest oneAPI release (YYYY.M) under ROOT whose run-time libraries are installed - the same answer
+    install.sh's oneapi_runtime_ver() gives. Three layouts are accepted: the umbrella one (ROOT/<ver>/lib/
+    libdnnl.so*), the apt component one (ROOT/<component>/<ver>/lib/ with libdnnl.so* or libsycl.so*) and a
+    runtime-only install where the two components carry DIFFERENT releases (compiler/2026.2 + dnnl/2026.1),
+    where scanning libdnnl.so* alone would report 2026.1 and reject a host that does run the 2026.2 engine.
+    Nothing at all is reported when no libdnnl.so* is anywhere under ROOT: a host without the oneDNN runtime
+    is not a runtime host."""
+    names = set()
+    dnnl_anywhere = False
+    for d, name in _oneapi_runtime_dirs(root):
+        dnnl = _has_dnnl(d)
+        dnnl_anywhere = dnnl_anywhere or dnnl
+        if VER_DIR_RE.match(name) and (dnnl or _lib_matches(d, SYCL_PATS)):
+            names.add(name)
+    if not dnnl_anywhere:
+        return ""
+    ranked = sorted(names, key=_ver_key)
+    return ranked[-1] if ranked else ""
+
+
 def _detect_oneapi(layout):
     cand_dirs = []
     for p in (layout.get("xen_oneapi"), os.environ.get("XEN_ONEAPI")):
@@ -390,26 +468,37 @@ def _detect_oneapi(layout):
                     ver = m.group(1)
             except (OSError, subprocess.SubprocessError):
                 pass
+    if not ver:
+        # a runtime-only host has no icpx at all: the release is the newest one whose runtime libraries are
+        # installed under ROOT, the same answer install.sh gives before it decides the engine is prebuilt
+        ver = _oneapi_runtime_ver(root)
     dnnl_ok = False
     for p in (layout.get("xen_dnnl_root"), os.environ.get("XEN_DNNL_ROOT"), found_dir,
               os.path.join(root, "dnnl", "latest")):
-        if p and os.path.exists(os.path.join(p, "lib", "libdnnl.so")):
+        if _has_dnnl(p):
             dnnl_ok = True
             break
     if not dnnl_ok and os.path.isdir(os.path.join(root, "dnnl")):
         try:
             for d in os.listdir(os.path.join(root, "dnnl")):
-                if os.path.exists(os.path.join(root, "dnnl", d, "lib", "libdnnl.so")):
+                if _has_dnnl(os.path.join(root, "dnnl", d)):
                     dnnl_ok = True
                     break
         except OSError:
             pass
     if not dnnl_ok:
-        dnnl_ok = _sys_has_lib("libdnnl.so")
+        # the apt component layout and the umbrella one, every release under ROOT (a runtime-only host puts
+        # oneDNN in dnnl/<ver>/lib and the SYCL runtime in compiler/<ver>/lib)
+        for d, _name in _oneapi_runtime_dirs(root):
+            if _has_dnnl(d):
+                dnnl_ok = True
+                break
+    if not dnnl_ok:
+        dnnl_ok = _sys_has_lib("libdnnl.so.3") or _sys_has_lib("libdnnl.so")
     return ver, found_dir, dnnl_ok
 
 
-def check_driver_runtime(layout, has_layout):
+def check_driver_runtime(layout, has_layout, repo=None):
     neo_dir = os.path.realpath(layout.get("neo_dir") or os.environ.get("NEO_DIR") or os.path.expanduser("~/neo-26.44.40734.8"))
     neo_lib = os.path.exists(os.path.join(neo_dir, "root", "usr", "lib", "x86_64-linux-gnu", "libze_intel_gpu.so.1"))
     neo_ocloc = os.path.isfile(os.path.join(neo_dir, "root", "usr", "bin", "ocloc-26.44.1"))
@@ -422,6 +511,10 @@ def check_driver_runtime(layout, has_layout):
     ze_ok = ze_local or ze_sys
 
     oneapi_ver, oneapi_dir, dnnl_ok = _detect_oneapi(layout)
+    # <repo>/build/.bline-prebuilt.json is what bline-engine-fetch.py writes into a prebuilt engine tree
+    # (scripts/install.sh:1435-1459): this host runs the release engine, so it needs the run-time packages
+    # only, never a compiler or the -devel headers.
+    prebuilt = bool(repo) and os.path.isfile(os.path.join(repo, PREBUILT_MARKER))
     details = {
         "neo_ok": neo_ok,
         "neo_version": neo_ver or None,
@@ -429,9 +522,13 @@ def check_driver_runtime(layout, has_layout):
         "ze_loader_source": "local" if ze_local else ("system" if ze_sys else "missing"),
         "oneapi_version": oneapi_ver or None,
         "onednn_ok": dnnl_ok,
+        "prebuilt_runtime": prebuilt,
     }
     missing = []
     fixes = []
+    # the packages a runtime-only host installs (install-deps.sh --runtime, and what a prebuilt engine needs)
+    rt_pkgs = "intel-oneapi-compiler-dpcpp-cpp-runtime-2026.2 + intel-oneapi-dnnl-2026.1" if prebuilt \
+        else "intel-oneapi-compiler-dpcpp-cpp-2026.2 + intel-oneapi-dnnl-devel-2026.1"
     if not neo_ok:
         missing.append("NEO 26.44 runtime missing (%s)" % neo_dir)
         fixes.append("Run scripts/b70/get-neo-26.44.sh (or scripts/install.sh) to unpack Intel compute-runtime 26.44.")
@@ -440,13 +537,15 @@ def check_driver_runtime(layout, has_layout):
         fixes.append("Run scripts/b70/build-ze-loader.sh or install libze1 + libze-dev.")
     if not oneapi_ver:
         missing.append("oneAPI 2026.2 not found")
-        fixes.append("Install intel-oneapi-compiler-dpcpp-cpp-2026.2 + intel-oneapi-dnnl-devel-2026.1 (or export XEN_ONEAPI).")
+        fixes.append("Install %s (or export XEN_ONEAPI)." % rt_pkgs)
     elif not oneapi_ver.startswith("2026.2"):
         missing.append("oneAPI is %s (expected 2026.2)" % oneapi_ver)
         fixes.append("Install oneAPI 2026.2 or set XEN_ONEAPI to your 2026.2 folder.")
     if not dnnl_ok:
-        missing.append("oneDNN (libdnnl.so) not found")
-        fixes.append("Install intel-oneapi-dnnl-devel-2026.1 or export XEN_DNNL_ROOT.")
+        missing.append("oneDNN (libdnnl.so.3) not found")
+        fixes.append("Install the oneDNN run-time package intel-oneapi-dnnl-2026.1 (the prebuilt engine loads "
+                     "libdnnl.so.3) or export XEN_DNNL_ROOT." if prebuilt else
+                     "Install intel-oneapi-dnnl-devel-2026.1 or export XEN_DNNL_ROOT.")
 
     if not neo_ok and has_layout:
         return _check_item("driver_runtime", "fail", "; ".join(missing), details, " ".join(fixes))
@@ -454,8 +553,8 @@ def check_driver_runtime(layout, has_layout):
         return _check_item("driver_runtime", "warn", "; ".join(missing), details, " ".join(fixes))
     return _check_item(
         "driver_runtime", "ok",
-        "NEO %s, Level Zero (%s), oneAPI %s, oneDNN ok"
-        % (neo_ver or "ok", details["ze_loader_source"], oneapi_ver),
+        "NEO %s, Level Zero (%s), oneAPI %s, oneDNN ok%s"
+        % (neo_ver or "ok", details["ze_loader_source"], oneapi_ver, " (prebuilt runtime)" if prebuilt else ""),
         details,
     )
 
@@ -916,7 +1015,7 @@ def run_doctor(args):
         cards_res,
         check_render_nodes(dev_dri),
         check_pcie_topo(repo, sysfs, cards_res["details"].get("cards") or []),
-        check_driver_runtime(layout, has_layout),
+        check_driver_runtime(layout, has_layout, repo),
         check_memory_disk(hw, bline_home),
         check_layout_key(bline_home, layout_path, layout, has_layout),
         check_ports(bline_home, layout, has_layout, update_lib),

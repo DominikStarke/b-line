@@ -23,6 +23,7 @@
 import argparse
 import importlib.util
 import os
+import signal
 import sys
 import threading
 from http.server import ThreadingHTTPServer
@@ -128,16 +129,41 @@ def main():
     threading.Thread(target=ROUTER.health_loop, args=(pool, args.health_interval, stop, tracker), daemon=True).start()
     ThreadingHTTPServer.daemon_threads = True
     ThreadingHTTPServer.request_queue_size = 256
-    srv = ThreadingHTTPServer((host, int(port)), ROUTER.make_handler(pool, key, args, tracker))
+    handler_cls = ROUTER.make_handler(pool, key, args, tracker)
+    srv = ThreadingHTTPServer((host, int(port)), handler_cls)
     sys.stderr.write("bline-ui: listening on http://%s:%s -> %s (ui %s)\n"
                      % (host, port, pool.backends[0].url, "off" if args.no_ui else "/ui"))
     sys.stderr.flush()
+    # SIGTERM (bline-ctl.sh stop / compose down) and SIGINT end serve_forever() cleanly and tear the shared
+    # handler's children down (MCP stdio servers, a running benchmark and its process group, the metrics
+    # sampler). shutdown() must not run on the thread inside serve_forever(), so one daemon thread does it and
+    # the Event keeps a second signal from starting a second one.
+    asked = threading.Event()
+
+    def _ask_shutdown(signum=None, frame=None):
+        if asked.is_set():
+            return
+        asked.set()
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(_sig, _ask_shutdown)
+        except (ValueError, OSError):
+            pass   # not the main thread, or the signal is unavailable: the KeyboardInterrupt path still works
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         stop.set()
+        shutdown = getattr(handler_cls, "shutdown_resources", None)
+        if shutdown is not None:
+            try:
+                shutdown()
+            except Exception as e:
+                sys.stderr.write("bline-ui: shutdown_resources failed: %s\n" % type(e).__name__)
+                sys.stderr.flush()
         srv.server_close()
 
 

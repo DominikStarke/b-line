@@ -47,6 +47,7 @@ import http.client
 import importlib.util
 import json
 import os
+import signal
 import sys
 import threading
 import time
@@ -60,6 +61,10 @@ DROP_REQ = HOP | {"host", "content-length", "expect"}   # Expect: 100-continue w
 DROP_RESP = HOP | {"content-length", "date", "server"}  # send_response() writes its own Date and Server
 # XEN_ROUTER_MAX_BODY: the largest request body the router forwards, in bytes; -1 = no cap (an outer proxy may cap).
 MAX_BODY = int(os.environ.get("XEN_ROUTER_MAX_BODY", str(256 * 1024 * 1024)))
+# AGENT_TURN_MAX_BODY: the largest body /ui/api/agent/turn accepts, in bytes. The Web UI lets a chat carry 4 images
+# of up to 6 MiB each, which is ~32 MiB of base64 inside the JSON, so 4 MiB (the old cap) rejected uploads that
+# /v1/chat/completions accepts. The effective cap is this value, lowered by MAX_BODY when that is capped lower.
+AGENT_TURN_MAX_BODY = 36 * 1024 * 1024
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO_DIR = os.path.dirname(HERE)   # the repo root: the model picker CLI and its catalog live under <repo>/scripts
@@ -815,10 +820,11 @@ def make_handler(pool, key, args, tracker=None):
                 self._send(st, payload, extra=sec)
                 return self._log(st, None, t0)
             if path == "/ui/api/agent/turn":
-                max_turn = 4 * 1024 * 1024
+                max_turn = AGENT_TURN_MAX_BODY if MAX_BODY < 0 else min(AGENT_TURN_MAX_BODY, MAX_BODY)
                 if n <= 0 or n > max_turn:
                     st = 413 if n > max_turn else 400
-                    self._send(st, {"error": {"message": "agent turn body missing or exceeds 4 MiB limit",
+                    self._send(st, {"error": {"message": "agent turn body missing or exceeds %d MiB limit"
+                                                          % (max_turn // (1024 * 1024)),
                                               "type": "invalid_request_error", "code": st}}, extra=sec)
                     return self._log(st, None, t0)
                 raw = self.rfile.read(n)
@@ -1067,6 +1073,44 @@ def make_handler(pool, key, args, tracker=None):
                 if not released:
                     pool.release(b, served=ok)
 
+    def shutdown_resources():
+        """Tear down everything this handler started, so a SIGTERM (bline-ctl.sh stop) leaves no orphan behind:
+        the MCP stdio children (agent_web.close), a running benchmark (BenchRunner.stop, then its whole process
+        group - the child is started with start_new_session=True, so terminating it alone can leave its own
+        children running) and the metrics sampler thread (metrics.stop). Every step has its own try/except: one
+        failure never stops the others from being cleaned up. Called from main()'s finally:."""
+        def _step(what, fn):
+            if fn is None:
+                return
+            try:
+                fn()
+            except Exception as e:   # the type only: the message could carry a path or a key fragment
+                sys.stderr.write("bline-router: shutdown: %s failed: %s\n" % (what, type(e).__name__))
+                sys.stderr.flush()
+
+        def _stop_bench():
+            if bench is None:
+                return
+            pgid = None
+            proc = getattr(bench, "proc", None)
+            pid = getattr(proc, "pid", None)
+            if pid is not None:
+                try:
+                    pgid = os.getpgid(pid)   # its own session leader, so its group is its pid
+                except OSError:
+                    pgid = None
+            if pgid is not None:
+                _step("bench group SIGTERM", lambda: os.killpg(pgid, signal.SIGTERM))
+            _step("bench.stop", bench.stop)
+            # anything the benchmark spawned in that session is gone with it (the leader is reaped by stop())
+            if pgid is not None:
+                _step("bench group SIGKILL", lambda: os.killpg(pgid, signal.SIGKILL))
+
+        _step("agent_web.close", agent_web.close if agent_web is not None else None)
+        _step("bench", _stop_bench)
+        _step("metrics.stop", metrics.stop if metrics is not None else None)
+
+    H.shutdown_resources = staticmethod(shutdown_resources)
     return H
 
 
@@ -1164,7 +1208,8 @@ def main():
     threading.Thread(target=health_loop, args=(pool, args.health_interval, stop, tracker), daemon=True).start()
     ThreadingHTTPServer.daemon_threads = True
     ThreadingHTTPServer.request_queue_size = 256
-    srv = ThreadingHTTPServer((host, int(port)), make_handler(pool, key, args, tracker))
+    handler_cls = make_handler(pool, key, args, tracker)
+    srv = ThreadingHTTPServer((host, int(port)), handler_cls)
     if MAX_BODY < 0:
         sys.stderr.write("bline-router: WARNING: XEN_ROUTER_MAX_BODY=-1 forwards request bodies with no size cap: "
                          "a large upload is read into router memory in full (the key is checked first, but any "
@@ -1173,12 +1218,36 @@ def main():
     sys.stderr.write("bline-router: listening on %s, %d copies, key %s\n"
                      % (args.listen, len(pool.backends), "on" if key else "OFF"))
     sys.stderr.flush()
+    # SIGTERM (bline-ctl.sh stop) and SIGINT end serve_forever() cleanly and tear the children down. shutdown()
+    # must not run on the thread inside serve_forever() (it waits for that very loop), so one daemon thread does
+    # it; the Event makes a second signal a no-op instead of a second thread.
+    asked = threading.Event()
+
+    def _ask_shutdown(signum=None, frame=None):
+        if asked.is_set():
+            return
+        asked.set()
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(_sig, _ask_shutdown)
+        except (ValueError, OSError):
+            pass   # not the main thread, or the signal is unavailable: the KeyboardInterrupt path still works
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         stop.set()
+        shutdown = getattr(handler_cls, "shutdown_resources", None)
+        if shutdown is not None:
+            try:
+                shutdown()
+            except Exception as e:
+                sys.stderr.write("bline-router: shutdown_resources failed: %s\n" % type(e).__name__)
+                sys.stderr.flush()
+        srv.server_close()
 
 
 if __name__ == "__main__":

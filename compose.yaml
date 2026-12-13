@@ -99,7 +99,17 @@ services:
     # server over the compose network, reading the same API key read-only; the port is published on loopback only
     command: ["python3", "-I", "scripts/bline-ui.py", "--listen", "0.0.0.0:${XEN_UI_PORT:-8001}",
               "--backend", "http://server:${XEN_PORT:-8000}", "--key-file", "/run/xen/api-key",
-              "--api-base", "http://127.0.0.1:${XEN_PORT:-8000}/v1"]
+              "--api-base", "http://127.0.0.1:${XEN_PORT:-8000}/v1",
+              "--key-file-display", "./api-key", "--bline-home", "/bline-home", "--chat-storage", "disk"]
+    # a `volumes:` here REPLACES the anchor's list, so every mount the ui service keeps is repeated: the project
+    # folder (the script it runs), the models and the learned cache, the API key read-only, and ./.bline-home where
+    # its chats/ and presets.json land on the host instead of dying with the container
+    volumes:
+      - .:/work                                              # scripts/bline-ui.py (the command's relative path)
+      - ./models:/opt/xenithium/models                       # per-model settings files
+      - ./.cache:/opt/xenithium/.cache                       # learned hot-expert rankings (MoE models)
+      - ${XEN_API_KEY_FILE:-./api-key}:/run/xen/api-key:ro   # the API key (made by scripts/docker.sh)
+      - ./.bline-home:/bline-home                            # --bline-home: chats/, presets.json survive `down`
     depends_on:
       - server
     ports:

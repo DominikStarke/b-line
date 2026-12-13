@@ -385,6 +385,91 @@ check("stopped stack: standard mode warns server_health (not fail); --live fails
       and by_id(json.loads(run_ctl(["doctor", "--live", "--json"], doc_env(d0, neo0, ze0, home=home_conf)).stdout))["server_health"]["status"] == "fail",
       str(m_pc["server_health"]))
 
+# == 4. c643 F15: a runtime-only prebuilt host (libdnnl.so.3, no icpx, no unversioned libdnnl.so) is not a warning
+print("== 4. c643 F15: runtime-only prebuilt host (libdnnl.so.3) reads ok, and the fix names the runtime package")
+import importlib.util
+
+_dspec = importlib.util.spec_from_file_location("bline_doctor", DOCTOR)
+DOC = importlib.util.module_from_spec(_dspec)
+_dspec.loader.exec_module(DOC)
+
+rt = os.path.join(WORK, "runtime-only")
+rt_repo = os.path.join(WORK, "prebuilt-repo")
+os.makedirs(os.path.join(rt, "oneapi", "compiler", "2026.2", "lib"), exist_ok=True)
+os.makedirs(os.path.join(rt, "oneapi", "dnnl", "2026.1", "lib"), exist_ok=True)
+open(os.path.join(rt, "oneapi", "compiler", "2026.2", "lib", "libsycl.so.8"), "w").close()
+dnnl3 = os.path.join(rt, "oneapi", "dnnl", "2026.1", "lib", "libdnnl.so.3")
+open(dnnl3, "w").close()
+os.makedirs(os.path.join(rt_repo, "build"), exist_ok=True)
+open(os.path.join(rt_repo, "build", ".bline-prebuilt.json"), "w").write('{"schema": 1}\n')
+empty_bin = os.path.join(WORK, "empty-bin")
+os.makedirs(empty_bin, exist_ok=True)
+
+
+def runtime_env(with_dnnl=True):
+    """A host with NO icpx (empty PATH), no unversioned libdnnl.so and nothing in the system loader cache."""
+    env = doc_env(d0, neo0, ze0, home=home1)
+    env.update({
+        "PATH": empty_bin,
+        "BLINE_FAKE_LIBS": "",
+        "ONEAPI_ROOT": os.path.join(rt, "oneapi"),
+        "XEN_ONEAPI": os.path.join(rt, "oneapi", "compiler", "2026.2"),
+        "XEN_DNNL_ROOT": os.path.join(rt, "oneapi", "dnnl", "2026.1"),
+    })
+    if not with_dnnl:
+        if os.path.exists(dnnl3):
+            os.remove(dnnl3)
+    return env
+
+
+def driver_check(env, repo):
+    saved = dict(os.environ)
+    try:
+        os.environ.clear()
+        os.environ.update(env)
+        return DOC.check_driver_runtime({"neo_dir": neo0, "ze_loader": ze0}, False, repo)
+    except TypeError as e:
+        # the check does not take a repo yet: report it as a failed check, not a crashed suite
+        return {"id": "driver_runtime", "status": "error", "summary": str(e), "details": {}, "fix": ""}
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+
+rt_home = os.path.join(WORK, "bhome-rt")
+os.makedirs(rt_home, exist_ok=True)
+res = driver_check(runtime_env(True), rt_repo)
+check("F15 runtime-only prebuilt host: driver_runtime is ok (no false oneDNN warning on libdnnl.so.3)",
+      res["status"] == "ok" and res["details"].get("onednn_ok") is True
+      and res["details"].get("oneapi_version") == "2026.2"
+      and res["details"].get("prebuilt_runtime") is True, str(res))
+rt_ver = getattr(DOC, "_oneapi_runtime_ver", None)
+check("F15: the newest runtime release wins (compiler 2026.2, not oneDNN's 2026.1)",
+      rt_ver is not None and rt_ver(os.path.join(rt, "oneapi")) == "2026.2",
+      rt_ver(os.path.join(rt, "oneapi")) if rt_ver else "no _oneapi_runtime_ver()")
+res_nopre = driver_check(runtime_env(True), os.path.join(WORK, "no-such-repo"))
+check("F15: the same host WITHOUT the prebuilt marker still reads ok and is not called prebuilt",
+      res_nopre["status"] == "ok" and res_nopre["details"].get("prebuilt_runtime") is False, str(res_nopre))
+
+res_no = driver_check(runtime_env(False), rt_repo)
+check("F15 prebuilt host with oneDNN genuinely missing: warns, and the fix names intel-oneapi-dnnl-2026.1 (no -devel)",
+      res_no["status"] == "warn" and "intel-oneapi-dnnl-2026.1" in (res_no["fix"] or "")
+      and "-devel" not in (res_no["fix"] or "") and res_no["details"].get("onednn_ok") is False, str(res_no))
+res_old = driver_check(runtime_env(False), os.path.join(WORK, "no-such-repo"))
+check("F15 a source host with oneDNN missing keeps the -devel advice (only the prebuilt host changes)",
+      res_old["status"] == "warn" and "intel-oneapi-dnnl-devel-2026.1" in (res_old["fix"] or ""), str(res_old))
+open(dnnl3, "w").close()
+
+r_rt = subprocess.run([sys.executable, "-I", DOCTOR, "--bline-home", rt_home, "--repo", rt_repo, "--json"],
+                      env=runtime_env(True), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+j_rt = json.loads(r_rt.stdout) if r_rt.stdout.strip() else {}
+m_rt = by_id(j_rt).get("driver_runtime", {})
+check("F15 end to end (bline-doctor.py --repo <prebuilt repo> --json): driver_runtime ok, zero key leak, exit 0",
+      r_rt.returncode == 0 and m_rt.get("status") == "ok"
+      and m_rt.get("details", {}).get("oneapi_version") == "2026.2"
+      and m_rt.get("details", {}).get("onednn_ok") is True
+      and KEY not in (r_rt.stdout + r_rt.stderr), (r_rt.returncode, str(m_rt)[:300]))
+
 print()
 print("%d passed, %d failed" % (PASS, FAIL))
 sys.exit(1 if FAIL else 0)

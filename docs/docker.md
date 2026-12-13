@@ -41,9 +41,18 @@ published on `127.0.0.1` only (`XEN_UI_PORT` moves it, default 8001):
 scripts/docker.sh --profile ui up -d    # the server + the Web UI
 ```
 
+Before the first `--profile ui` run, make the state folder once (`mkdir -p ./.bline-home`): compose would otherwise
+create it as root and the `ui` container, which runs as your `XEN_UID`, could not write to it.
+
 Then open `http://127.0.0.1:8001/ui`. The service carries the same hardening as the server: `cap_drop: ALL`,
 `no-new-privileges:true`, your user (`XEN_UID`/`XEN_GID`), the API key read-only, no docker socket, no host process
 table, no host network, no `$HOME` mount.
+
+The `ui` service is started with `--bline-home /bline-home --chat-storage disk`, and `./.bline-home` on the host is
+mounted there, so the chats and presets you write in the browser are stored on the host (`./.bline-home/chats/`,
+`./.bline-home/presets.json`) and survive `scripts/docker.sh down` and a container rebuild. It also passes
+`--key-file-display ./api-key`, so the dashboard names the key's **host** path (`./api-key`, the file
+`scripts/docker.sh` made) rather than the read-only path inside the container; the file's contents are never shown.
 
 The `ui` service gets **no GPU device node** (`devices: []` in `compose.yaml`): it is a Python HTTP proxy in front of
 the server and never opens a card, so it does not inherit the `server` anchor's `/dev/dri`. That also makes it work on

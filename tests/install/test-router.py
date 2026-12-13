@@ -77,6 +77,16 @@ try:
     spec = importlib.util.spec_from_file_location("bline_router", ROUTER); mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
     H = mod.make_handler(None, KEY, types.SimpleNamespace(client_timeout=1))
     check("router handler sets TCP_NODELAY (disable_nagle_algorithm)", getattr(H, "disable_nagle_algorithm", False) is True)
+    # F14a: the handler carries the teardown main() calls on SIGTERM, and it is safe with nothing started
+    fn0 = getattr(H, "shutdown_resources", None)
+    raised0 = None
+    try:
+        if fn0 is not None:
+            fn0()
+    except Exception as e:
+        raised0 = type(e).__name__
+    check("F14a: make_handler attaches a shutdown_resources that runs clean with nothing started",
+          callable(fn0) and raised0 is None, (callable(fn0), raised0))
     # 1 non-stream passthrough + 2 key check + 8 /v1/models
     bp = [backend("b%d" % i) for i in range(3)]
     ports = [p for p, _ in bp]
@@ -310,6 +320,130 @@ try:
     st2, _, _ = ui_get(rp8c, "/ui/api/status", key=KEY)
     check("--ui-path missing: /ui is 404 NotFoundError, /ui/api/status still 200",
           st == 404 and json.loads(body)["error"]["type"] == "NotFoundError" and st2 == 200, (st, st2))
+
+    # --- c643 F17: /ui/api/agent/turn must take the vision upload the Web UI allows (4 images x 6 MiB raw is
+    # ~32 MiB of base64 in the JSON, and /v1/chat/completions accepts it). The old cap was 4 MiB. ------------
+    def agent_setup(tag):
+        h = os.path.join(work, "agent-" + tag)
+        os.makedirs(h, mode=0o700, exist_ok=True)
+        ws = os.path.join(work, "ws-" + tag)
+        os.makedirs(ws, exist_ok=True)
+        cfg = os.path.join(h, "agent.json")
+        with open(cfg, "w") as f:
+            json.dump({"enabled": True, "workspaces": [ws], "max_rounds": 4, "approval_timeout_s": 5.0}, f)
+        os.chmod(cfg, 0o600)
+        return ["--bline-home", h, "--sysfs", "", "--procfs", "", "--health-interval", "60",
+                "--health-fails", "2", "--agent-keepalive", "3600"]
+
+    def vision_turn(port, pad):
+        """POST /ui/api/agent/turn with a base64 image of `pad` bytes: (status, content-type, sse lines)."""
+        body = json.dumps({"model": "qwen4-35b-a3b", "mode": "chat", "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "what is in this image?"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * pad}}]}]}).encode()
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+        try:
+            c.request("POST", "/ui/api/agent/turn", body=body,
+                      headers={"Authorization": "Bearer " + KEY, "Content-Type": "application/json"})
+            r = c.getresponse()
+            st, ctype = r.status, r.getheader("Content-Type")
+            lines = []
+            while st == 200:
+                ln = r.fp.readline()
+                if not ln:
+                    break
+                lines.append(ln)
+            return st, ctype, lines
+        except OSError as e:
+            # a server that refuses the body before reading it closes the connection under the sendall
+            return "refused-before-body:%s" % type(e).__name__, None, []
+        finally:
+            c.close()
+
+    ag_port, _ = backend("ag17")
+    rp9, _ = router([ag_port], agent_setup("f17"))
+    st9, ctype9, lines9 = vision_turn(rp9, 5 * 1024 * 1024)
+    check("F17: a 5 MiB agent turn (base64 image) is answered 200 SSE, not 413 (the old cap was 4 MiB)",
+          st9 == 200 and (ctype9 or "").startswith("text/event-stream") and any(b"turn_end" in x for x in lines9),
+          (st9, ctype9, len(lines9)))
+    # over the 36 MiB cap: the Content-Length is checked before the body is read, so the header alone is enough
+    s9 = socket.create_connection(("127.0.0.1", rp9), timeout=10)
+    s9.sendall(("POST /ui/api/agent/turn HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\n"
+                "Content-Type: application/json\r\nContent-Length: 38000000\r\n\r\n" % KEY).encode())
+    head9 = s9.recv(4096)
+    while b"\r\n\r\n" in head9 and len(head9) < 8192:
+        more = s9.recv(4096)
+        if not more:
+            break
+        head9 += more
+    s9.close()
+    check("F17: a 38000000-byte agent turn body is refused with 413 (the cap is 36 MiB, not 256)",
+          head9.startswith(b"HTTP/1.1 413") and b"36 MiB" in head9, head9[:120])
+
+    # --- c643 F14a: SIGTERM must tear the children down. The benchmark runs in its own session
+    # (start_new_session=True) and spawns a child of its own, so a router that dies on the signal leaves
+    # both behind. Checked on bline-router.py AND on bline-ui.py, which shares the handler. ------------------
+    def pid_running(pid):
+        try:
+            with open("/proc/%d/stat" % pid) as f:
+                return f.read().rsplit(") ", 1)[1].split()[0] not in ("Z", "X")
+        except OSError:
+            return False
+
+    bench_script = os.path.join(work, "fake-bench")
+    pidfile = os.path.join(work, "bench.pids")
+    with open(bench_script, "w") as f:
+        f.write("#!/usr/bin/env python3\n"
+                "import os, subprocess, sys, time\n"
+                "kid = subprocess.Popen(['sleep', '300'])\n"
+                "with open(os.environ['BLINE_FAKE_BENCH_PIDS'], 'w') as fh:\n"
+                "    fh.write('%d %d %d\\n' % (os.getpid(), os.getpgid(0), kid.pid))\n"
+                "time.sleep(300)\n")
+    os.chmod(bench_script, 0o755)
+    UI_SCRIPT = os.path.join(HERE, "..", "..", "scripts", "bline-ui.py")
+    for tag, script in (("router", ROUTER), ("ui", UI_SCRIPT)):
+        open(pidfile, "w").write("")
+        runs = os.path.join(work, "runs-" + tag)
+        os.makedirs(runs, exist_ok=True)
+        bport, _ = backend(tag + "14")
+        rp = free_port()
+        p = spawn([sys.executable, "-I", script, "--listen", "127.0.0.1:%d" % rp, "--key-file", keyfile,
+                   "--health-interval", "0.5", "--health-fails", "1", "--backend", "http://127.0.0.1:%d" % bport,
+                   "--bench-bin", bench_script, "--bench-runs", runs], stderr=subprocess.DEVNULL,
+                  env=dict(os.environ, BLINE_FAKE_BENCH_PIDS=pidfile))
+        wait_port(rp)
+        c = http.client.HTTPConnection("127.0.0.1", rp, timeout=10)
+        c.request("POST", "/ui/api/bench", body=json.dumps({"action": "start"}).encode(),
+                  headers={"Authorization": "Bearer " + KEY, "Content-Type": "application/json"})
+        st_b = c.getresponse().read()
+        c.close()
+        end = time.time() + 5
+        pids = []
+        while time.time() < end:
+            txt = open(pidfile).read().split()
+            if len(txt) == 3:
+                pids = [int(x) for x in txt]
+                break
+            time.sleep(0.05)
+        check("F14a %s: the fake benchmark started in its own session" % tag,
+              len(pids) == 3 and pid_running(pids[0]) and pid_running(pids[2]), (st_b[:60], pids))
+        t0 = time.time()
+        p.send_signal(signal.SIGTERM)
+        try:
+            rc = p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            rc = "still running after 5 s"
+            p.kill()
+            p.wait()
+        dt = time.time() - t0
+        check("F14a %s: SIGTERM ends the server cleanly (exit 0) within 5 s" % tag, rc == 0, (rc, round(dt, 2)))
+        left = [x for x in pids if pid_running(x)]
+        check("F14a %s: the benchmark and the child it spawned are gone (no orphan session left)" % tag,
+              not left, {"pids": pids, "left": left})
+        for x in left:
+            try:
+                os.kill(x, signal.SIGKILL)
+            except OSError:
+                pass
 
     # key file empty -> refuses to start
     open(os.path.join(work, "empty"), "w").write("\n")

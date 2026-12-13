@@ -47,7 +47,8 @@ def check(name, cond, detail=""):
         print("PASS  %s" % name)
     else:
         FAIL += 1
-        print("FAIL  %s%s" % (name, ("\n      " + detail.strip().replace("\n", "\n      ")) if detail else ""))
+        text = detail if isinstance(detail, str) else str(detail)
+        print("FAIL  %s%s" % (name, ("\n      " + text.strip().replace("\n", "\n      ")) if text else ""))
 
 
 def read(rel):
@@ -141,6 +142,69 @@ check("workflow: the built image is checked for python3 + bline-ui.py (the ui se
 secret_like = re.compile(r"(?i)\b(password|passwd|secret|token|api[_-]?key)\b\s*[:=]\s*['\"]?[A-Za-z0-9_+/.\-]{12,}")
 hits = [l for l in wf.splitlines() if secret_like.search(l)]
 check("workflow: zero hardcoded secrets (no literal value behind a secret-like name)", not hits, hits)
+
+
+# ---- c643 F16: the ui service keeps its chats on the host, and the release CI frees the runner's disk ----
+ui_block = cy[cy.index("\n  ui:"):] if "\n  ui:" in cy else ""
+for frag in ("--key-file-display", "./api-key", "--bline-home", "/bline-home", "--chat-storage", "disk"):
+    check("compose.yaml: ui command carries %r" % frag, ('"%s"' % frag) in ui_block, ui_block)
+check("compose.yaml: ui lists ./.bline-home:/bline-home under its own volumes: (the state folder on the host)",
+      re.search(r"(?m)^\s*-\s+\./\.bline-home:/bline-home(\s|$|#)", ui_block) is not None, ui_block)
+check("compose.yaml: ui STILL mounts the read-only api-key beside it (a volumes: block replaces the anchor's list)",
+      "${XEN_API_KEY_FILE:-./api-key}:/run/xen/api-key:ro" in ui_block, ui_block)
+check("compose.yaml: ui keeps every mount it inherits from the anchor (.:/work, ./models, ./.cache)",
+      all(s in ui_block for s in (".:/work", "./models:/opt/xenithium/models", "./.cache:/opt/xenithium/.cache")),
+      ui_block)
+check("compose.yaml: ui still has devices: [] and its loopback port after the volumes: block",
+      re.search(r"(?m)^\s{4}devices: \[\]\s*$", ui_block) is not None
+      and '"127.0.0.1:${XEN_UI_PORT:-8001}:${XEN_UI_PORT:-8001}"' in ui_block, ui_block)
+
+try:
+    import yaml
+except ImportError:
+    yaml = None
+    print("INFO  PyYAML is not installed here: the parsed compose.yaml / workflow checks below are skipped")
+if yaml is not None:
+    doc = yaml.safe_load(cy)
+    ui_svc = (doc.get("services") or {}).get("ui") or {}
+    cmd = ui_svc.get("command") or []
+    vols = ui_svc.get("volumes") or []
+
+    def _flag(name):
+        return cmd[cmd.index(name) + 1] if name in cmd and cmd.index(name) + 1 < len(cmd) else None
+
+    check("compose.yaml (parsed): ui --key-file-display ./api-key, --bline-home /bline-home, --chat-storage disk",
+          _flag("--key-file-display") == "./api-key" and _flag("--bline-home") == "/bline-home"
+          and _flag("--chat-storage") == "disk", cmd)
+    check("compose.yaml (parsed): ui volumes hold the host state folder AND the read-only key mount",
+          "./.bline-home:/bline-home" in vols
+          and "${XEN_API_KEY_FILE:-./api-key}:/run/xen/api-key:ro" in vols, vols)
+    check("compose.yaml (parsed): ui devices is still an empty list (no /dev/dri inherited)",
+          ui_svc.get("devices") == [], ui_svc.get("devices"))
+    wfdoc = yaml.safe_load(wf)
+    steps = ((wfdoc.get("jobs") or {}).get("docker-image") or {}).get("steps") or []
+    names = [s.get("name") for s in steps if isinstance(s, dict)]
+    check("workflow (parsed): docker-image frees runner disk space BEFORE it builds the runtime image",
+          "Free runner disk space" in names and "Build the runtime image" in names
+          and names.index("Free runner disk space") < names.index("Build the runtime image"), names)
+    cleanup = next((s for s in steps if isinstance(s, dict) and s.get("name") == "Free runner disk space"), {})
+    crun = cleanup.get("run") or ""
+    check("workflow (parsed): the cleanup step drops dotnet/ghc/android/CodeQL (|| true) and prints df -h",
+          all(s in crun for s in ("sudo rm -rf /usr/share/dotnet", "/opt/ghc", "/usr/local/lib/android",
+                                  "/opt/hostedtoolcache/CodeQL", "|| true", "df -h")), crun)
+    bad_run = []
+    for job_name, job in ((wfdoc.get("jobs") or {})).items():
+        for i, s in enumerate((job.get("steps") or [])):
+            if isinstance(s, dict) and isinstance(s.get("run"), str):
+                p = subprocess.run(["bash", "-n"], input=s["run"], capture_output=True, text=True, timeout=30)
+                if p.returncode != 0:
+                    bad_run.append("%s step %d: %s" % (job_name, i, (p.stderr or "").strip()))
+    check("workflow (parsed): every run: block in the file passes bash -n", not bad_run, bad_run)
+
+dm_f16 = read("docs/docker.md")
+check("docs/docker.md: the ui section names the host key path ./api-key and the ./.bline-home disk chat store",
+      "--key-file-display ./api-key" in dm_f16 and "./.bline-home" in dm_f16
+      and "--chat-storage disk" in dm_f16 and "mkdir -p ./.bline-home" in dm_f16, dm_f16[-1200:])
 
 
 # ---- the rendered compose config: no /dev/dri on the ui service, WSL2 route included (compose plugin, no daemon) ----
