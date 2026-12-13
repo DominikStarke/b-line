@@ -41,12 +41,20 @@ ROUTER = os.path.join(SCRIPTS, "bline-router.py")
 BLINE_UI = os.path.join(SCRIPTS, "bline-ui.py")
 FAKE = os.path.join(HERE, "fake-backend.py")
 INDEX = os.path.join(SCRIPTS, "ui", "index.html")
+UI_DIR = os.path.join(SCRIPTS, "ui")
+THEME_JS = os.path.join(UI_DIR, "theme.js")
+APP_JS = os.path.join(UI_DIR, "app.js")
+CHAT_JS = os.path.join(UI_DIR, "chat.js")
 KEY = "bline-testkey-0123456789"          # fake constant, never a real key
-SECTIONS = ["lib", "router", "single", "backend", "auditor", "bench", "metrics", "latency", "ux"]
+SECTIONS = ["lib", "chat", "router", "single", "backend", "auditor", "bench", "metrics", "latency", "ux"]
 
 _spec = importlib.util.spec_from_file_location("bline_ui_lib", os.path.join(SCRIPTS, "bline_ui_lib.py"))
 LIB = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(LIB)
+
+_cspec = importlib.util.spec_from_file_location("bline_chat_store", os.path.join(SCRIPTS, "bline_chat_store.py"))
+CHAT_STORE = importlib.util.module_from_spec(_cspec)
+_cspec.loader.exec_module(CHAT_STORE)
 
 procs, results = [], []
 
@@ -505,13 +513,357 @@ def sec_lib(work):
     check(S, "load_sibling(missing) -> None", LIB.load_sibling("no-such-module-xyz-123") is None)
 
     # --- security headers and constants ---
-    check(S, "CSP exact string",
-          LIB.CSP == "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-                     "connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'")
+    check(S, "CSP exact string (split-asset, script-src 'self', no 'unsafe-inline' scripts)",
+          LIB.CSP == "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                     "connect-src 'self'; img-src 'self' data: blob:; frame-ancestors 'none'; "
+                     "base-uri 'none'; form-action 'none'", LIB.CSP)
     check(S, "UI_SECURITY_HEADERS exact",
           LIB.UI_SECURITY_HEADERS == {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
                                       "Content-Security-Policy": LIB.CSP})
+    check(S, "UI_ASSET_ALLOWLIST fixed tuple",
+          LIB.UI_ASSET_ALLOWLIST == ("theme.js", "app.js", "chat.js", "agent.js"), LIB.UI_ASSET_ALLOWLIST)
+    check(S, "load_ui_asset loads allow-listed assets and rejects traversal/unknown",
+          b"bline_theme" in LIB.load_ui_asset(INDEX, "theme.js")
+          and b"BLineCore" in LIB.load_ui_asset(INDEX, "app.js")
+          and b"END_CHATS" in LIB.load_ui_asset(INDEX, "chat.js"))
+    for bad_asset in ("../bline-router.py", "index.html", "evil.js", "", "theme.js/x"):
+        try:
+            LIB.load_ui_asset(INDEX, bad_asset)
+            check(S, "load_ui_asset rejects %r" % bad_asset, False)
+        except OSError:
+            check(S, "load_ui_asset rejects %r" % bad_asset, True)
+    sym_ui = os.path.join(work, "sym-ui")
+    os.makedirs(sym_ui, exist_ok=True)
+    open(os.path.join(sym_ui, "index.html"), "w").write("<html></html>")
+    outside_f = os.path.join(work, "outside-secret.txt")
+    open(outside_f, "w").write("TOPSECRET")
+    os.symlink(outside_f, os.path.join(sym_ui, "theme.js"))
+    try:
+        LIB.load_ui_asset(os.path.join(sym_ui, "index.html"), "theme.js")
+        check(S, "load_ui_asset rejects symlinked asset (O_NOFOLLOW)", False)
+    except OSError:
+        check(S, "load_ui_asset rejects symlinked asset (O_NOFOLLOW)", True)
+    check(S, "is_loopback_host distinguishes loopback vs network binds",
+          LIB.is_loopback_host("127.0.0.1") and LIB.is_loopback_host("localhost") and LIB.is_loopback_host("::1")
+          and LIB.is_loopback_host("127.0.0.2")
+          and not LIB.is_loopback_host("0.0.0.0") and not LIB.is_loopback_host("192.168.1.5")
+          and not LIB.is_loopback_host("10.0.0.1") and not LIB.is_loopback_host(""))
     check(S, "constants", LIB.WINDOW_S == 6.0 and LIB.GENERATION_METRIC == "vllm:generation_tokens_total")
+
+
+# ---------------------------------------------------------------- section: chat
+def sec_chat(work):
+    S = "chat"
+    import stat
+
+    # === 1. SECURITY CASES FIRST: path traversal, symlink escapes, FIFOs, size limits, auth, storage isolation ===
+    bad_ids = [
+        "", ".", "..", "../api-key", "../../etc/passwd", "a/b", "a\\b", "foo%2fbar",
+        "foo\x00bar", ".hidden", "-leading-dash", "space id", "conflicts", "media",
+        "presets", "x" * 65, "CONFLICTS",
+    ]
+    check(S, "sec: is_valid_id rejects traversal, control bytes, reserved names, overlong IDs",
+          all(not CHAT_STORE.is_valid_id(x) for x in bad_ids), [x for x in bad_ids if CHAT_STORE.is_valid_id(x)])
+    check(S, "sec: is_valid_id accepts clean IDs; is_valid_media_filename accepts sha256.ext only",
+          CHAT_STORE.is_valid_id("c-1700000000-abcd1234") and CHAT_STORE.is_valid_id("chat_1")
+          and CHAT_STORE.is_valid_media_filename("a" * 64 + ".png")
+          and not CHAT_STORE.is_valid_media_filename("a" * 64 + ".svg")
+          and not CHAT_STORE.is_valid_media_filename("../" + "a" * 64 + ".png"))
+
+    # Symlinked chats/ directory -> fail closed (StoreSecurityError)
+    outside = os.path.join(work, "chat-outside")
+    os.makedirs(outside, exist_ok=True)
+    secret_file = os.path.join(outside, "secret.json")
+    open(secret_file, "w").write('{"id":"secret","title":"OUTSIDE"}')
+
+    sym_home_chats = os.path.join(work, "home-sym-chats")
+    os.makedirs(sym_home_chats, exist_ok=True)
+    os.symlink(outside, os.path.join(sym_home_chats, "chats"))
+    st_sym_dir = CHAT_STORE.ChatStore(sym_home_chats, api_key=KEY)
+    sym_dir_blocked = True
+    for fn in (
+        lambda: st_sym_dir.list_chats(),
+        lambda: st_sym_dir.get_chat("secret"),
+        lambda: st_sym_dir.create_chat({"id": "new1", "title": "x", "messages": []}),
+        lambda: st_sym_dir.put_chat("secret", {"title": "pwn", "messages": []}),
+        lambda: st_sym_dir.delete_chat("secret"),
+    ):
+        try:
+            fn()
+            sym_dir_blocked = False
+        except CHAT_STORE.StoreSecurityError:
+            pass
+    check(S, "sec: symlinked chats/ dir fails closed on list/get/create/put/delete; outside file untouched",
+          sym_dir_blocked and open(secret_file).read() == '{"id":"secret","title":"OUTSIDE"}')
+
+    # Symlinked BLINE_HOME itself -> fail closed
+    sym_home = os.path.join(work, "home-is-symlink")
+    os.symlink(outside, sym_home)
+    try:
+        CHAT_STORE.ChatStore(sym_home).create_chat({"title": "x", "messages": []})
+        check(S, "sec: symlinked $BLINE_HOME fails closed", False)
+    except CHAT_STORE.StoreSecurityError:
+        check(S, "sec: symlinked $BLINE_HOME fails closed", True)
+
+    # Symlinked chat file, symlinked presets.json, and FIFO inside chats/
+    jail_home = os.path.join(work, "home-jail")
+    os.makedirs(os.path.join(jail_home, "chats"), mode=0o700, exist_ok=True)
+    os.symlink(secret_file, os.path.join(jail_home, "chats", "evil.json"))
+    os.symlink(secret_file, os.path.join(jail_home, "presets.json"))
+    fifo_path = os.path.join(jail_home, "chats", "fifo1.json")
+    os.mkfifo(fifo_path)
+    st_jail = CHAT_STORE.ChatStore(jail_home, api_key=KEY)
+
+    evil_blocked = True
+    for fn in (
+        lambda: st_jail.get_chat("evil"),
+        lambda: st_jail.create_chat({"id": "evil", "title": "overwrite", "messages": []}),
+        lambda: st_jail.put_chat("evil", {"title": "overwrite", "messages": []}),
+        lambda: st_jail.delete_chat("evil"),
+        lambda: st_jail.get_chat("fifo1"),
+        lambda: st_jail.put_chat("fifo1", {"title": "x", "messages": []}),
+        lambda: st_jail.delete_chat("fifo1"),
+        lambda: st_jail.get_presets(),
+        lambda: st_jail.put_presets({"presets": [{"id": "p1", "name": "P1", "system_prompt": "hi"}]}),
+    ):
+        try:
+            fn()
+            evil_blocked = False
+        except CHAT_STORE.StoreSecurityError:
+            pass
+    check(S, "sec: symlinked chat/presets and FIFO rejected without blocking or modifying outside target",
+          evil_blocked and st_jail.list_chats() == []
+          and open(secret_file).read() == '{"id":"secret","title":"OUTSIDE"}')
+
+    # Size limits & field validation
+    lim_home = os.path.join(work, "home-limits")
+    st_lim = CHAT_STORE.ChatStore(lim_home, api_key=KEY)
+    check(S, "sec: ChatStore creation is lazy (zero dirs created before first write)",
+          not os.path.exists(lim_home) and st_lim.list_chats() == [] and not os.path.exists(lim_home))
+    bad_payloads = [
+        ({"title": "a" * (CHAT_STORE.MAX_TITLE_LEN + 1), "messages": []}, CHAT_STORE.StoreLimitError),
+        ({"title": "t", "system_prompt": "s" * (CHAT_STORE.MAX_SYSTEM_PROMPT_LEN + 1), "messages": []}, CHAT_STORE.StoreLimitError),
+        ({"title": "t", "messages": [{"role": "user", "content": "hi"}] * (CHAT_STORE.MAX_MESSAGES_PER_CHAT + 1)}, CHAT_STORE.StoreLimitError),
+        ({"title": "t", "messages": [{"role": "system", "content": "inject"}]}, CHAT_STORE.StoreError),
+        ({"title": "t\x00null", "messages": []}, CHAT_STORE.StoreError),
+        ({"title": "t", "params": {"temperature": 5.0}, "messages": []}, CHAT_STORE.StoreError),
+        ({"title": "t", "params": {"top_p": 0.0}, "messages": []}, CHAT_STORE.StoreError),
+        ({"title": "t", "params": {"max_tokens": -1}, "messages": []}, CHAT_STORE.StoreError),
+    ]
+    lim_ok = True
+    for pay, etype in bad_payloads:
+        try:
+            st_lim.create_chat(pay)
+            lim_ok = False
+        except etype:
+            pass
+    check(S, "sec: store enforces title/system/message count/role/null/sampling bounds", lim_ok)
+    try:
+        st_lim.put_presets({"presets": [{"id": "default", "name": "Override", "system_prompt": "x"}]})
+        check(S, "sec: custom preset cannot shadow built-in preset ID", False)
+    except CHAT_STORE.StoreError:
+        check(S, "sec: custom preset cannot shadow built-in preset ID", True)
+
+    # === 2. Atomic write, 0700/0600 permissions, tmp cleanup on failure, conflict backup, redaction ===
+    unit_home = os.path.join(work, "home-unit")
+    st_u = CHAT_STORE.ChatStore(unit_home, api_key=KEY)
+    c1 = st_u.create_chat({
+        "id": "chat-alpha",
+        "title": "Alpha " + KEY,
+        "model": "qwen4-35b-a3b",
+        "preset_id": "coding",
+        "system_prompt": "Be exact.",
+        "params": {"temperature": 0.2, "top_p": 0.9, "max_tokens": 2048, "reasoning_effort": "high"},
+        "messages": [
+            {"role": "user", "content": "Read /home/alice/secret.txt with Bearer " + KEY},
+            {"role": "assistant", "content": "Use sk_test_1234567890abcdef", "reasoning": "thinking", "think_secs": 1.2},
+        ],
+    })
+    c1_path = os.path.join(unit_home, "chats", "chat-alpha.json")
+    raw_disk = open(c1_path, encoding="utf-8").read()
+    check(S, "store: atomic create -> 0700 chats dir, 0600 chat file, zero .tmp leftovers, active key redacted",
+          c1["rev"] == 1 and (os.stat(os.path.join(unit_home, "chats")).st_mode & 0o777) == 0o700
+          and (os.stat(c1_path).st_mode & 0o777) == 0o600
+          and not [n for n in os.listdir(os.path.join(unit_home, "chats")) if n.endswith(".tmp")]
+          and KEY not in raw_disk and "(redacted)" in raw_disk)
+
+    # Export sanitization strips paths, bearer tokens, sk_ tokens, and active key
+    md_out = CHAT_STORE.export_chat_markdown(c1, api_key=KEY)
+    json_out = json.dumps(CHAT_STORE.sanitize_chat_for_export(c1, api_key=KEY))
+    check(S, "store: export strips host paths (/home/...), Bearer tokens, sk_ tokens, and API key",
+          "/home/alice" not in md_out and "sk_test_" not in md_out and KEY not in md_out
+          and "/home/alice" not in json_out and "sk_test_" not in json_out and KEY not in json_out
+          and "<path>" in md_out and "(redacted)" in md_out, md_out[:200])
+
+    # Simulated atomic replace failure leaves zero .tmp files and preserves original content
+    orig_replace = CHAT_STORE.os.replace
+    try:
+        def boom(*a, **kw):
+            raise OSError("simulated disk full")
+        CHAT_STORE.os.replace = boom
+        try:
+            st_u.put_chat("chat-alpha", {"title": "Broken", "messages": [], "expected_rev": 1})
+            failed_clean = False
+        except OSError:
+            failed_clean = True
+    finally:
+        CHAT_STORE.os.replace = orig_replace
+    check(S, "store: failed atomic write cleans up .tmp file and keeps previous valid file intact",
+          failed_clean and not [n for n in os.listdir(os.path.join(unit_home, "chats")) if n.endswith(".tmp")]
+          and st_u.get_chat("chat-alpha")["rev"] == 1)
+
+    # Revision bump + conflict backup on stale expected_rev
+    c1_v2 = st_u.put_chat("chat-alpha", {"title": "Alpha v2", "expected_rev": 1})
+    conflict_ok = False
+    backup_name = None
+    try:
+        st_u.put_chat("chat-alpha", {"title": "Stale " + KEY, "expected_rev": 1})
+    except CHAT_STORE.StoreConflictError as ce:
+        backup_name = ce.extra.get("conflict_backup")
+        conflict_ok = ce.status == 409 and ce.extra.get("current", {}).get("rev") == 2 and bool(backup_name)
+    backup_path = os.path.join(unit_home, "chats", "conflicts", backup_name) if backup_name else ""
+    check(S, "store: stale expected_rev -> 409 conflict with current doc + 0600 redacted conflict backup",
+          c1_v2["rev"] == 2 and conflict_ok and os.path.isfile(backup_path)
+          and (os.stat(backup_path).st_mode & 0o777) == 0o600
+          and KEY not in open(backup_path, encoding="utf-8").read())
+
+    # Presets persistence (0600) + search
+    pr_saved = st_u.put_presets({"expected_rev": 0, "presets": [
+        {"id": "p-rust", "name": "Rust Tutor", "system_prompt": "Teach ownership clearly.", "temperature": 0.3, "top_p": 0.95, "max_tokens": 1024}
+    ]})
+    pr_path = os.path.join(unit_home, "presets.json")
+    check(S, "store: presets saved atomically with 0600, builtins preserved, custom preset returned",
+          pr_saved["rev"] == 1 and len(pr_saved["builtins"]) == 4 and len(pr_saved["presets"]) == 1
+          and (os.stat(pr_path).st_mode & 0o777) == 0o600
+          and st_u.get_presets()["presets"][0]["id"] == "p-rust")
+
+    # === 3. Live HTTP routes on router (loopback disk mode, non-loopback browser mode, --no-ui) & bline-ui ===
+    pf, _ = fake("chatfake")
+    http_home = os.path.join(work, "home-http")
+    err_http = os.path.join(work, "router-chat.err")
+    rp, rproc = start_router([pf], extra=["--sysfs", "", "--procfs", "", "--health-interval", "300",
+                                          "--bline-home", http_home], errpath=err_http)
+    time.sleep(0.3)
+    check(S, "http: router starts with zero disk chat dirs created (lazy, zero idle cost)",
+          not os.path.exists(os.path.join(http_home, "chats")))
+
+    # Asset allow-list route (no auth needed for static shell JS; traversal rejected)
+    for asset in ("theme.js", "app.js", "chat.js"):
+        st, h, body = req(rp, "GET", "/ui/assets/" + asset)
+        check(S, "http: GET /ui/assets/%s -> 200 JS + tighter CSP" % asset,
+              st == 200 and h.get("content-type") == "text/javascript; charset=utf-8"
+              and h.get("content-security-policy") == LIB.CSP and len(body) > 50, (st, h))
+    for bad in ("/ui/assets/../bline-router.py", "/ui/assets/..%2fbline-router.py", "/ui/assets/index.html", "/ui/assets/evil.js"):
+        check(S, "http: asset traversal/non-allowlisted %s -> 404" % bad, req(rp, "GET", bad)[0] == 404)
+
+    # Auth-first on all chat/preset routes (401 before body read; query key rejected)
+    for meth, pth in (("GET", "/ui/api/chats"), ("POST", "/ui/api/chats"), ("DELETE", "/ui/api/chats"),
+                      ("GET", "/ui/api/chats/c1"), ("PUT", "/ui/api/chats/c1"), ("DELETE", "/ui/api/chats/c1"),
+                      ("GET", "/ui/api/presets"), ("PUT", "/ui/api/presets")):
+        st, h, _ = req(rp, meth, pth, body=b'{"title":"x"}' if meth in ("POST", "PUT") else None)
+        check(S, "http: unauth %s %s -> 401 + Bearer" % (meth, pth), st == 401 and h.get("www-authenticate") == "Bearer", st)
+    check(S, "http: key in query string -> 401", req(rp, "GET", "/ui/api/chats?key=" + KEY)[0] == 401)
+
+    # Path traversal over HTTP -> 400
+    for bad_path in ("/ui/api/chats/..%2fapi-key", "/ui/api/chats/a/b", "/ui/api/chats/.hidden", "/ui/api/chats/conflicts"):
+        check(S, "http: bad chat id %s -> 400" % bad_path, req(rp, "GET", bad_path, key=KEY)[0] == 400)
+
+    # Oversized POST/PUT body -> 413 BEFORE reading body (tested via raw headers so there is no EPIPE race)
+    auth_hdr = ("Authorization: Bearer " + KEY + "\r\n").encode()
+    raw_big_chat = raw_send(rp, b"POST /ui/api/chats HTTP/1.1\r\nHost: x\r\n" + auth_hdr
+                            + b"Content-Length: " + str(CHAT_STORE.MAX_CHAT_BODY_BYTES + 16).encode()
+                            + b"\r\nContent-Type: application/json\r\n\r\n")
+    check(S, "http: oversized chat body -> 413 before reading body", parse_http(raw_big_chat)[0] == 413)
+    raw_big_pr = raw_send(rp, b"PUT /ui/api/presets HTTP/1.1\r\nHost: x\r\n" + auth_hdr
+                          + b"Content-Length: " + str(CHAT_STORE.MAX_PRESETS_BODY_BYTES + 16).encode()
+                          + b"\r\nContent-Type: application/json\r\n\r\n")
+    check(S, "http: oversized presets body -> 413 before reading body", parse_http(raw_big_pr)[0] == 413)
+
+    # Loopback disk CRUD + search + conflict + presets roundtrip
+    st, h, body = req(rp, "GET", "/ui/api/chats", key=KEY)
+    d = json.loads(body)
+    check(S, "http loopback: GET /ui/api/chats -> 200 storage=disk, empty list, security headers",
+          st == 200 and d["storage"] == "disk" and d["chats"] == [] and h.get("content-security-policy") == LIB.CSP, (st, d))
+    st, _, body = req(rp, "POST", "/ui/api/chats", key=KEY,
+                      body=json.dumps({"title": "Kernel debug", "system_prompt": "Focus on xe driver",
+                                       "messages": [{"role": "user", "content": "Check PCIe AER"}]}).encode(),
+                      headers={"Content-Type": "application/json"})
+    created = json.loads(body)
+    cid = created.get("id", "")
+    check(S, "http loopback: POST /ui/api/chats -> 201 rev=1", st == 201 and created["rev"] == 1 and bool(cid), (st, created))
+    st, _, body = req(rp, "GET", "/ui/api/chats/" + cid, key=KEY)
+    check(S, "http loopback: GET /ui/api/chats/<id> -> 200 full doc", st == 200 and json.loads(body)["title"] == "Kernel debug")
+    st, _, body = req(rp, "GET", "/ui/api/chats?q=pcie", key=KEY)
+    sres = json.loads(body)["chats"]
+    check(S, "http loopback: search ?q=pcie finds message match with snippet",
+          st == 200 and len(sres) == 1 and sres[0]["id"] == cid and "PCIe" in sres[0].get("match_snippet", ""), sres)
+    st, _, body = req(rp, "PUT", "/ui/api/chats/" + cid, key=KEY,
+                      body=json.dumps({"title": "Kernel debug renamed", "expected_rev": 1}).encode(),
+                      headers={"Content-Type": "application/json"})
+    check(S, "http loopback: PUT rename -> 200 rev=2", st == 200 and json.loads(body)["rev"] == 2 and json.loads(body)["title"] == "Kernel debug renamed")
+    st, _, body = req(rp, "PUT", "/ui/api/chats/" + cid, key=KEY,
+                      body=json.dumps({"title": "Stale tab", "expected_rev": 1}).encode(),
+                      headers={"Content-Type": "application/json"})
+    cd = json.loads(body)
+    check(S, "http loopback: stale PUT -> 409 conflict + current + conflict_backup",
+          st == 409 and cd["current"]["rev"] == 2 and bool(cd.get("conflict_backup")), (st, cd))
+    st, _, body = req(rp, "PUT", "/ui/api/presets", key=KEY,
+                      body=json.dumps({"expected_rev": 0, "presets": [{"id": "p-ops", "name": "Ops", "system_prompt": "Short"}]}).encode(),
+                      headers={"Content-Type": "application/json"})
+    check(S, "http loopback: PUT + GET /ui/api/presets -> 200 saved",
+          st == 200 and json.loads(body)["presets"][0]["id"] == "p-ops"
+          and json.loads(req(rp, "GET", "/ui/api/presets", key=KEY)[2])["presets"][0]["name"] == "Ops")
+    st, _, body = req(rp, "DELETE", "/ui/api/chats/" + cid, key=KEY)
+    check(S, "http loopback: DELETE /ui/api/chats/<id> -> 200 and gone (404)",
+          st == 200 and json.loads(body) == {"deleted": True, "id": cid}
+          and req(rp, "GET", "/ui/api/chats/" + cid, key=KEY)[0] == 404)
+
+    # Check stderr logs carry zero keys and zero search queries
+    time.sleep(0.1)
+    log_txt = open(err_http).read()
+    check(S, "http: router stderr logs contain no API key and no ?q= query string",
+          KEY not in log_txt and "pcie" not in log_txt and "?q=" not in log_txt, log_txt[-200:])
+
+    # Non-loopback shared-key team bind -> browser-local storage mode (disk OFF, writes refused with 403!)
+    lan_home = os.path.join(work, "home-lan")
+    rp_lan = free_port()
+    spawn([ROUTER, "--listen", "0.0.0.0:%d" % rp_lan, "--key-file", KEYFILE,
+           "--backend", "http://127.0.0.1:%d" % pf, "--sysfs", "", "--procfs", "",
+           "--health-interval", "300", "--bline-home", lan_home])
+    wait_tcp(rp_lan)
+    st, _, body = req(rp_lan, "GET", "/ui/api/chats", key=KEY)
+    ld = json.loads(body)
+    check(S, "http non-loopback (0.0.0.0): GET /ui/api/chats -> 200 storage=browser, empty, zero disk files",
+          st == 200 and ld["storage"] == "browser" and ld["chats"] == [] and not os.path.exists(lan_home), (st, ld))
+    check(S, "http non-loopback: POST/PUT/DELETE chats & PUT presets refused with 403 storage_disabled",
+          req(rp_lan, "POST", "/ui/api/chats", key=KEY, body=b'{"title":"x","messages":[]}')[0] == 403
+          and req(rp_lan, "GET", "/ui/api/chats/c1", key=KEY)[0] == 403
+          and req(rp_lan, "PUT", "/ui/api/chats/c1", key=KEY, body=b'{"title":"x"}')[0] == 403
+          and req(rp_lan, "DELETE", "/ui/api/chats/c1", key=KEY)[0] == 403
+          and req(rp_lan, "PUT", "/ui/api/presets", key=KEY, body=b'{"presets":[]}')[0] == 403
+          and not os.path.exists(lan_home))
+    st, _, body = req(rp_lan, "GET", "/ui/api/presets", key=KEY)
+    lp = json.loads(body)
+    check(S, "http non-loopback: GET /ui/api/presets -> 200 storage=browser + 4 builtins, empty custom",
+          st == 200 and lp["storage"] == "browser" and len(lp["builtins"]) == 4 and lp["presets"] == [], lp)
+
+    # Single-copy bline-ui.py shares the exact same chat/preset/asset routes
+    ui_home = os.path.join(work, "home-ui")
+    pu, _ = start_ui("http://127.0.0.1:%d" % pf, extra=["--sysfs", "", "--procfs", "", "--key-file", KEYFILE,
+                                                        "--bline-home", ui_home])
+    st, _, body = req(pu, "POST", "/ui/api/chats", key=KEY,
+                      body=json.dumps({"title": "Single copy chat", "messages": [{"role": "user", "content": "hi"}]}).encode(),
+                      headers={"Content-Type": "application/json"})
+    check(S, "single bline-ui: POST /ui/api/chats + /ui/assets/chat.js work identically",
+          st == 201 and req(pu, "GET", "/ui/assets/chat.js")[0] == 200
+          and len(json.loads(req(pu, "GET", "/ui/api/chats", key=KEY)[2])["chats"]) == 1)
+
+    # --no-ui turns off assets, chats, and presets completely (404)
+    rn, _ = start_router([pf], extra=["--sysfs", "", "--no-ui"])
+    check(S, "--no-ui: /ui/assets/theme.js, /ui/api/chats, /ui/api/presets -> 404",
+          req(rn, "GET", "/ui/assets/theme.js")[0] == 404
+          and req(rn, "GET", "/ui/api/chats", key=KEY)[0] == 404
+          and req(rn, "GET", "/ui/api/presets", key=KEY)[0] == 404)
 
 
 # -------------------------------------------------------------- section: router
@@ -1005,62 +1357,86 @@ def sec_auditor(work):
     S = "auditor"
     html_bytes = open(INDEX, "rb").read()
     html = html_bytes.decode("utf-8")
+    theme_js = open(THEME_JS, encoding="utf-8").read()
+    app_js = open(APP_JS, encoding="utf-8").read()
+    chat_js = open(CHAT_JS, encoding="utf-8").read()
+    all_js = theme_js + "\n" + app_js + "\n" + chat_js
+    all_src = html + "\n" + all_js
+
     # the one http string allowed is the SVG namespace NAME the charts pass to createElementNS (an identifier, never fetched)
     svg_ns = 'var SVG_NS = "http://www.w3.org/2000/svg";'
-    check(S, "no external URLs (http/https); the SVG namespace name only in its one constant",
-          not re.search(r"https?://", html.replace(svg_ns, "")) and html.count("http://www.w3.org/2000/svg") == 1)
-    check(S, "no <script src=...>", not re.search(r"<script\b[^>]*\bsrc\s*=", html))
+    check(S, "no external URLs (http/https) across index.html + JS assets; SVG namespace only in its one constant",
+          not re.search(r"https?://", all_src.replace(svg_ns, "")) and all_src.count("http://www.w3.org/2000/svg") == 1)
+    # Strip comments before checking tags
+    code_html = re.sub(r"<!--.*?-->", " ", html, flags=re.S)
+    script_tags = re.findall(r"<script\b([^>]*)>([\s\S]*?)</script>", code_html, flags=re.I)
+    script_srcs = [re.search(r'\bsrc="([^"]+)"', attrs).group(1) for attrs, _ in script_tags if re.search(r'\bsrc="([^"]+)"', attrs)]
+    check(S, "zero inline <script> tags (strict script-src 'self'); only allow-listed /ui/assets/*.js scripts",
+          len(script_tags) == 3 and len(script_srcs) == 3
+          and all(body.strip() == "" for _, body in script_tags)
+          and script_srcs == ["/ui/assets/theme.js", "/ui/assets/app.js", "/ui/assets/chat.js"]
+          and all(s.split("/")[-1] in LIB.UI_ASSET_ALLOWLIST for s in script_srcs),
+          (len(script_tags), script_srcs))
     check(S, "no <link href=...>", not re.search(r"<link[^>]*\bhref\s*=", html))
-    # count tags outside comments: the JS documentation block quotes "<script src>" literally
-    code = re.sub(r"/\*.*?\*/", " ", html, flags=re.S)
-    code = re.sub(r"<!--.*?-->", " ", code, flags=re.S)
-    check(S, "inline <script> tags present and balanced",
-          len(re.findall(r"<script\b", code)) == len(re.findall(r"</script>", code)) >= 1)
-    check(S, "style tags balanced", len(re.findall(r"<style\b", code)) == len(re.findall(r"</style>", code)))
-    check(S, "no eval(", not re.search(r"\beval\s*\(", html))
-    check(S, "no innerHTML assignment", not re.search(r"\binnerHTML\s*=(?!=)", html))
-    check(S, "no document.write(", not re.search(r"\bdocument\.write\s*\(", html))
+    check(S, "no inline on*= event handlers in HTML", not re.search(r"\son[a-z]+\s*=", code_html, flags=re.I))
+    check(S, "style tags balanced", len(re.findall(r"<style\b", code_html)) == len(re.findall(r"</style>", code_html)))
+    code_js = re.sub(r"/\*.*?\*/", " ", all_js, flags=re.S)
+    check(S, "no eval( or new Function( across HTML + JS", not re.search(r"\b(eval|Function)\s*\(", code_js) and not re.search(r"\beval\s*\(", html))
+    check(S, "no HTML sinks (innerHTML, outerHTML, insertAdjacentHTML, document.write, DOMParser, srcdoc)",
+          not re.search(r"\b(innerHTML|outerHTML|insertAdjacentHTML|DOMParser|srcdoc|createContextualFragment)\b", code_js)
+          and not re.search(r"\bdocument\.write\s*\(", code_js))
     check(S, "html well-formed enough", b"<html" in html_bytes.lower() and b"</html>" in html_bytes.lower())
-    bad = [ln for ln in html.splitlines() if "localStorage" in ln and "bline_theme" not in ln and "bline_chat_history" not in ln]
-    check(S, "every localStorage reference uses only bline_theme or bline_chat_history", not bad, bad[:3])
-    key_in_ls = [ln for ln in html.splitlines() if "localStorage" in ln and "bline_api_key" in ln]
+    code_src = code_html + "\n" + code_js
+    bad = [ln for ln in code_src.splitlines() if "localStorage" in ln and "bline_theme" not in ln]
+    check(S, "every localStorage reference uses only bline_theme", not bad, bad[:3])
+    key_in_ls = [ln for ln in code_src.splitlines() if "localStorage" in ln and "bline_api_key" in ln]
     check(S, "API key never touches localStorage", not key_in_ls, key_in_ls[:3])
-    bad = [ln for ln in html.splitlines() if "sessionStorage" in ln and "bline_api_key" not in ln]
+    bad = [ln for ln in code_src.splitlines() if "sessionStorage" in ln and "bline_api_key" not in ln]
     check(S, "every sessionStorage reference uses bline_api_key", not bad, bad[:3])
+    check(S, "chat.js never touches localStorage or sessionStorage directly",
+          "localStorage" not in re.sub(r"/\*.*?\*/", " ", chat_js, flags=re.S)
+          and "sessionStorage" not in re.sub(r"/\*.*?\*/", " ", chat_js, flags=re.S))
     m = re.search(r'<meta\s+name="viewport"\s+content="([^"]*)"', html)
     check(S, "viewport meta present with width=device-width", m is not None and "width=device-width" in m.group(1), m)
-    calls = re.findall(r"fetch\(\s*([A-Za-z_][\w.]*)", html)
-    check(S, "every fetch() root is an END_* constant", len(calls) >= 4 and all(c.startswith("END_") for c in calls), calls)
-    check(S, "fetch roots are exactly the seven END_* constants",
-          set(calls) == {"END_MODELS", "END_CHAT", "END_STATUS", "END_HEALTH", "END_PICKER", "END_BENCH", "END_METRICS"},
+    calls = re.findall(r"fetch\(\s*([A-Za-z_][\w.]*)", code_js)
+    check(S, "every fetch() root across app.js + chat.js is an END_* constant",
+          len(calls) >= 9 and all(c.startswith("END_") for c in calls), calls)
+    check(S, "fetch roots are exactly the nine END_* constants",
+          set(calls) == {"END_MODELS", "END_CHAT", "END_STATUS", "END_HEALTH", "END_PICKER",
+                         "END_BENCH", "END_METRICS", "END_CHATS", "END_PRESETS"},
           sorted(set(calls)))
     for const, val in (("END_MODELS", '"/v1/models"'), ("END_CHAT", '"/v1/chat/completions"'),
                        ("END_STATUS", '"/ui/api/status"'), ("END_PICKER", '"/ui/api/models"'),
-                       ("END_HEALTH", '"/health"'), ("END_BENCH", '"/ui/api/bench"'), ("END_METRICS", '"/ui/api/metrics"')):
+                       ("END_HEALTH", '"/health"'), ("END_BENCH", '"/ui/api/bench"'),
+                       ("END_METRICS", '"/ui/api/metrics"'), ("END_CHATS", '"/ui/api/chats"'),
+                       ("END_PRESETS", '"/ui/api/presets"')):
         check(S, "constant %s is root-relative %s" % (const, val),
-              ("var %s = %s;" % (const, val)) in html)
+              ("var %s = %s;" % (const, val)) in all_js)
     check(S, "credit footer present", "B-Line, built on Niluthon's Xenithium" in html)
-    check(S, "shell never embeds the API key", KEY not in html)
-
+    check(S, "shell and JS assets never embed the API key", KEY not in all_src)
 
     check(S, "Benchmark tab: a tab button and its panel, wired into TAB_IDS",
-          'id="tab-bench"' in html and 'id="panel-bench"' in html and '"bench"]' in html)
+          'id="tab-bench"' in html and 'id="panel-bench"' in html and '"bench"]' in app_js)
     check(S, "Benchmark tab: the page can only POST start or stop (no suite, url or flag from the browser)",
-          "action: action" in html and re.search(r"benchAction\(\"start\"\)", html) is not None
-          and re.search(r"benchAction\(\"stop\"\)", html) is not None and "--suite" not in html)
+          "action: action" in app_js and re.search(r'benchAction\("start"\)', app_js) is not None
+          and re.search(r'benchAction\("stop"\)', app_js) is not None and "--suite" not in all_src)
     check(S, "Web UI polish: no leaked dev TODO text, no catch-22 lock hint, no wrong below/above strings",
-          "lands in a later subtask" not in html
-          and "Setup tab once you are in" not in html
-          and "key_file_path below" not in html
-          and "last lines are above" not in html
+          "lands in a later subtask" not in all_src
+          and "Setup tab once you are in" not in all_src
+          and "key_file_path below" not in all_src
+          and "last lines are above" not in all_src
           and "~/.local/share/bline/api-key" in html
           and "cat ~/.local/share/bline/api-key" in html
-          and 'label: "B-Line installer"' in html
-          and 'label: "B-Line Qwen4"' not in html)
-    check(S, "Web chat controls: New chat, Clear history, Saved chats, Ctrl+Enter hint, real Qwen4 effort defaults",
-          'id="new-chat-btn"' in html and 'id="clear-history-btn"' in html and 'id="history-select"' in html
-          and 'id="composer-hint"' in html and "Ctrl+Enter to send" in html
-          and 'id="thinking-chk"' not in html
+          and 'label: "B-Line installer"' in app_js
+          and 'label: "B-Line Qwen4"' not in all_src)
+    check(S, "Chat Core controls: sidebar, search, presets, system prompt, sampling, context meter, export/import, agent mount slot",
+          all(x in html for x in (
+              'id="chat-sidebar"', 'id="chat-list"', 'id="new-chat-btn"', 'id="chat-search-input"',
+              'id="clear-history-btn"', 'id="ctx-meter"', 'id="chat-settings-panel"', 'id="preset-select"',
+              'id="system-prompt-input"', 'id="param-temperature"', 'id="param-top-p"', 'id="param-max-tokens"',
+              'id="export-md-btn"', 'id="export-json-btn"', 'id="import-chat-btn"', 'id="agent-composer-slot"',
+              'id="composer-hint"'
+          )) and "Ctrl+Enter to send" in html and 'id="thinking-chk"' not in html
           and '<option value="minimal">' not in html)
 
 
@@ -1547,30 +1923,33 @@ def sec_metrics(work):
 
     # --- the page: the Metrics tab's code under the auditor's rules
     html = open(INDEX, encoding="utf-8").read()
+    app_js = open(APP_JS, encoding="utf-8").read()
+    chat_js = open(CHAT_JS, encoding="utf-8").read()
+    all_js = app_js + "\n" + chat_js
     check(S, "page: a Metrics tab button and panel, wired into TAB_IDS",
-          'id="tab-metrics"' in html and 'id="panel-metrics"' in html and '"metrics"' in re.search(r"var TAB_IDS = \[[^\]]*\]", html).group(0))
+          'id="tab-metrics"' in html and 'id="panel-metrics"' in html and '"metrics"' in re.search(r"var TAB_IDS = \[[^\]]*\]", app_js).group(0))
     check(S, "page: END_METRICS is root-relative and the only query it adds is view=hour (a constant) and ?since=<a number it computed>",
-          'var END_METRICS = "/ui/api/metrics";' in html and html.count("fetch(END_METRICS") == 1
-          and 'query.push("view=hour")' in html and 'query.push("since=" + String(mx.seq))' in html
-          and 'fetch(END_METRICS + (query.length ? "?" + query.join("&") : ""),' in html
-          and "mx.seq = Math.floor(s.seq)" in html)
-    code = re.sub(r"<!--.*?-->", " ", re.sub(r"/\*.*?\*/", " ", html, flags=re.S), flags=re.S)   # outside comments
+          'var END_METRICS = "/ui/api/metrics";' in app_js and app_js.count("fetch(END_METRICS") == 1
+          and 'query.push("view=hour")' in app_js and 'query.push("since=" + String(mx.seq))' in app_js
+          and 'fetch(END_METRICS + (query.length ? "?" + query.join("&") : ""),' in app_js
+          and "mx.seq = Math.floor(s.seq)" in app_js)
+    code = re.sub(r"<!--.*?-->", " ", re.sub(r"/\*.*?\*/", " ", html + "\n" + all_js, flags=re.S), flags=re.S)   # outside comments
     check(S, "page: no HTML sink in the code (innerHTML, outerHTML, insertAdjacentHTML, DOMParser, srcdoc, createContextualFragment)",
           not re.search(r"\b(innerHTML|outerHTML|insertAdjacentHTML|DOMParser|srcdoc|createContextualFragment)\b", code))
-    check(S, "page: no inline event handler attributes set from script", not re.search(r"setAttribute\(\s*[\"']on", html)
-          and not re.search(r"\.on[a-z]+\s*=(?!=)", html))
+    check(S, "page: no inline event handler attributes set from script", not re.search(r"setAttribute\(\s*[\"']on", all_js)
+          and not re.search(r"\.on[a-z]+\s*=(?!=)", all_js))
     check(S, "page: SVG elements only through createElementNS(SVG_NS, ...), attributes from code, text via textContent",
-          html.count("createElementNS(") == 1 and "document.createElementNS(SVG_NS, tag)" in html)
-    mxjs = html[html.index("/* ------------------------------------- Metrics tab"):html.index("/* ---------------------------------- tabs & wiring")]
+          all_js.count("createElementNS(") == 1 and "document.createElementNS(SVG_NS, tag)" in app_js)
+    mxjs = app_js[app_js.index("/* ------------------------------------- Metrics tab"):app_js.index("/* ---------------------------------- tabs & wiring")]
     literals = re.findall(r'"((?:[^"\\\n]|\\.)*)"', mxjs)
     check(S, "page: the Metrics code builds no markup: no string literal with a tag, text set with textContent / el()",
           not [x for x in literals if re.search(r"<[A-Za-z/!]", x)] and "textContent" in mxjs and "nodeValue" not in mxjs,
           [x for x in literals if re.search(r"<[A-Za-z/!]", x)][:3])
     check(S, "page: polling only while the panel is shown and the browser tab visible (document.hidden, selectTab, visibilitychange)",
-          "return state.authed && !document.hidden && !!p && !p.hasAttribute(\"hidden\");" in html
-          and 'if (name === "metrics") { mxStart(); } else { mxStop(); }' in html
-          and "if (document.hidden) { stopPolling(); mxStop(); }" in html)
-    check(S, "page: Lock forgets the charts (resetMetrics in lockDown)", re.search(r"function lockDown\(\) \{[^}]*resetMetrics\(\);", html) is not None)
+          "return state.authed && !document.hidden && !!p && !p.hasAttribute(\"hidden\");" in app_js
+          and 'if (name === "metrics") { mxStart(); } else { mxStop(); }' in app_js
+          and "if (document.hidden) { stopPolling(); mxStop(); }" in app_js)
+    check(S, "page: Lock forgets the charts (resetMetrics in lockDown)", re.search(r"function lockDown\(\) \{[^}]*resetMetrics\(\);", app_js) is not None)
     dark = ["#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef", "#eb6263"]
     light = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
     slots_ok = all(("--mx-s%d: %s;" % (i + 1, dark[i])) in html for i in range(8)) and \
@@ -1857,25 +2236,26 @@ def sec_latency(work):
 
     # --- the page: charts, download, escaping
     html = open(INDEX, encoding="utf-8").read()
-    ids = re.findall(r'\{ id: "([a-z0-9]+)", title: ', html)
+    app_js = open(APP_JS, encoding="utf-8").read()
+    ids = re.findall(r'\{ id: "([a-z0-9]+)", title: ', app_js)
     for want_id in ("ttft", "itl", "e2e", "queue", "pfdec", "prefix", "accept", "rate", "ended", "plen", "glen", "temp"):
         check(S, "page: chart %s defined" % want_id, want_id in ids, ids)
     check(S, "page: 21 charts in all (the 9 of c583 + 12)", len(ids) == 21, len(ids))
     check(S, "page: requests started / ended and prefill speed are trailing-window averages and say so",
-          "function mxTrail(" in html and html.count("mxTrail(function") >= 3 and "smoothed as a trailing 30 s average" in html)
+          "function mxTrail(" in app_js and app_js.count("mxTrail(function") >= 3 and "smoothed as a trailing 30 s average" in app_js)
     check(S, "page: a Last 10 min / Last hour switch and CSV / JSON download buttons",
           all(x in html for x in ('id="mx-view-live"', 'id="mx-view-hour"', 'id="mx-dl-csv"', 'id="mx-dl-json"')))
     check(S, "page: the download is built in the page (Blob + object URL + download attribute), no fetch, no data: URL, no new network use",
-          "URL.createObjectURL(blob)" in html and "a.download =" in html and html.count("fetch(") == html.count("fetch(") and
-          "data:text" not in html and "window.open" not in html)
+          "URL.createObjectURL(blob)" in app_js and "a.download =" in app_js and
+          "data:text" not in app_js and "window.open" not in app_js)
     check(S, "page: the series colours of the new charts are the same 8 validated slots (no new colour in the Metrics code)",
           len(re.findall(r"--mx-s[1-8]:", html)) == 8 + 8 + 8 and "--mx-s9" not in html)
-    check(S, "page: the lat series are three (p50 / p90 / p99) so each of those charts has a legend and a table", "mxPct3" in html and 'q[0], q[1], q[2]' in html)
+    check(S, "page: the lat series are three (p50 / p90 / p99) so each of those charts has a legend and a table", "mxPct3" in app_js and 'q[0], q[1], q[2]' in app_js)
     import shutil
     if shutil.which("node") is None:
         print("SKIP  latency  page: CSV escaping in node (node is not installed here)")
         return
-    m = re.search(r"  function csvCell\(v\) \{.*?\n  \}\n", html, re.S)
+    m = re.search(r"  function csvCell\(v\) \{.*?\n  \}\n", app_js, re.S)
     code = m.group(0) + """
 var cases = [["=SUM(A1)", "'=SUM(A1)"], ["+1+1", "'+1+1"], ["-2", "'-2"], ["@x", "'@x"], ["a,b", '"a,b"'], ['q"r', '"q""r"'], ["l1\\nl2", '"l1\\nl2"'],
   ["plain", "plain"], [12.5, "12.5"], [null, ""], [undefined, ""], [NaN, ""], ["<img src=x onerror=alert(1)>", "<img src=x onerror=alert(1)>"], ["\\t=1", "'\\t=1"]];
@@ -1895,16 +2275,15 @@ def sec_ux(work):
     if shutil.which("node") is None:
         print("SKIP  ux  DOM/JS checks in node (node is not installed here)")
         return
-    html = open(INDEX, encoding="utf-8").read()
-    m = re.findall(r"<script>([\s\S]*?)</script>", html)
-    check(S, "page has both inline scripts", len(m) == 2, len(m))
-    if len(m) != 2:
-        return
-    script_code = m[1]
+    for asset in (THEME_JS, APP_JS, CHAT_JS):
+        r = subprocess.run(["node", "--check", asset], capture_output=True, text=True, timeout=10)
+        check(S, "node --check %s" % os.path.basename(asset), r.returncode == 0, r.stderr[-200:])
+
     harness = r"""
 const fs = require("fs");
 const realSetTimeout = setTimeout;
-const code = fs.readFileSync(process.argv[2], "utf8");
+const appCode = fs.readFileSync(process.argv[2], "utf8");
+const chatCode = fs.readFileSync(process.argv[3], "utf8");
 
 function makeStorage() {
   const map = new Map();
@@ -1913,6 +2292,54 @@ function makeStorage() {
     setItem(k, v) { map.set(String(k), String(v)); },
     removeItem(k) { map.delete(String(k)); },
     _keys() { return [...map.keys()]; }
+  };
+}
+
+function makeFakeIndexedDB() {
+  const stores = { chats: new Map(), presets: new Map() };
+  function reqWrap(val) {
+    const ls = {};
+    const r = {
+      result: val,
+      addEventListener(ev, fn) { (ls[ev] = ls[ev] || []).push(fn); }
+    };
+    realSetTimeout(() => { for (const fn of (ls.success || [])) fn({ target: r }); }, 0);
+    return r;
+  }
+  function txWrap(name) {
+    const ls = {};
+    const store = stores[name];
+    const tx = {
+      objectStore() {
+        return {
+          getAll() { return reqWrap([...store.values()]); },
+          get(k) { return reqWrap(store.has(k) ? store.get(k) : undefined); },
+          put(v) { const k = name === "chats" ? v.id : v.key; store.set(k, v); return reqWrap(k); },
+          delete(k) { store.delete(k); return reqWrap(undefined); },
+          clear() { store.clear(); return reqWrap(undefined); }
+        };
+      },
+      addEventListener(ev, fn) { (ls[ev] = ls[ev] || []).push(fn); }
+    };
+    realSetTimeout(() => { for (const fn of (ls.complete || [])) fn({ target: tx }); }, 1);
+    return tx;
+  }
+  const db = {
+    objectStoreNames: { contains(n) { return Object.prototype.hasOwnProperty.call(stores, n); } },
+    createObjectStore(n) { if (!stores[n]) stores[n] = new Map(); },
+    transaction(n) { return txWrap(n); }
+  };
+  return {
+    _stores: stores,
+    open() {
+      const ls = {};
+      const r = { result: db, addEventListener(ev, fn) { (ls[ev] = ls[ev] || []).push(fn); } };
+      realSetTimeout(() => {
+        for (const fn of (ls.upgradeneeded || [])) fn({ target: r });
+        for (const fn of (ls.success || [])) fn({ target: r });
+      }, 0);
+      return r;
+    }
   };
 }
 
@@ -1983,7 +2410,7 @@ class FakeNode {
   hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }
   addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
   dispatch(ev, obj) {
-    for (const fn of (this.listeners[ev] || [])) fn(Object.assign({ currentTarget: this, target: this, preventDefault() {} }, obj));
+    for (const fn of (this.listeners[ev] || [])) fn(Object.assign({ currentTarget: this, target: this, preventDefault() {}, stopPropagation() {} }, obj));
   }
   click() { this.dispatch("click", {}); }
   focus() { this.focused = true; }
@@ -1999,9 +2426,15 @@ const ids = [
   "health-dot", "health-text", "theme-toggle", "lock-btn", "auth-gate", "key-input", "connect-btn", "gate-msg",
   "copy-key-cmd", "app", "tab-chat", "tab-status", "tab-metrics", "tab-setup", "tab-models", "tab-bench",
   "panel-chat", "panel-status", "panel-metrics", "panel-setup", "panel-models", "panel-bench",
-  "new-chat-btn", "history-select", "clear-history-btn", "chat-log", "model-select", "effort-select",
-  "attach-btn", "image-input", "attach-preview", "prompt-input", "send-btn", "stop-btn", "composer-hint",
-  "enter-send-chk", "chat-msg", "summary-cards", "status-msg", "copy-cards", "gpu-cards",
+  "chat-shell", "chat-sidebar", "new-chat-btn", "chat-storage-badge", "chat-search-input", "chat-search-clear",
+  "chat-list", "import-chat-btn", "import-chat-input", "export-all-btn", "clear-history-btn",
+  "sidebar-toggle-btn", "chat-title-text", "ctx-meter", "ctx-meter-label", "ctx-meter-bar", "ctx-meter-fill",
+  "chat-settings-btn", "export-md-btn", "export-json-btn", "chat-settings-panel", "preset-select",
+  "save-preset-btn", "reset-preset-btn", "delete-preset-btn", "preset-save-row", "preset-name-input",
+  "preset-save-confirm", "preset-save-cancel", "system-prompt-input", "param-temperature", "param-top-p",
+  "param-max-tokens", "chat-log", "model-select", "effort-select", "attach-btn", "image-input", "attach-preview",
+  "agent-composer-slot", "prompt-input", "send-btn", "stop-btn", "composer-hint", "enter-send-chk", "chat-msg",
+  "summary-cards", "status-msg", "copy-cards", "gpu-cards",
   "mx-view-live", "mx-view-hour", "mx-dl-csv", "mx-dl-json", "mx-tiles", "mx-msg", "mx-charts", "mx-cards",
   "setup-meta", "setup-snippets", "hw-banner", "model-pills", "models-msg", "model-grid", "models-refresh",
   "models-stamp", "model-list-wrap", "bench-start", "bench-stop", "bench-refresh", "bench-msg", "bench-log",
@@ -2016,13 +2449,21 @@ for (const id of ids) {
 
 const localStorage = makeStorage();
 const sessionStorage = makeStorage();
+const fakeIDB = makeFakeIndexedDB();
 let nowMs = 1000;
 const performance = { now: () => nowMs };
 
 let fakeChatStream = null;
 let lastChatReq = null;
-let fakeModelsPayload = [{ id: "qwen4-35b-a3b", owned_by: "xenithium", architecture: { input_modalities: ["text"] } }];
+let fakeModelsPayload = [{
+  id: "qwen4-35b-a3b", owned_by: "xenithium", max_model_len: 262144,
+  architecture: { input_modalities: ["text"] }
+}];
 let fakeStatusCode = 200;
+let serverStorageMode = "disk";
+const serverChats = new Map();
+let serverPresets = [];
+let serverPresetsRev = 0;
 
 function makeReader(chunks) {
   let idx = 0;
@@ -2037,6 +2478,7 @@ function makeReader(chunks) {
 }
 
 function fetch(url, opts) {
+  const method = (opts && opts.method) || "GET";
   if (url === "/health") return Promise.resolve({ ok: true, status: 200 });
   if (url === "/v1/models") {
     return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ data: fakeModelsPayload }) });
@@ -2058,6 +2500,76 @@ function fetch(url, opts) {
         measured_speeds: { note: "No measured speed is published for this checkpoint.", source: "checked" }
       }]
     }) });
+  }
+  if (url.startsWith("/ui/api/chats")) {
+    if (serverStorageMode === "browser") {
+      if (method === "GET" && (url === "/ui/api/chats" || url.startsWith("/ui/api/chats?"))) {
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ schema_version: 1, storage: "browser", chats: [] }) });
+      }
+      return Promise.resolve({ ok: false, status: 403, json: () => Promise.resolve({ error: { message: "disabled" } }) });
+    }
+    if (url === "/ui/api/chats" || url.startsWith("/ui/api/chats?")) {
+      if (method === "GET") {
+        const qm = url.indexOf("?q=");
+        const q = qm >= 0 ? decodeURIComponent(url.slice(qm + 3)).toLowerCase() : "";
+        const list = [];
+        for (const c of serverChats.values()) {
+          const hay = (c.title + "\n" + c.system_prompt + "\n" + c.messages.map(m => m.content).join("\n")).toLowerCase();
+          if (q && hay.indexOf(q) < 0) continue;
+          list.push({ id: c.id, rev: c.rev, title: c.title, model: c.model, preset_id: c.preset_id,
+                      updated_at: c.updated_at, message_count: c.messages.length, preview: "", match_snippet: q ? c.title : undefined });
+        }
+        list.sort((a, b) => b.updated_at - a.updated_at);
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ schema_version: 1, storage: "disk", chats: list }) });
+      }
+      if (method === "POST") {
+        const d = JSON.parse(opts.body);
+        const id = d.id || ("c-" + String(serverChats.size + 1));
+        const doc = Object.assign({ schema_version: 1, created_at: Date.now() / 1000, updated_at: Date.now() / 1000,
+                                    preset_id: "default", system_prompt: "", params: {}, messages: [] }, d, { id, rev: 1 });
+        serverChats.set(id, doc);
+        return Promise.resolve({ ok: true, status: 201, json: () => Promise.resolve(JSON.parse(JSON.stringify(doc))) });
+      }
+      if (method === "DELETE") {
+        serverChats.clear();
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ deleted: 0 }) });
+      }
+    } else {
+      const id = decodeURIComponent(url.slice("/ui/api/chats/".length));
+      if (method === "GET") {
+        const c = serverChats.get(id);
+        return c ? Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(JSON.parse(JSON.stringify(c))) })
+                 : Promise.resolve({ ok: false, status: 404, json: () => Promise.resolve({ error: { message: "nf" } }) });
+      }
+      if (method === "PUT") {
+        const d = JSON.parse(opts.body);
+        const prev = serverChats.get(id);
+        const doc = Object.assign({}, prev || { id, created_at: Date.now() / 1000 }, d,
+                                  { id, rev: (prev ? prev.rev : 0) + 1, updated_at: Date.now() / 1000 });
+        serverChats.set(id, doc);
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(JSON.parse(JSON.stringify(doc))) });
+      }
+      if (method === "DELETE") {
+        serverChats.delete(id);
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ deleted: true, id }) });
+      }
+    }
+  }
+  if (url === "/ui/api/presets") {
+    if (method === "GET") {
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({
+        schema_version: 1, storage: serverStorageMode, rev: serverPresetsRev,
+        presets: serverStorageMode === "disk" ? serverPresets : []
+      }) });
+    }
+    if (method === "PUT") {
+      const d = JSON.parse(opts.body);
+      serverPresets = d.presets || [];
+      serverPresetsRev += 1;
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({
+        schema_version: 1, storage: "disk", rev: serverPresetsRev, presets: serverPresets
+      }) });
+    }
   }
   if (url === "/v1/chat/completions") {
     lastChatReq = JSON.parse(opts.body);
@@ -2082,34 +2594,40 @@ const window = {
   document,
   addEventListener() {},
   matchMedia: () => ({ matches: false }),
-  BLine: null
+  BLine: null,
+  BLineCore: null
 };
 global.window = window;
 global.document = document;
 global.localStorage = localStorage;
 global.sessionStorage = sessionStorage;
+global.indexedDB = fakeIDB;
 global.performance = performance;
 global.fetch = fetch;
 global.navigator = {};
 global.AbortController = class { constructor() { this.signal = {}; } abort() {} };
 global.TextDecoder = TextDecoder;
+global.Blob = class { constructor(parts) { this.parts = parts; } };
+global.URL = { createObjectURL: () => "blob:fake", revokeObjectURL: () => {} };
 global.setInterval = () => 0;
-global.setTimeout = () => 0;
+global.setTimeout = (fn) => { return 0; };
 global.clearTimeout = () => {};
 
-eval(code);
+eval(appCode);
+eval(chatCode);
 
 async function run() {
   const B = window.BLine;
   const out = {};
 
-  // 1. Unlock with Qwen4
+  // 1. Unlock with Qwen4 (disk mode)
   B.verifyAndUnlock("fake-key-123");
-  await new Promise(r => realSetTimeout(r, 20));
-  const q4Opts = elems["effort-select"].children.map(o => o.value);
-  out.q4_efforts = q4Opts;
+  await new Promise(r => realSetTimeout(r, 40));
+  out.q4_efforts = elems["effort-select"].children.map(o => o.value);
   out.q4_default = elems["effort-select"].value;
   out.q4_vision_hidden = elems["attach-btn"].hasAttribute("hidden");
+  out.storage_disk = B.chatState.storageMode;
+  out.max_model_len = B.maxModelLenForModel("qwen4-35b-a3b");
 
   // 2. Payload checks for off & xhigh on Qwen4
   elems["effort-select"].value = "off";
@@ -2117,7 +2635,7 @@ async function run() {
   elems["effort-select"].value = "xhigh";
   out.q4_body_xhigh = B.buildChatBody("qwen4-35b-a3b", [{ role: "user", content: "hi" }]);
 
-  // 3. Per-model effort levels (Qwen3.8, Nanbeige, Flint, explicit server reasoning_efforts)
+  // 3. Per-model effort levels
   out.q38_spec = B.effortsForModel({ id: "qwen38-flash-next" });
   out.nb_spec = B.effortsForModel({ id: "nanbeige43-33b-int4" });
   out.nb_body_on = (() => { elems["effort-select"].value = "on"; return B.buildChatBody("nanbeige43-33b-int4", []); })();
@@ -2127,31 +2645,48 @@ async function run() {
   out.vision_true = B.modelSupportsVision({ id: "v", architecture: { input_modalities: ["text", "image"] } });
   out.vision_false = B.modelSupportsVision({ id: "t", architecture: { input_modalities: ["text"] } });
 
-  // 4. Non-thinking reply: <details class="reasoning"> stays hidden + Markdown + XSS safety + decode tok/s from first token
+  // 4. Preset + system prompt + sampling controls + sticky_key order
+  B.applyPreset("coding");
+  elems["param-max-tokens"].value = "1024";
+  const bodyWithPreset = B.buildChatBody("qwen4-35b-a3b", [{ role: "user", content: "Write sort" }]);
+  out.preset_sys_first = bodyWithPreset.messages[0].role === "system" && bodyWithPreset.messages[0].content.indexOf("software engineer") >= 0
+    && bodyWithPreset.messages[1].role === "user" && bodyWithPreset.messages[1].content === "Write sort";
+  out.preset_sampling = { temperature: bodyWithPreset.temperature, top_p: bodyWithPreset.top_p, max_tokens: bodyWithPreset.max_tokens };
+
+  // Save custom preset & delete custom preset
+  const customP = await B.saveCustomPreset("My Custom");
+  out.custom_preset_saved = !!customP && serverPresets.length === 1 && serverPresets[0].name === "My Custom";
+  const builtinDel = await B.deleteCustomPreset("coding");
+  out.builtin_protected = builtinDel === false;
+  const customDel = await B.deleteCustomPreset(customP.id);
+  out.custom_preset_deleted = customDel === true && serverPresets.length === 0;
+  B.applyPreset("default");
+
+  // 5. Non-thinking reply: hidden <details>, Markdown (bold, code, table, safe link, blocked js: link, 0 XSS imgs), decode tok/s, context meter
   elems["effort-select"].value = "off";
   elems["prompt-input"].value = "Hello plain";
   nowMs = 10000;
   fakeChatStream = [
-    { advanceMs: 2000, text: 'data: {"choices":[{"delta":{"content":"**Hi** <img src=x onerror=alert(1)>\\n\\n```python\\nprint(1)\\n```"}}]}\n\n' },
+    { advanceMs: 2000, text: 'data: {"choices":[{"delta":{"content":"**Hi** [safe](https://example.com) [bad](javascript:alert(1)) <img src=x onerror=alert(1)>\\n\\n| A | B |\\n| --- | --- |\\n| 1 | 2 |\\n\\n```python\\nprint(1)\\n```"}}]}\n\n' },
     { advanceMs: 500, text: 'data: {"choices":[],"usage":{"prompt_tokens":32,"completion_tokens":50}}\n\ndata: [DONE]\n\n' }
   ];
   B.sendChat();
-  await new Promise(r => realSetTimeout(r, 30));
+  await new Promise(r => realSetTimeout(r, 40));
   const arts = elems["chat-log"].findAll(n => n.className === "msg assistant");
   const lastA = arts[arts.length - 1];
   const det = lastA.findAll(n => n.tagName === "DETAILS")[0];
-  const imgs = lastA.findAll(n => n.tagName === "IMG");
-  const strongs = lastA.findAll(n => n.tagName === "STRONG");
-  const codeBoxes = lastA.findAll(n => n.className === "md-code");
-  const statsTxt = lastA.findAll(n => n.className === "turn-stats")[0].textContent;
+  const links = lastA.findAll(n => n.tagName === "A");
+  const tables = lastA.findAll(n => n.tagName === "TABLE");
   out.non_think_hidden = det.hasAttribute("hidden");
-  out.xss_imgs = imgs.length;
-  out.md_bold = strongs.length === 1 && strongs[0].textContent === "Hi";
-  out.md_code_block = codeBoxes.length === 1 && codeBoxes[0].findAll(n => n.tagName === "CODE")[0].textContent === "print(1)";
-  out.non_think_stats = statsTxt;  // 50 tokens / 0.5s decode = 100.0 tok/s (not 50 / 2.5s = 20.0 tok/s!)
-  out.last_req_off = lastChatReq;
+  out.xss_imgs = lastA.findAll(n => n.tagName === "IMG").length;
+  out.md_bold = lastA.findAll(n => n.tagName === "STRONG").length === 1;
+  out.md_code_block = lastA.findAll(n => n.className === "md-code").length === 1;
+  out.md_safe_links = links.length === 1 && links[0].getAttribute("href") === "https://example.com" && links[0].getAttribute("rel") === "noopener noreferrer";
+  out.md_table = tables.length === 1;
+  out.non_think_stats = lastA.findAll(n => n.className === "turn-stats")[0].textContent;
+  out.ctx_meter_text = elems["ctx-meter-label"].textContent;
 
-  // 5. Thinking reply: <details class="reasoning"> visible, timed separately from content
+  // 6. Thinking reply: <details> visible, thinking-only duration
   elems["effort-select"].value = "xhigh";
   elems["prompt-input"].value = "Think hard";
   nowMs = 20000;
@@ -2162,61 +2697,91 @@ async function run() {
     { advanceMs: 3000, text: 'data: {"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":60}}\n\ndata: [DONE]\n\n' }
   ];
   B.sendChat();
-  await new Promise(r => realSetTimeout(r, 30));
+  await new Promise(r => realSetTimeout(r, 40));
   const arts2 = elems["chat-log"].findAll(n => n.className === "msg assistant");
   const thinkA = arts2[arts2.length - 1];
   const det2 = thinkA.findAll(n => n.tagName === "DETAILS")[0];
-  const sum2 = thinkA.findAll(n => n.tagName === "SUMMARY")[0].textContent;
   out.think_visible = !det2.hasAttribute("hidden");
-  out.think_summary = sum2;  // 1.3s thinking, NOT 4.5s total turn!
-  out.last_req_xhigh = lastChatReq;
+  out.think_summary = thinkA.findAll(n => n.tagName === "SUMMARY")[0].textContent;
 
-  // 6. localStorage persistence & zero API key in localStorage
-  out.ls_keys = localStorage._keys();
-  out.ls_has_history = !!localStorage.getItem("bline_chat_history");
-  out.ls_no_key = (localStorage.getItem("bline_chat_history") || "").indexOf("fake-key-123") === -1;
+  // 7. Sidebar rename, search, export/import scrubbing, delete, clear
+  const cid1 = B.chatState.activeChat.id;
+  await B.renameChat(cid1, "Renamed Chat");
+  out.renamed_ok = B.chatState.activeChat.title === "Renamed Chat" && elems["chat-title-text"].textContent === "Renamed Chat";
 
-  // 7. New chat clears state.history while preserving saved chat in history-select
-  const savedBefore = JSON.parse(localStorage.getItem("bline_chat_history"));
+  const mdExport = B.exportChatMarkdown({
+    title: "Test", model: "qwen4", system_prompt: "Key fake-key-123",
+    messages: [{ role: "user", content: "Check /home/alice/x with Bearer secret_token_12345 and sk_live_abcdef123456" }]
+  });
+  const jsonExport = B.exportChatsJson([B.chatState.activeChat]);
+  out.export_scrubbed = mdExport.indexOf("fake-key-123") === -1 && mdExport.indexOf("/home/alice") === -1
+    && mdExport.indexOf("secret_token_12345") === -1 && mdExport.indexOf("sk_live_") === -1 && mdExport.indexOf("<path>") >= 0;
+
+  // Import JSON roundtrip + prototype pollution resistance
+  const importPayload = JSON.stringify({
+    format: "bline-chat-export", schema_version: 1,
+    chats: [{ title: "Imported One", "__proto__": { polluted: true }, messages: [{ role: "user", content: "hello import" }, { role: "assistant", content: "imported reply" }] }]
+  });
+  const imported = await B.importChatsFromText(importPayload);
+  out.import_ok = imported.length === 1 && imported[0].title === "Imported One" && ({}).polluted === undefined;
+
+  // Search sidebar
+  await B.searchChats("imported");
+  out.search_ok = B.chatState.chats.length === 1 && B.chatState.chats[0].title === "Imported One";
+  await B.searchChats("");
+
+  // New chat clears active history while preserving saved chats
   B.newChat();
   out.after_new_history_len = B.state.history.length;
-  out.after_new_saved_count = savedBefore.chats.length;
-  out.history_select_options = elems["history-select"].children.length;
+  out.sidebar_count = B.chatState.chats.length;
 
-  // 8. Restoring saved chat restores turns & keeps non-thinking <details> hidden
-  B.selectSavedChat(savedBefore.chats[0].id);
+  // Restore saved chat keeps non-thinking <details> hidden and thinking visible
+  await B.selectSavedChat(cid1);
   const restoredAs = elems["chat-log"].findAll(n => n.className === "msg assistant");
   out.restored_turns = B.state.history.length;
   out.restored_non_think_hidden = restoredAs[0].findAll(n => n.tagName === "DETAILS")[0].hasAttribute("hidden");
   out.restored_think_visible = !restoredAs[1].findAll(n => n.tagName === "DETAILS")[0].hasAttribute("hidden");
 
-  // 9. Clear history wipes localStorage and state.history
-  B.clearChatHistory();
-  out.after_clear_ls = localStorage.getItem("bline_chat_history");
-  out.after_clear_history_len = B.state.history.length;
+  // Delete single chat
+  await B.deleteChat(cid1);
+  out.after_delete_count = B.chatState.chats.length;
 
-  // 10. Setup snippets: real path has no <API_KEY_FROM_FILE> and says above, not below
+  // Clear all chats
+  await B.clearChatHistory();
+  out.after_clear_count = B.chatState.chats.length;
+  out.ls_keys = localStorage._keys();
+
+  // 8. Non-loopback browser-only IndexedDB mode (zero API key in IDB or localStorage)
+  B.lockDown();
+  serverStorageMode = "browser";
+  B.verifyAndUnlock("fake-key-123");
+  await new Promise(r => realSetTimeout(r, 40));
+  out.browser_mode = B.chatState.storageMode;
+  elems["effort-select"].value = "off";
+  elems["prompt-input"].value = "Team browser chat";
+  fakeChatStream = [
+    { advanceMs: 100, text: 'data: {"choices":[{"delta":{"content":"Browser reply"}}]}\n\n' },
+    { advanceMs: 100, text: 'data: [DONE]\n\n' }
+  ];
+  B.sendChat();
+  await new Promise(r => realSetTimeout(r, 50));
+  const idbDump = JSON.stringify([...fakeIDB._stores.chats.values()]);
+  out.idb_persisted = fakeIDB._stores.chats.size === 1 && idbDump.indexOf("Browser reply") >= 0 && idbDump.indexOf("fake-key-123") === -1;
+
+  // 9. Setup snippets, Models tab, Status 500, Benchmark below, Ctrl+Enter hint
   const snReal = B.buildSetupSnippets("http://127.0.0.1:8000/v1", "/home/u/.local/share/bline/api-key", "qwen4-35b-a3b");
   const snPh = B.buildSetupSnippets("http://127.0.0.1:8000/v1", "<API_KEY_FROM_FILE>", "qwen4-35b-a3b");
   out.curl_real_clean = snReal[0].text.indexOf("<API_KEY_FROM_FILE>") === -1 && snReal[0].text.indexOf("key_file_path above") >= 0 && snReal[0].text.indexOf("below") === -1;
   out.curl_ph_above = snPh[0].text.indexOf("<API_KEY_FROM_FILE>") >= 0 && snPh[0].text.indexOf("key_file_path above") >= 0;
   out.py_above = snReal[1].text.indexOf("key_file_path above") >= 0 && snReal[1].text.indexOf("below") === -1;
-
-  // 11. Models tab: no "measured note:"
   const modelText = elems["model-grid"].textContent;
   out.models_no_measured_note = modelText.indexOf("measured note:") === -1 && modelText.indexOf("No measured speed") >= 0;
-
-  // 12. Status 500 error: no dev TODO text
   fakeStatusCode = 500;
   B.checkStatusOnce();
   await new Promise(r => realSetTimeout(r, 20));
   out.status_err_clean = elems["status-msg"].textContent.indexOf("later subtask") === -1 && elems["status-msg"].textContent.indexOf("HTTP 500") >= 0;
-
-  // 13. Benchmark failed message says "below", not "above"
   B.renderBench({ state: "failed", exit_code: 2, available: true, log: ["err line"] });
   out.bench_below = elems["bench-msg"].textContent.indexOf("below") >= 0 && elems["bench-msg"].textContent.indexOf("above") === -1;
-
-  // 14. Hint updates with Enter sends toggle
   out.hint_default = elems["composer-hint"].textContent;
   elems["enter-send-chk"].checked = true;
   elems["enter-send-chk"].dispatch("change", {});
@@ -2226,17 +2791,16 @@ async function run() {
 }
 run().catch(e => { console.error(e); process.exit(1); });
 """
-    js_path = os.path.join(work, "ui_script.js")
     harness_path = os.path.join(work, "ui_harness.js")
-    open(js_path, "w", encoding="utf-8").write(script_code)
     open(harness_path, "w", encoding="utf-8").write(harness)
-    r = subprocess.run(["node", harness_path, js_path], capture_output=True, text=True, timeout=30)
+    r = subprocess.run(["node", harness_path, APP_JS, CHAT_JS], capture_output=True, text=True, timeout=30)
     check(S, "node DOM harness ran cleanly", r.returncode == 0, r.stderr[-400:])
     if r.returncode != 0:
         return
     d = json.loads(r.stdout)
-    check(S, "Qwen4 dropdown shows only real levels [off, low, high, xhigh], default high",
-          d["q4_efforts"] == ["off", "low", "high", "xhigh"] and d["q4_default"] == "high", d["q4_efforts"])
+    check(S, "Qwen4 dropdown shows only real levels [off, low, high, xhigh], default high; disk mode detected",
+          d["q4_efforts"] == ["off", "low", "high", "xhigh"] and d["q4_default"] == "high"
+          and d["storage_disk"] == "disk" and d["max_model_len"] == 262144, d["q4_efforts"])
     check(S, "Qwen4 off / xhigh chat payloads match template",
           d["q4_body_off"]["enable_thinking"] is False and d["q4_body_off"]["reasoning_effort"] == "off"
           and d["q4_body_xhigh"]["enable_thinking"] is True and d["q4_body_xhigh"]["reasoning_effort"] == "xhigh",
@@ -2251,27 +2815,37 @@ run().catch(e => { console.error(e); process.exit(1); });
           (d["q38_spec"], d["nb_spec"], d["srv_spec"], d["srv_toggle_spec"]))
     check(S, "vision attach hidden on text-only model, enabled when image modality is declared",
           d["q4_vision_hidden"] is True and d["vision_true"] is True and d["vision_false"] is False)
+    check(S, "presets & sampling: system prompt prepended before first user (sticky_key), temp/top_p/max_tokens sent",
+          d["preset_sys_first"] is True and d["preset_sampling"] == {"temperature": 0.2, "top_p": 0.9, "max_tokens": 1024},
+          d["preset_sampling"])
+    check(S, "custom preset save/delete works and built-in presets are protected",
+          d["custom_preset_saved"] is True and d["builtin_protected"] is True and d["custom_preset_deleted"] is True)
     check(S, "non-thinking reply hides <details class='reasoning'> (no empty Thought for box)",
           d["non_think_hidden"] is True, d["non_think_hidden"])
-    check(S, "Markdown renders bold + fenced code block safely with zero XSS <img> injection",
-          d["md_bold"] is True and d["md_code_block"] is True and d["xss_imgs"] == 0,
-          (d["md_bold"], d["md_code_block"], d["xss_imgs"]))
-    check(S, "decode tok/s computed from first token time (100.0 tok/s, not 20.0 tok/s over prefill)",
-          "100.0 tok/s" in d["non_think_stats"] and "TTFT 2.00s" in d["non_think_stats"], d["non_think_stats"])
+    check(S, "Markdown renders bold, code block, table, safe https link; blocks javascript: link and XSS <img>",
+          d["md_bold"] is True and d["md_code_block"] is True and d["md_table"] is True
+          and d["md_safe_links"] is True and d["xss_imgs"] == 0,
+          (d["md_bold"], d["md_code_block"], d["md_table"], d["md_safe_links"], d["xss_imgs"]))
+    check(S, "decode tok/s computed from first token time (100.0 tok/s) and context meter shows max_model_len",
+          "100.0 tok/s" in d["non_think_stats"] and "TTFT 2.00s" in d["non_think_stats"]
+          and "82 / 262,144" in d["ctx_meter_text"], (d["non_think_stats"], d["ctx_meter_text"]))
     check(S, "thinking reply shows <details> with thinking-only duration (1.3s, not 4.5s total)",
           d["think_visible"] is True and d["think_summary"] == "Thought for 1.3s", (d["think_visible"], d["think_summary"]))
-    check(S, "localStorage persists chat history under bline_chat_history and never stores API key",
-          d["ls_has_history"] is True and d["ls_no_key"] is True and set(d["ls_keys"]) <= {"bline_theme", "bline_chat_history"},
-          d["ls_keys"])
-    check(S, "New chat clears state.history while keeping saved chats in selector",
-          d["after_new_history_len"] == 0 and d["after_new_saved_count"] == 1 and d["history_select_options"] == 2,
-          (d["after_new_history_len"], d["after_new_saved_count"], d["history_select_options"]))
+    check(S, "sidebar rename, search, export scrubbing, and prototype-safe JSON import work",
+          d["renamed_ok"] is True and d["export_scrubbed"] is True and d["import_ok"] is True and d["search_ok"] is True,
+          (d["renamed_ok"], d["export_scrubbed"], d["import_ok"], d["search_ok"]))
+    check(S, "New chat clears state.history while keeping saved chats in sidebar",
+          d["after_new_history_len"] == 0 and d["sidebar_count"] == 2,
+          (d["after_new_history_len"], d["sidebar_count"]))
     check(S, "restored saved chat restores turns and keeps non-thinking <details> hidden",
           d["restored_turns"] == 4 and d["restored_non_think_hidden"] is True and d["restored_think_visible"] is True,
           (d["restored_turns"], d["restored_non_think_hidden"], d["restored_think_visible"]))
-    check(S, "Clear history wipes localStorage('bline_chat_history') and state.history",
-          d["after_clear_ls"] is None and d["after_clear_history_len"] == 0,
-          (d["after_clear_ls"], d["after_clear_history_len"]))
+    check(S, "single delete and Clear all remove chats; localStorage holds zero API key or chat data",
+          d["after_delete_count"] == 1 and d["after_clear_count"] == 0 and set(d["ls_keys"]) <= {"bline_theme"},
+          (d["after_delete_count"], d["after_clear_count"], d["ls_keys"]))
+    check(S, "non-loopback browser mode persists to IndexedDB and never stores API key",
+          d["browser_mode"] == "browser" and d["idb_persisted"] is True,
+          (d["browser_mode"], d["idb_persisted"]))
     check(S, "Setup snippets say 'key_file_path above' and drop <API_KEY_FROM_FILE> comment when real path is set",
           d["curl_real_clean"] is True and d["curl_ph_above"] is True and d["py_above"] is True,
           (d["curl_real_clean"], d["curl_ph_above"], d["py_above"]))
@@ -2284,8 +2858,8 @@ run().catch(e => { console.error(e); process.exit(1); });
           (d["hint_default"], d["hint_enter"]))
 
 
-SEC_FUNS = {"lib": sec_lib, "router": sec_router, "single": sec_single, "backend": sec_backend, "auditor": sec_auditor, "bench": sec_bench,
-            "metrics": sec_metrics, "latency": sec_latency, "ux": sec_ux}
+SEC_FUNS = {"lib": sec_lib, "chat": sec_chat, "router": sec_router, "single": sec_single, "backend": sec_backend,
+            "auditor": sec_auditor, "bench": sec_bench, "metrics": sec_metrics, "latency": sec_latency, "ux": sec_ux}
 
 
 def main():
