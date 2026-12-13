@@ -42,8 +42,10 @@ machine() {  # machine NAME N [RAM]  -> sets D
   # sha manifests that match what the fake hf writes
   ( cd "$D/data" && mkdir t && cd t
     for i in 1 2; do head -c 4096 /dev/zero | tr '\0' "$i" > "model-0000$i-of-00002.safetensors"; done
-    sha256sum model-0000*.safetensors > ../qwen4-35b-a3b.sha256; head -c 20000000 /dev/zero > model.safetensors
-    sha256sum model.safetensors > ../qwen4-35b-a3b-dflash2.sha256; cd .. && rm -rf t )
+    sha256sum model-0000*.safetensors > ../qwen4-35b-a3b.sha256
+    printf '{"architectures":["DFlash2DraftModel"],"model_type":"qwen3"}' > config.json
+    head -c 20000000 /dev/zero > model.safetensors
+    sha256sum config.json model.safetensors > ../qwen4-35b-a3b-dflash2.sha256; cd .. && rm -rf t )
 }
 inst() {  # inst ARGS...   (runs install.sh on machine $D; output in OUT, status in RC)
   OUT=$(env HOME="$D/home" BLINE_HOME="$D/home/.bline" BLINE_SYSFS="$D/sys" BLINE_OS_RELEASE="$D/os-release" BLINE_MEMINFO="$D/meminfo" \
@@ -54,6 +56,7 @@ inst() {  # inst ARGS...   (runs install.sh on machine $D; output in OUT, status
     BLINE_Q38_REV="${Q38REV-UNPINNED}" BLINE_Q38_DRAFT_REV="${Q38DREV-UNPINNED}" FAKE_LSPCI_FILE="${LSPCI_FILE:-}" BLINE_LSPCI_FILE="${BLSPCI_FILE:-}" BLINE_NO_LSPCI="${NOLSPCI:-0}" \
     XEN_ONEAPI="${XONE:-/nonexistent}" XEN_DNNL_ROOT="${XDNNL:-}" "$RR/scripts/install.sh" "$@" 2>&1 </dev/null); RC=$?
 }
+inst_hf() { inst --downloader hf "$@"; }
 calls() { [ -f "$D/calls.log" ] || { echo 0; return; }; grep -c "^$1" "$D/calls.log" || true; }
 authfile() { ( umask 077; printf 'Authorization: Bearer %s\n' "$(cat "$D/home/.bline/api-key")" > "$W/auth" ); echo "$W/auth"; }   # for the checks below
 probe_out() {  # probe_out "BDF..." : what xenithium-probe devices prints for these PCI addresses, in this order
@@ -107,11 +110,11 @@ BP=${BLINE_TEST_PORT:-$(free_window)}
 echo "test ports: $BP..$((BP+199))"
 
 echo "== syntax"
-for f in scripts/b70/build-release.sh scripts/install.sh scripts/lib-hf-download.sh scripts/download-model.sh scripts/bline-ctl.sh scripts/b70/serve-qwen38.sh tests/install/make-fake-machine.sh tests/install/test-install.sh; do chk "bash -n $f" bash -n "$REPO/$f"; done
+for f in scripts/b70/build.sh scripts/b70/build-release.sh scripts/install.sh scripts/lib-hf-download.sh scripts/download-model.sh scripts/bline-ctl.sh scripts/b70/serve-qwen38.sh tests/install/make-fake-machine.sh tests/install/test-install.sh; do chk "bash -n $f" bash -n "$REPO/$f"; done
 if command -v shellcheck >/dev/null 2>&1; then chk "shellcheck -S error install.sh bline-ctl.sh" shellcheck -S error "$REPO/scripts/install.sh" "$REPO/scripts/bline-ctl.sh"; fi
 chk "py_compile router" python3 -I -c "import ast,sys; ast.parse(open('$REPO/scripts/bline-router.py').read())"
 chk "py_compile check-pcie-topo" python3 -I -c "import ast; ast.parse(open('$REPO/scripts/b70/check-pcie-topo.py').read())"
-for f in scripts/bline-update.py scripts/bline_update_lib.py scripts/bline_settings.py scripts/bline-fetch.py scripts/bline-engine-fetch.py tests/install/fakeserver.py tests/install/serve-fixture.py; do chk "python parses $f" python3 -I -c "import ast; ast.parse(open('$REPO/$f').read())"; done
+for f in scripts/bline-update.py scripts/bline_update_lib.py scripts/bline_settings.py scripts/bline-fetch.py scripts/bline-engine-fetch.py scripts/bline-doctor.py tests/install/fakeserver.py tests/install/serve-fixture.py; do chk "python parses $f" python3 -I -c "import ast; ast.parse(open('$REPO/$f').read())"; done
 
 echo "== update/settings wiring (bline-ctl.sh dispatch, guards, refusals) =="
 W0=$W/wire; rm -rf "$W0"; mkdir -p "$W0"
@@ -121,11 +124,14 @@ chk "check-settings works without a layout (the repo is the script's folder) and
 OUT=$(BLINE_HOME="$W0" BLINE_FAKE_DISK_GB=500 "$RR/scripts/bline-ctl.sh" update --yes 2>&1); RC=$?
 chk "update on a folder that is not a git checkout refuses with exit 2, nothing changed" \
   bash -c "[ $RC = 2 ] && grep -q 'no upstream branch' <<<\"\$1\"" _ "$OUT"
+OUT=$(BLINE_HOME="$W0" "$RR/scripts/bline-ctl.sh" --help 2>&1); RC=$?
+chk "bline-ctl.sh --help works without a layout and lists models and doctor" \
+  bash -c "[ $RC = 0 ] && grep -q 'models|doctor \[--live|--json\]' <<<\"\$1\"" _ "$OUT"
 printf 'repo=%s\nscripts=%s\nmodel=x\ndrafter=\nkeyfile=%s\nhost=127.0.0.1\ncopy_host=127.0.0.1\nport=1\nspill_gib=off\nshare_host=0\nbuild=%s\n' "$RR" "$RR/scripts" "$W0/api-key" "$W0/build" > "$W0/layout"
 : > "$W0/api-key"
 OUT=$(BLINE_HOME="$W0" "$RR/scripts/bline-ctl.sh" badcmd 2>&1); RC=$?
-chk "bline-ctl.sh usage names update, check-settings and reset-settings" \
-  bash -c "[ $RC = 2 ] && grep -q 'update|check-settings|reset-settings' <<<\"\$1\"" _ "$OUT"
+chk "bline-ctl.sh usage names models, doctor, update, check-settings and reset-settings" \
+  bash -c "[ $RC = 2 ] && grep -q 'models|doctor \[--live|--json\]' <<<\"\$1\" && grep -q 'update|check-settings|reset-settings' <<<\"\$1\"" _ "$OUT"
 mv "$RR/scripts/bline-update.py" "$W0/bu-moved"
 OUT=$(BLINE_HOME="$W0" "$RR/scripts/bline-ctl.sh" status 2>&1); RC=$?
 mv "$W0/bu-moved" "$RR/scripts/bline-update.py"
@@ -226,10 +232,10 @@ chk "someone else's AutoRound quant is not taken for this port's bake" has "not 
 
 echo "== real run on a fake 3-card machine: resume, restart, stop, uninstall"
 machine e2e 3; K=$D/home/.bline/api-key; FAILB=$D/fail-once; touch "$FAILB"
-inst --yes --port $((BP+10))
+inst_hf --yes --port $((BP+10))
 chk "first run fails in the build step and says how to resume" bash -c "[ $RC != 0 ] && grep -q 'the build failed' <<<\"\$1\" && grep -q 'stopped in step' <<<\"\$1\"" _ "$OUT"
 chk "driver was fetched once before the failure" test "$(calls get-neo)" = 1
-inst --yes --port $((BP+10)); echo "$OUT" > "$W/e2e-run2.txt"
+inst_hf --yes --port $((BP+10)); echo "$OUT" > "$W/e2e-run2.txt"
 chk "second run completes" test $RC = 0
 chk "install writes settings.meta (a fresh install starts clean)" test -f "$D/home/.bline/settings.meta"
 SOUT=$(BLINE_HOME="$D/home/.bline" "$RR/scripts/bline-ctl.sh" status 2>&1) || true
@@ -291,23 +297,23 @@ touch "$D/crash"; pid=$(cat "$D/home/.bline/run/copy2.pid"); kill -9 -- "-$pid" 
 for _ in $(seq 1 10); do grep -q 'copy2 is down (died within' "$D/home/.bline/logs/supervisor.log" && break; sleep 1; done
 chk "a copy that dies at its start is retried after a pause (15 s, growing), not in a loop" grep -q "copy2 is down (died within 2s of its start, 1 time(s) in a row; next try in 15s" "$D/home/.bline/logs/supervisor.log"
 rm -f "$D/crash"
-inst --yes --port $((BP+10))
+inst_hf --yes --port $((BP+10))
 chk "third run is idempotent: nothing fetched, built, baked again" bash -c "[ $RC = 0 ] && [ '$(calls get-neo)' = 1 ] && [ '$(calls bake)' = 1 ] && [ '$(calls build)' = 2 ] && [ \$(grep -c '^hf ' '$D/calls.log') = 2 ]"
 chk "third run: copies kept answering (restarted with the same layout)" curl -fsS -m 2 http://127.0.0.1:$((BP+11))/health
 $CTL stop >/dev/null 2>&1
 chk "ctl stop: ports closed" bash -c "! curl -fsS -m 2 http://127.0.0.1:$((BP+10))/health && ! curl -fsS -m 2 http://127.0.0.1:$((BP+11))/health && ! curl -fsS -m 2 http://127.0.0.1:$((BP+12))/health"
 $CTL start >/dev/null 2>&1; for _ in $(seq 1 20); do $CTL status >/dev/null 2>&1 && break; sleep 1; done
 chk "ctl start brings everything back" $CTL status
-n0=$(calls serve-); inst --yes --port $((BP+10))
+n0=$(calls serve-); inst_hf --yes --port $((BP+10))
 chk "rerun with nothing changed and every copy healthy: nothing restarted" bash -c "[ $RC = 0 ] && grep -q 'not restarted' <<<\"\$1\" && [ '$(calls serve-)' = '$n0' ]" _ "$OUT"
 # a new layout on a rerun: the old copies and router are stopped first
-inst --yes --port $((BP+10)) --copies-of 1
+inst_hf --yes --port $((BP+10)) --copies-of 1
 chk "rerun with --copies-of 1: three 1-card copies run" bash -c "[ $RC = 0 ] && tail -n 3 '$D/calls.log' | grep -q '^serve-1card CARD=2 PORT=$((BP+13)) ' && curl -fsS -m 2 http://127.0.0.1:$((BP+13))/health"
-WAIT=5 inst --yes --port $((BP+10)) --cards 1
+WAIT=5 inst_hf --yes --port $((BP+10)) --cards 1
 chk "rerun with --cards 1: the old router is stopped and the single copy takes the port" bash -c "[ $RC = 0 ] && tail -n 1 '$D/calls.log' | grep -q '^serve-1card CARD=0 PORT=$((BP+10)) ' && curl -fsS -m 2 http://127.0.0.1:$((BP+10))/health"
 chk "rerun with --cards 1: copies of the old layout are gone" bash -c "! curl -fsS -m 2 http://127.0.0.1:$((BP+12))/health && ! curl -fsS -m 2 http://127.0.0.1:$((BP+13))/health && [ ! -e '$D/home/.bline/run/router.pid' ]"
 chk "a single copy gets no XEN_OTHER_SERVER_OK" bash -c "tail -n 1 '$D/calls.log' | grep -q ' OK= '"
-inst --yes --port $((BP+10))
+inst_hf --yes --port $((BP+10))
 inst --uninstall --dry-run
 chk "uninstall --dry-run lists what goes and keeps the models" bash -c "grep -q 'keep model files' <<<\"\$1\" && grep -q 'remove $D/neo-26.44.40734.8\|remove $D/home/neo-26.44.40734.8' <<<\"\$1\"" _ "$OUT"
 chk "uninstall --dry-run changed nothing" bash -c "test -e '$D/home/.bline/layout' && test -e '$D/home/neo-26.44.40734.8'"
@@ -318,7 +324,7 @@ chk "uninstall: added driver folder, build dir, state, key removed" bash -c "[ !
 chk "uninstall: model files kept (baked, source, drafter)" bash -c "[ -f '$D/home/models/qwen4-35b-a3b-w4/config.json' ] && [ -f '$D/home/models-src/Qwen4-35B-A3B/config.json' ] && [ -f '$D/home/models-src/Qwen4-35B-A3B-Dflash2/model.safetensors' ]"
 
 echo "== the web UI: a single copy gets its own port; --no-ui starts none; uninstall stops it"
-machine ui1 1; K=$D/home/.bline/api-key; inst --yes --port $((BP+140))
+machine ui1 1; K=$D/home/.bline/api-key; inst_hf --yes --port $((BP+140))
 chk "single copy: the run completes" bash -c "[ $RC = 0 ]"
 chk "single copy: the summary points at its own UI port" has "Web UI  http://127.0.0.1:$((BP+141))/ui (enter the key from $D/home/.bline/api-key once; kept in this tab only)"
 chk "single copy: the layout records ui_port and no router line" bash -c "grep -q '^ui_port=$((BP+141))$' '$D/home/.bline/layout' && ! grep -q '^router ' '$D/home/.bline/layout'"
@@ -332,19 +338,19 @@ chk "single copy: ctl status points at the dashboard" bash -c "env BLINE_HOME='$
 chk "single copy: the UI shell and the status JSON never contain the key" bash -c "! grep -qF \"\$(cat '$K')\" '$W/ui1.body' && ! grep -qF \"\$(cat '$K')\" '$W/ui1.json'"
 inst --uninstall --yes
 chk "uninstall stops the UI too: its port closes and .bline is gone" bash -c "! curl -fsS -m 2 'http://127.0.0.1:$((BP+141))/ui' && [ ! -e '$D/home/.bline' ]"
-machine uino 1; inst --yes --port $((BP+142)) --no-ui
+machine uino 1; inst_hf --yes --port $((BP+142)) --no-ui
 chk "--no-ui single copy: RC 0, the copy serves, no UI process, no ui_port and no no_ui line" bash -c "[ $RC = 0 ] && curl -fsS -m 5 'http://127.0.0.1:$((BP+142))/health' >/dev/null && [ ! -e '$D/home/.bline/run/ui.pid' ] && ! grep -q '^ui_port=' '$D/home/.bline/layout' && ! grep -q '^no_ui=1' '$D/home/.bline/layout'"
 chk "--no-ui: nothing listens where a UI would be" bash -c "! curl -fsS -m 2 'http://127.0.0.1:$((BP+143))/ui'"
 chk "--no-ui: neither the summary nor the logs hint mention the web UI" bash -c "! grep -qF 'Web UI' <<<\"\$1\" && ! grep -qF '|ui|' <<<\"\$1\"" _ "$OUT"
 
-machine pr 2; BLINE_PROBE_CMD="printf 'card 0: x\n'" inst --yes --port $((BP+50))
+machine pr 2; BLINE_PROBE_CMD="printf 'card 0: x\n'" inst_hf --yes --port $((BP+50))
 chk "probe without PCI addresses: warned, PCI order used, still serves" bash -c "[ $RC = 0 ] && grep -q 'xenithium-probe gave no PCI addresses (it shows 1 device(s))' <<<\"\$1\"" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 echo "== sha mismatch stops; --purge-models; existing files are not removed"
 machine sha 1; echo "0000000000000000000000000000000000000000000000000000000000000000  model-00001-of-00002.safetensors" > "$D/data/qwen4-35b-a3b.sha256"
-inst --yes --port $((BP+20))
+inst_hf --yes --port $((BP+20))
 chk "wrong sha256 stops with what to do" bash -c "[ $RC != 0 ] && grep -q 'does not match its sha256\|do(es)\? not match\|a file does not match its sha256' <<<\"\$1\"" _ "$OUT"
-machine one 1; inst --yes --port $((BP+30))
+machine one 1; inst_hf --yes --port $((BP+30))
 chk "1-card real run: single copy, no router, smoke test ok" bash -c "[ $RC = 0 ] && grep -q 'one copy: no router needed' <<<\"\$1\" && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
 chk "1-card run: serve-1card CARD=0 on the port itself" grep -q "^serve-1card CARD=0 PORT=$((BP+30)) " "$D/calls.log"
 mkdir -p "$D/home/keepme"; : > "$D/home/keepme/mine"
@@ -356,41 +362,41 @@ inst --yes --port $((BP+40)) --model-dir "$D/home/my"; inst --uninstall --yes --
 chk "files given with --model-dir are never deleted, even with --purge-models" bash -c "[ -f '$D/home/my/bf/config.json' ] && [ -f '$D/home/my/dr/model.safetensors' ]"
 chk "own files: the BF16 source was baked, not downloaded" bash -c "[ \$(grep -c '^hf ' '$D/calls.log') = 0 ] && grep -q '^bake SRC=$D/home/my/bf ' '$D/calls.log'"
 machine sha2 1; echo "0000000000000000000000000000000000000000000000000000000000000000  model-00001-of-00002.safetensors" > "$D/data/qwen4-35b-a3b.sha256"
-inst --yes --port $((BP+20)); inst --yes --port $((BP+20))
+inst_hf --yes --port $((BP+20)); inst_hf --yes --port $((BP+20))
 chk "wrong sha256, run again without fixing: stops again, nothing baked" bash -c "[ $RC != 0 ] && grep -q 'does not match its sha256' <<<\"\$1\" && [ '$(calls bake)' = 0 ]" _ "$OUT"
 
 echo "== card numbers, hosts, pid files, clocks, disk, guards"
 # another Intel GPU first in Level Zero order: the copies must get the Level Zero numbers of the B70s
 machine igpu 3
-BLINE_PROBE_CMD="$(declare -f probe_out); probe_out 0000:00:02.0 0000:03:00.0 0000:04:00.0 0000:05:00.0" inst --yes --port $((BP+60))
+BLINE_PROBE_CMD="$(declare -f probe_out); probe_out 0000:00:02.0 0000:03:00.0 0000:04:00.0 0000:05:00.0" inst_hf --yes --port $((BP+60))
 chk "iGPU seen by Level Zero first: copies use Level Zero numbers 1,2 and 3 (matched by PCI address)" bash -c "[ $RC = 0 ] && grep -q '^serve-2card CARDS=1,2 PORT=$((BP+61)) ' '$D/calls.log' && grep -q '^serve-1card CARD=3 PORT=$((BP+62)) ' '$D/calls.log' && grep -q 'numbers the cards differently' <<<\"\$1\"" _ "$OUT"
 chk "cards with peer access: no warning" hasnt "cannot reach each other"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 machine nopeer 2
-BLINE_PROBE_CMD="PEER=no; $(declare -f probe_out); probe_out 0000:03:00.0 0000:04:00.0" inst --yes --port $((BP+66))
+BLINE_PROBE_CMD="PEER=no; $(declare -f probe_out); probe_out 0000:03:00.0 0000:04:00.0" inst_hf --yes --port $((BP+66))
 chk "a 2-card copy whose cards have no peer access: warned, with the way out" bash -c "grep -q 'copy1: cards 0,1 cannot reach each other' <<<\"\$1\" && grep -q -- '--copies-of 1 avoids it' <<<\"\$1\"" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 machine nol0 2
-BLINE_PROBE_CMD="$(declare -f probe_out); probe_out 0000:03:00.0" WAIT=5 inst --yes --port $((BP+64))
+BLINE_PROBE_CMD="$(declare -f probe_out); probe_out 0000:03:00.0" WAIT=5 inst_hf --yes --port $((BP+64))
 chk "a card Level Zero does not see: stops before serving, names its PCI address" bash -c "[ $RC != 0 ] && grep -q 'Level Zero does not see the card(s) at 0000:04:00.0' <<<\"\$1\" && ! grep -q '^serve-' '$D/calls.log'" _ "$OUT"
 # --host: behind a router the copies stay on 127.0.0.1; a single copy listens on the host itself
-machine host3 3; inst --yes --port $((BP+70)) --host 127.0.0.2
+machine host3 3; inst_hf --yes --port $((BP+70)) --host 127.0.0.2
 chk "--host 127.0.0.2, 3 cards: router on 127.0.0.2, copies on 127.0.0.1, smoke test ok" bash -c "[ $RC = 0 ] && curl -fsS -m 2 http://127.0.0.2:$((BP+70))/health && ! grep '^serve-' '$D/calls.log' | grep -qv ' HOST=127.0.0.1 ' && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
-machine host1 1; inst --yes --port $((BP+74)) --host 127.0.0.2
+machine host1 1; inst_hf --yes --port $((BP+74)) --host 127.0.0.2
 chk "--host 127.0.0.2, 1 card: the copy listens there and is checked there" bash -c "[ $RC = 0 ] && grep -q '^serve-1card CARD=0 PORT=$((BP+74)) HOST=127.0.0.2 ' '$D/calls.log'" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 machine hostany1 1; inst --dry-run --port $((BP+78)) --host 0.0.0.0
 chk "--host 0.0.0.0, 1 card (dry-run): the copy itself listens on 0.0.0.0 (not 127.0.0.1), the dashboard stays on 127.0.0.1 and reaches the copy at 127.0.0.1" bash -c "[ $RC = 0 ] && grep -q 'copy1: CARD=0 PORT=$((BP+78)) HOST=0.0.0.0 ' <<<\"\$1\" && grep -q 'bline-ui.py --listen 127.0.0.1:[0-9]* --backend http://127.0.0.1:$((BP+78)) ' <<<\"\$1\"" _ "$OUT"
 # pid files that name someone else's process (after a reboot pids are reused): never signalled
-machine stale 1; inst --yes --port $((BP+76)); BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
+machine stale 1; inst_hf --yes --port $((BP+76)); BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 setsid sleep 300 </dev/null >/dev/null 2>&1 & other=$!; sleep 0.3
 echo "$other" > "$D/home/.bline/run/supervisor.pid"; echo "$other" > "$D/home/.bline/run/copy1.pid"
 BLINE_HOME=$D/home/.bline BLINE_STOP_WAIT=2 "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 chk "bline-ctl stop never signals a process that is not ours (stale pid files)" kill -0 "$other"
 echo "$other" > "$D/home/.bline/run/supervisor.pid"
 chk "a stale supervisor pid file does not count as running" bash -c "env BLINE_HOME='$D/home/.bline' '$RR/scripts/bline-ctl.sh' status | grep -q 'supervisor: not running'"
-inst --yes --port $((BP+76))
+inst_hf --yes --port $((BP+76))
 chk "install with a stale pid file: not mistaken for running, the unrelated process lives" bash -c "[ $RC = 0 ] && kill -0 $other"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1; kill "$other" 2>/dev/null
 # card clocks: only the cards in use (drm numbers do not follow PCI order)
@@ -413,12 +419,12 @@ machine mo 1; mkdir -p "$D/home/models/qwen4-35b-a3b-w4"; echo '{"architectures"
 inst --dry-run --port $BP
 chk "the bake target holds another model: stops before anything" bash -c "[ $RC != 0 ] && grep -q 'holds another model' <<<\"\$1\"" _ "$OUT"
 # a download cut half way is still removed by --uninstall --purge-models
-machine part 1; touch "$D/hf-fail"; inst --yes --port $((BP+78))
+machine part 1; touch "$D/hf-fail"; inst_hf --yes --port $((BP+78))
 chk "a download cut half way stops the run" bash -c "[ $RC != 0 ] && [ -e '$D/home/models-src/Qwen4-35B-A3B/part.incomplete' ]"
 inst --uninstall --yes --purge-models
 chk "...and --uninstall --purge-models removes the half-done download too" test ! -e "$D/home/models-src/Qwen4-35B-A3B"
 # your own models/qwen4-35b-a3b.env: kept before the first start, put back by --uninstall
-machine envb 1; echo "MINE=1" > "$RR/models/qwen4-35b-a3b.env"; inst --yes --port $((BP+80))
+machine envb 1; echo "MINE=1" > "$RR/models/qwen4-35b-a3b.env"; inst_hf --yes --port $((BP+80))
 chk "your models/qwen4-35b-a3b.env is kept as .before-bline" bash -c "[ $RC = 0 ] && grep -qx MINE=1 '$RR/models/qwen4-35b-a3b.env.before-bline'"
 echo "SERVE=1" > "$RR/models/qwen4-35b-a3b.env"   # what a serve script writes
 inst --uninstall --yes
@@ -440,13 +446,13 @@ chk "BLINE_SPILL_GIB=off: no KV spill flags" bash -c "grep -q 'KV spill: off' <<
 machine nohdr 1; LIBS="libze_loader.so.1" inst --dry-run --port $BP
 chk "system Level Zero loader without its headers (no libze-dev): the loader is built" has "build-ze-loader.sh"
 # clocks for real on the fake sysfs (the fake sudo carries out "tee" into the fake machine only)
-CLOCKS=1 machine clk2 2; inst --yes --sudo --port $((BP+84))
+CLOCKS=1 machine clk2 2; inst_hf --yes --sudo --port $((BP+84))
 mins() { cat "$D"/sys/bus/pci/devices/*/tile0/gt*/freq0/min_freq | sort -u | tr '\n' ' '; }
 chk "--sudo: min clock = max clock on both cards, old values kept, PCIe policy performance" bash -c "[ $RC = 0 ] && [ '$(mins)' = '2800 ' ] && [ \$(wc -l < '$D/home/.bline/clocks.saved') = 4 ] && ! grep -qv ' 1200$' '$D/home/.bline/clocks.saved' && grep -qx performance '$D/sys/module/pcie_aspm/parameters/policy' && grep -qx default '$D/home/.bline/aspm.saved'"
-inst --yes --sudo --port $((BP+84))
+inst_hf --yes --sudo --port $((BP+84))
 chk "rerun: clocks already at maximum, nothing written" bash -c "grep -q 'already at their maximum' <<<\"\$1\" && [ \$(grep -c '^sudo tee' '$D/calls.log') = 5 ]" _ "$OUT"
 for f in "$D"/sys/bus/pci/devices/*/tile0/gt*/freq0/min_freq; do echo 1200 > "$f"; done   # a reboot
-inst --yes --sudo --port $((BP+84))
+inst_hf --yes --sudo --port $((BP+84))
 chk "after a reboot: clocks set again, the saved old values not overwritten" bash -c "[ '$(mins)' = '2800 ' ] && [ \$(wc -l < '$D/home/.bline/clocks.saved') = 4 ] && ! grep -qv ' 1200$' '$D/home/.bline/clocks.saved'"
 # bline-ctl stop / restore-clocks (issue 6): a plain stop keeps the clocks raised and says so; --restore-clocks puts them back
 ctl() { OUT=$(env HOME="$D/home" BLINE_HOME="$D/home/.bline" BLINE_SYSFS="$D/sys" BLINE_STOP_WAIT=2 PATH="$D/bin:$PATH" FAKE_CALLS="$D/calls.log" "$RR/scripts/bline-ctl.sh" "$@" 2>&1 </dev/null); RC=$?; }
@@ -469,10 +475,10 @@ inst --yes --port $((BP+86)) --model-dir "$D/home/my"
 chk "--model-dir files that differ from the pinned revision: warned, the install goes on" bash -c "[ $RC = 0 ] && grep -q 'differ from revision 849378c8db0d' <<<\"\$1\"" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 # the PCIe policy write refused (no kernel permission): clear message, optional, the install goes on
-FAKE_SYSFS_EPERM=1 CLOCKS=1 machine clk3 2; FAKE_SYSFS_EPERM=1 inst --yes --sudo --port $((BP+85))
+FAKE_SYSFS_EPERM=1 CLOCKS=1 machine clk3 2; FAKE_SYSFS_EPERM=1 inst_hf --yes --sudo --port $((BP+85))
 chk "PCIe policy write refused: says what it needs (root) and that it is optional, install continues" bash -c "[ $RC = 0 ] && grep -q 'could not set the PCIe power policy (tee: .*Operation not permitted)' <<<\"\$1\" && grep -q 'This setting is optional: it needs root write access' <<<\"\$1\" && grep -q 'serves without it' <<<\"\$1\"" _ "$OUT"
 # bline-ctl refuses to start a server without its key; stop works without a layout
-machine nokey 1; inst --yes --port $((BP+88)); BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
+machine nokey 1; inst_hf --yes --port $((BP+88)); BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 : > "$D/home/.bline/api-key"; OUT=$(BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" start 2>&1); RC=$?
 chk "bline-ctl start with an empty key file: refused (a server must never run without the key)" bash -c "[ $RC != 0 ] && grep -q 'missing or empty' <<<\"\$1\"" _ "$OUT"
 rm -f "$D/home/.bline/layout"; OUT=$(BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop 2>&1); RC=$?
@@ -496,25 +502,25 @@ chk "--pci with --cards: refused" bash -c "[ $RC = 2 ] && grep -q 'not both' <<<
 # with --pci / --share-host the card numbers must come from the probe (never guessed): a fake probe of this machine
 BLINE_PROBE_CMD="PROBE_LOG=/dev/null; $(declare -f probe_out probe_mask); probe_mask 0000:03:00.0 0000:04:00.0 0000:05:00.0 0000:06:00.0"
 RENDER=1 machine busy4 4; hold "$D/dev/dri/renderD130"; H1=$HP
-inst --yes --port $((BP+90)) --pci 04:00.0,05:00.0
+inst_hf --yes --port $((BP+90)) --pci 04:00.0,05:00.0
 chk "a card another program has open: stops in the checks, names the card and the pid, nothing fetched" bash -c "[ $RC != 0 ] && grep -q 'card(s) in use by another program: 0000:04:00.0 (pid $H1 sleep)' <<<\"\$1\" && [ '$(calls get-neo)' = 0 ]" _ "$OUT"
-inst --yes --port $((BP+90)) --pci 04:00.0,05:00.0 --no-serve
+inst_hf --yes --port $((BP+90)) --pci 04:00.0,05:00.0 --no-serve
 chk "--no-serve: a busy card is only warned about; steps 1-5 run; nothing is started" bash -c "[ $RC = 0 ] && grep -q 'it has to be sorted out before you serve' <<<\"\$1\" && grep -q 'Stopped before serving (--no-serve)' <<<\"\$1\" && grep -qx done:bake '$D/home/.bline/state' && ! grep -q '^serve-' '$D/calls.log' && [ ! -e '$D/home/.bline/layout' ]" _ "$OUT"
 chk "--no-serve: built, model found or fetched, baked (one call each)" bash -c "[ '$(calls build)' = 1 ] && [ '$(calls bake)' = 1 ] && [ '$(calls get-neo)' = 1 ]"
-inst --yes --port $((BP+90)) --pci 04:00.0,05:00.0
+inst_hf --yes --port $((BP+90)) --pci 04:00.0,05:00.0
 chk "serving while the card is still busy: stops again" bash -c "[ $RC != 0 ] && grep -q 'in use by another program' <<<\"\$1\" && ! grep -q '^serve-' '$D/calls.log'" _ "$OUT"
 kill "$H1"; wait "$H1" 2>/dev/null
-inst --yes --port $((BP+90)) --pci 04:00.0,05:00.0
+inst_hf --yes --port $((BP+90)) --pci 04:00.0,05:00.0
 chk "card free again: serves on the given cards, nothing built or baked again" bash -c "[ $RC = 0 ] && grep -q '^serve-2card CARDS=1,2 PORT=$((BP+90)) ' '$D/calls.log' && [ '$(calls build)' = 1 ] && [ '$(calls bake)' = 1 ] && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
 chk "the layout names each copy's render nodes" grep -qxF "copy copy1 1,2 $((BP+90)) $D/dev/dri/renderD130,$D/dev/dri/renderD129" "$D/home/.bline/layout"
-hold "$D/dev/dri/renderD130" "$D/home/.bline:copy1"; inst --yes --port $((BP+90)) --pci 04:00.0,05:00.0
+hold "$D/dev/dri/renderD130" "$D/home/.bline:copy1"; inst_hf --yes --port $((BP+90)) --pci 04:00.0,05:00.0
 chk "a card open in one of our own copies is not 'busy' (rerun with the copies up)" bash -c "[ $RC = 0 ] && ! grep -q 'in use by another program' <<<\"\$1\"" _ "$OUT"
 kill "$HP"; BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 # another program on another card: needs --share-host
 hold "$D/dev/dri/renderD128"; H2=$HP
-inst --yes --port $((BP+92)) --pci 04:00.0,05:00.0
+inst_hf --yes --port $((BP+92)) --pci 04:00.0,05:00.0
 chk "another program on another card, no --share-host: stops and points to --share-host" bash -c "[ $RC != 0 ] && grep -q 'other GPU programs run on this machine (pid $H2 (sleep))' <<<\"\$1\" && grep -q 'pass --share-host' <<<\"\$1\"" _ "$OUT"
-inst --yes --port $((BP+92)) --pci 04:00.0,05:00.0 --share-host
+inst_hf --yes --port $((BP+92)) --pci 04:00.0,05:00.0 --share-host
 chk "--share-host: warned (what is shared, what can happen), serves on its own cards" bash -c "[ $RC = 0 ] && grep -q -- '--share-host: other GPU programs run on this machine (pid $H2 (sleep))' <<<\"\$1\" && grep -q 'a card or PCIe fault can stop every program' <<<\"\$1\" && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
 chk "--share-host: the single copy starts with XEN_OTHER_SERVER_OK=1, the layout says share_host=1" bash -c "tail -n 1 '$D/calls.log' | grep -q '^serve-2card CARDS=1,2 PORT=$((BP+92)) .* OK=1 ' && grep -qx share_host=1 '$D/home/.bline/layout'"
 CTLB="env BLINE_HOME=$D/home/.bline BLINE_TICK=1 BLINE_STAGGER=0 BLINE_QUICK_DEATH=2 BLINE_STOP_WAIT=3 $RR/scripts/bline-ctl.sh"
@@ -524,15 +530,15 @@ chk "bline-ctl: a copy is not started while another program has its card open (s
 $CTLB stop >/dev/null 2>&1; kill "$H2" "$H3" 2>/dev/null
 # a xenithium-server B-Line did not start (a process named xenithium-serve)
 RENDER=1 machine xs 3; mkdir -p "$W/xs-bin"; cp "$(command -v sleep)" "$W/xs-bin/xenithium-serve"; "$W/xs-bin/xenithium-serve" 300 & XS=$!; echo "$XS" >> "$W/holders.pid"; sleep 0.3
-inst --yes --port $((BP+94))
+inst_hf --yes --port $((BP+94))
 chk "another xenithium-server, no --share-host: stops before anything" bash -c "[ $RC != 0 ] && grep -q 'other GPU programs run on this machine (pid $XS (xenithium-serve))' <<<\"\$1\" && [ '$(calls get-neo)' = 0 ]" _ "$OUT"
-BLINE_PROBE_CMD="PROBE_LOG=/dev/null; $(declare -f probe_out probe_mask); probe_mask 0000:03:00.0 0000:04:00.0 0000:05:00.0" inst --yes --port $((BP+94)) --share-host
+BLINE_PROBE_CMD="PROBE_LOG=/dev/null; $(declare -f probe_out probe_mask); probe_mask 0000:03:00.0 0000:04:00.0 0000:05:00.0" inst_hf --yes --port $((BP+94)) --share-host
 chk "another xenithium-server with --share-host: both copies start with XEN_OTHER_SERVER_OK=1" bash -c "[ $RC = 0 ] && grep '^serve-2card CARDS=0,1 ' '$D/calls.log' | grep -q ' OK=1 ' && grep '^serve-1card CARD=2 ' '$D/calls.log' | grep -q ' OK=1 '" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1; kill "$XS" 2>/dev/null
 # --no-serve: a busy port is a warning
 unset BLINE_PROBE_CMD
 machine nsp 1; ( python3 -I -m http.server $BP --bind 127.0.0.1 >/dev/null 2>&1 & echo $! > "$W/busy.pid" )
-for _ in $(seq 1 50); do (exec 3<>"/dev/tcp/127.0.0.1/$BP") 2>/dev/null && break; sleep 0.1; done; inst --yes --no-serve --port $BP
+for _ in $(seq 1 50); do (exec 3<>"/dev/tcp/127.0.0.1/$BP") 2>/dev/null && break; sleep 0.1; done; inst_hf --yes --no-serve --port $BP
 chk "--no-serve: a busy port is only warned about" bash -c "[ $RC = 0 ] && grep -q 'port(s) $BP already in use' <<<\"\$1\" && grep -q 'Stopped before serving' <<<\"\$1\"" _ "$OUT"
 kill "$(cat "$W/busy.pid")" 2>/dev/null; rm -f "$W/busy.pid"
 # --model-dir more than once
@@ -542,23 +548,23 @@ inst --dry-run --port $BP --model-dir "$D/home/a" --model-dir "$D/home/b"
 chk "--model-dir twice: the source in one folder, the drafter in the other, no download" bash -c "grep -q 'BF16 source found: $D/home/a/bf' <<<\"\$1\" && grep -q 'drafter: found $D/home/b/dr' <<<\"\$1\" && ! grep -q 'will download' <<<\"\$1\"" _ "$OUT"
 # --pci: the probe looks at the chosen cards only when the PCI order guess holds; else at every card
 machine pm 4; PROBE_LOG=$D/probe.log
-BLINE_PROBE_CMD="PROBE_LOG=$PROBE_LOG; $(declare -f probe_out probe_mask); probe_mask 0000:03:00.0 0000:04:00.0 0000:05:00.0 0000:06:00.0" inst --yes --port $((BP+96)) --pci 06:00.0,04:00.0
+BLINE_PROBE_CMD="PROBE_LOG=$PROBE_LOG; $(declare -f probe_out probe_mask); probe_mask 0000:03:00.0 0000:04:00.0 0000:05:00.0 0000:06:00.0" inst_hf --yes --port $((BP+96)) --pci 06:00.0,04:00.0
 chk "--pci: probe run with ZE_AFFINITY_MASK=1,3 only (the other cards not opened), copy on Level Zero 3,1" bash -c "[ $RC = 0 ] && [ \"\$(cat '$PROBE_LOG')\" = 1,3 ] && grep -q '^serve-2card CARDS=3,1 PORT=$((BP+96)) ' '$D/calls.log' && grep -q 'the other cards were not opened' <<<\"\$1\"" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 machine pm2 4; PROBE_LOG=$D/probe.log
-BLINE_PROBE_CMD="PROBE_LOG=$PROBE_LOG; $(declare -f probe_out probe_mask); probe_mask 0000:00:02.0 0000:03:00.0 0000:04:00.0 0000:05:00.0 0000:06:00.0" inst --yes --port $((BP+96)) --pci 06:00.0,04:00.0
+BLINE_PROBE_CMD="PROBE_LOG=$PROBE_LOG; $(declare -f probe_out probe_mask); probe_mask 0000:00:02.0 0000:03:00.0 0000:04:00.0 0000:05:00.0 0000:06:00.0" inst_hf --yes --port $((BP+96)) --pci 06:00.0,04:00.0
 chk "--pci with an iGPU first in Level Zero: the masked guess is caught, every card asked, copy on 4,2" bash -c "[ $RC = 0 ] && [ \"\$(paste -sd' ' '$PROBE_LOG')\" = '1,3 all' ] && grep -q '^serve-2card CARDS=4,2 PORT=$((BP+96)) ' '$D/calls.log' && grep -q 'asking about every card' <<<\"\$1\"" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 # a oneAPI in a conda environment (bin/icpx, lib/libdnnl.so, no oneDNN headers): XEN_ONEAPI finds it, XEN_DNNL_ROOT the headers
 machine cond 1; mkdir -p "$D/conda/bin" "$D/conda/lib" "$D/dnnl/lib" "$D/dnnl/include/oneapi/dnnl"
 cp "$D/oneapi/compiler/2026.2.0/bin/icpx" "$D/conda/bin/icpx"; : > "$D/conda/lib/libdnnl.so"; : > "$D/dnnl/lib/libdnnl.so"; : > "$D/dnnl/include/oneapi/dnnl/dnnl.hpp"
-ONEAPI=$W/empty-oneapi XONE=$D/conda inst --yes --port $((BP+98))
+ONEAPI=$W/empty-oneapi XONE=$D/conda inst_hf --yes --port $((BP+98))
 chk "oneAPI via XEN_ONEAPI=<conda env>: found; oneDNN without headers stops before the build, names XEN_DNNL_ROOT" bash -c "[ $RC != 0 ] && grep -q 'oneAPI 2026.2 found' <<<\"\$1\" && grep -q 'has libdnnl.so but not its headers' <<<\"\$1\" && grep -q XEN_DNNL_ROOT <<<\"\$1\" && [ '$(calls build)' = 0 ]" _ "$OUT"
-ONEAPI=$W/empty-oneapi XONE=$D/conda XDNNL=$D/dnnl inst --yes --port $((BP+98))
+ONEAPI=$W/empty-oneapi XONE=$D/conda XDNNL=$D/dnnl inst_hf --yes --port $((BP+98))
 chk "...with XEN_DNNL_ROOT: builds and serves; the layout keeps both for later starts" bash -c "[ $RC = 0 ] && grep -q 'oneDNN found ($D/dnnl/lib' <<<\"\$1\" && grep -qxF 'xen_oneapi=$D/conda' '$D/home/.bline/layout' && grep -qxF 'xen_dnnl_root=$D/dnnl' '$D/home/.bline/layout'" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 # bline-ctl stop with BLINE_STOP_KILL=0: a copy that ignores SIGTERM is reported, never killed
-machine nk 1; inst --yes --port $((BP+99)); BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
+machine nk 1; inst_hf --yes --port $((BP+99)); BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 ( export BLINE_TAG="$D/home/.bline:copy1"; trap '' TERM; exec setsid sleep 300 ) & TP=$!; echo "$TP" >> "$W/holders.pid"; echo "$TP" > "$D/home/.bline/run/copy1.pid"; sleep 0.3
 OUT=$(BLINE_HOME=$D/home/.bline BLINE_STOP_WAIT=2 BLINE_STOP_KILL=0 "$RR/scripts/bline-ctl.sh" stop 2>&1); RC=$?
 chk "bline-ctl stop, BLINE_STOP_KILL=0: a copy that outlives SIGTERM is named, not killed, exit 1" bash -c "[ $RC = 1 ] && grep -q 'copy1 (pid $TP) still runs 2 s after SIGTERM; not killed' <<<\"\$1\" && kill -0 $TP" _ "$OUT"
@@ -573,7 +579,7 @@ chk "BLINE_RETRY_MIN=4: a copy that died after running is started again only aft
 $CTLR stop >/dev/null 2>&1
 # BLINE_STAGGER: a pause between two copy starts, none after the last one (the router starts right after it; it used to
 # wait one more stagger, and the installer's 30 s wait for the router ran out with BLINE_STAGGER=60)
-machine stg 2; inst --yes --port $((BP+100)) --copies-of 1
+machine stg 2; inst_hf --yes --port $((BP+100)) --copies-of 1
 chk "first run: no 'stop what an earlier run started' (nothing ran before)" bash -c "[ $RC = 0 ] && ! grep -q 'stop what an earlier run started' <<<\"\$1\"" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 CTLS="env BLINE_HOME=$D/home/.bline BLINE_TICK=1 BLINE_STAGGER=3 BLINE_STOP_WAIT=3 $RR/scripts/bline-ctl.sh"
@@ -582,19 +588,19 @@ for _ in $(seq 1 30); do grep -q 'started router' "$D/home/.bline/logs/superviso
 st() { local l; l=$(grep -m1 "started $1" "$D/home/.bline/logs/supervisor.log" 2>/dev/null | cut -c1-19); [ -n "$l" ] && date -d "$l" +%s || echo 0; }
 t1=$(st copy1); t2=$(st copy2); t3=$(st router)
 chk "BLINE_STAGGER=3: copy2 starts >= 3 s after copy1, the router at once after copy2" bash -c "[ $t1 -gt 0 ] && [ $((t2 - t1)) -ge 3 ] && [ $t3 -gt 0 ] && [ $((t3 - t2)) -le 1 ]"
-inst --yes --port $((BP+100)) --copies-of 1
+inst_hf --yes --port $((BP+100)) --copies-of 1
 chk "rerun while serving: not restarted, router smoke test passes" bash -c "[ $RC = 0 ] && grep -q 'already serving with this layout' <<<\"\$1\" && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
 $CTLS stop >/dev/null 2>&1
 
 echo "== review fixes: card numbers never guessed with --pci / --share-host, --model-dir never written, stop that fails"
 # --pci or --share-host: a probe that cannot tell the card numbers stops (a guess could pick another program's card)
-machine prs 4; BLINE_PROBE_CMD="printf 'card 0: x\n'" inst --yes --port $((BP+102)) --pci 05:00.0,06:00.0
+machine prs 4; BLINE_PROBE_CMD="printf 'card 0: x\n'" inst_hf --yes --port $((BP+102)) --pci 05:00.0,06:00.0
 chk "--pci, probe without PCI addresses: stops before serving (numbers never guessed)" bash -c "[ $RC != 0 ] && grep -q 'never guessed' <<<\"\$1\" && ! grep -q '^serve-' '$D/calls.log'" _ "$OUT"
-RENDER=1 machine prs2 2; BLINE_PROBE_CMD="printf 'card 0: x\n'" inst --yes --port $((BP+102)) --share-host
+RENDER=1 machine prs2 2; BLINE_PROBE_CMD="printf 'card 0: x\n'" inst_hf --yes --port $((BP+102)) --share-host
 chk "--share-host, probe without PCI addresses: stops before serving" bash -c "[ $RC != 0 ] && grep -q 'never guessed' <<<\"\$1\" && ! grep -q '^serve-' '$D/calls.log'" _ "$OUT"
 # a probe that ignores ZE_AFFINITY_MASK (prints every card): the masked check must not pass by chance
 machine pig 4; PROBE_LOG=$D/probe.log
-BLINE_PROBE_CMD="PROBE_LOG=$PROBE_LOG; $(declare -f probe_out); echo \${ZE_AFFINITY_MASK:-all} >> $PROBE_LOG; probe_out 0000:05:00.0 0000:06:00.0 0000:03:00.0 0000:04:00.0" inst --yes --port $((BP+102)) --pci 05:00.0,06:00.0
+BLINE_PROBE_CMD="PROBE_LOG=$PROBE_LOG; $(declare -f probe_out); echo \${ZE_AFFINITY_MASK:-all} >> $PROBE_LOG; probe_out 0000:05:00.0 0000:06:00.0 0000:03:00.0 0000:04:00.0" inst_hf --yes --port $((BP+102)) --pci 05:00.0,06:00.0
 chk "--pci, probe that ignores the mask: not taken as checked, every card asked, copy on Level Zero 0,1" bash -c "[ $RC = 0 ] && [ \"\$(paste -sd' ' '$PROBE_LOG')\" = '2,3 all' ] && grep -q '^serve-2card CARDS=0,1 PORT=$((BP+102)) ' '$D/calls.log'" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 # --share-host needs each card's render node (the only guard of B-Line's cards beside other programs)
@@ -618,9 +624,9 @@ mkdir -p "$D/home/src/Qwen4-35B-A3B"; : > "$D/home/src/Qwen4-35B-A3B/part.incomp
 inst --dry-run --port $((BP+104)) --model-dir "$D/home/src" --models-dir "$D/home"
 chk "--model-dir with a half download where the installer would download: named, not resumed into" bash -c "grep -q -- '--model-dir $D/home/src is only read, but the installer would write $D/home/src/Qwen4-35B-A3B' <<<\"\$1\"" _ "$OUT"
 # a copy that outlives SIGTERM with BLINE_STOP_KILL=0: --uninstall and a rerun stop and remove nothing
-machine unk 1; inst --yes --port $((BP+106)); BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
+machine unk 1; inst_hf --yes --port $((BP+106)); BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 ( export BLINE_TAG="$D/home/.bline:copy1"; trap '' TERM; exec setsid sleep 300 ) & TP=$!; echo "$TP" >> "$W/holders.pid"; echo "$TP" > "$D/home/.bline/run/copy1.pid"; sleep 0.3
-BLINE_STOP_KILL=0 BLINE_STOP_WAIT=2 inst --yes --port $((BP+106))
+BLINE_STOP_KILL=0 BLINE_STOP_WAIT=2 inst_hf --yes --port $((BP+106))
 chk "rerun, an earlier copy does not stop (BLINE_STOP_KILL=0): stops, the layout is not replaced, nothing started" bash -c "[ $RC != 0 ] && grep -q 'did not all stop' <<<\"\$1\" && [ -e '$D/home/.bline/layout.new' ] && kill -0 $TP && [ \$(grep -c '^serve-' '$D/calls.log') = 1 ]" _ "$OUT"
 BLINE_STOP_KILL=0 BLINE_STOP_WAIT=2 inst --uninstall --yes
 chk "--uninstall, a copy does not stop (BLINE_STOP_KILL=0): stops, removes nothing (pid file, key, driver kept)" bash -c "[ $RC != 0 ] && grep -q 'nothing was removed' <<<\"\$1\" && [ -f '$D/home/.bline/run/copy1.pid' ] && [ -f '$D/home/.bline/api-key' ] && [ -e '$D/home/neo-26.44.40734.8' ] && kill -0 $TP" _ "$OUT"
@@ -633,12 +639,14 @@ chk "2 cards as 2 x 1: the measured total, not an estimate" bash -c "grep -q '1,
 
 echo "== pre-baked download (default once a revision is pinned), --from-source"
 REV=0123456789abcdef0123456789abcdef01234567
-machine pb0 2; inst --yes --no-serve --port $((BP+120))
+machine pb0 2; inst_hf --yes --no-serve --port $((BP+120))
 chk "placeholder revision: plain message, falls back to the from-source path (Qwen download + bake)" bash -c "[ $RC = 0 ] && grep -q 'pre-baked model download is not available in this version yet' <<<\"\$1\" && grep -q 'hf download Qwen/Qwen4-35B-A3B --revision' '$D/calls.log' && ! grep -q 'B-Line-int4' '$D/calls.log' && [ '$(calls bake)' = 1 ]" _ "$OUT"
 machine pb1 2; BREV=not-a-commit inst --dry-run --port $((BP+120))
 chk "a revision that is not 40 hex digits counts as not set (falls back)" has "not available in this version yet"
 machine pb2 2; BREV=$REV inst --dry-run --port $((BP+120))
-chk "dry-run with a revision: plans the pre-baked download, no BF16 download, no bake, writes nothing" bash -c "[ $RC = 0 ] && grep -q 'will download the pre-baked 4-bit model nxtlvltech/Qwen4-35B-A3B-B-Line-int4' <<<\"\$1\" && grep -q 'revision 0123456789ab' <<<\"\$1\" && grep -q 'hf download nxtlvltech/Qwen4-35B-A3B-B-Line-int4 --revision $REV --local-dir .*qwen4-35b-a3b-w4.part' <<<\"\$1\" && ! grep -q 'download Qwen4-35B-A3B' <<<\"\$1\" && ! grep -q 'plan.*bake\|+ bake' <<<\"\$1\" && [ -z \"\$(find '$D/home' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
+chk "dry-run with a revision (default native): plans bline-fetch for pre-baked model and drafter, no BF16 download, no bake, writes nothing" bash -c "[ $RC = 0 ] && grep -q 'will download the pre-baked 4-bit model nxtlvltech/Qwen4-35B-A3B-B-Line-int4' <<<\"\$1\" && grep -q 'revision 0123456789ab' <<<\"\$1\" && grep -q 'bline-fetch.py download --dest .*qwen4-35b-a3b-w4.part' <<<\"\$1\" && grep -q 'bline-fetch.py download --dest .*Qwen4-35B-A3B-Dflash2' <<<\"\$1\" && ! grep -q 'download Qwen4-35B-A3B' <<<\"\$1\" && ! grep -q 'plan.*bake\|+ bake' <<<\"\$1\" && [ -z \"\$(find '$D/home' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
+BREV=$REV inst_hf --dry-run --port $((BP+120))
+chk "dry-run with a revision (--downloader hf): plans hf download, no BF16 download, no bake, writes nothing" bash -c "[ $RC = 0 ] && grep -q 'hf download nxtlvltech/Qwen4-35B-A3B-B-Line-int4 --revision $REV --local-dir .*qwen4-35b-a3b-w4.part' <<<\"\$1\" && ! grep -q 'download Qwen4-35B-A3B' <<<\"\$1\" && [ -z \"\$(find '$D/home' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
 chk "dry-run with a revision: the checks are announced (sha256, listed files only, rename)" bash -c "grep -q 'check sha256 of the pre-baked model files against qwen4-35b-a3b-bline-int4.sha256' <<<\"\$1\" || grep -q 'sha256 of every file' <<<\"\$1\"" _ "$OUT"
 DISK=65 BREV=$REV inst --dry-run --port $((BP+120))
 chk "disk, pre-baked: 65 GiB free is too little (60 for the model + 1 drafter + 5 spare), numbers named" bash -c "[ $RC != 0 ] && grep -q 'about 61 GiB are needed (pre-baked model 60 GiB, drafter 1 GiB)' <<<\"\$1\"" _ "$OUT"
@@ -646,55 +654,55 @@ DISK=66 BREV=$REV inst --dry-run --port $((BP+120))
 chk "disk, pre-baked: 66 GiB free is enough (not the 194 of the from-source path)" bash -c "[ $RC = 0 ] && grep -q 'disk: enough room (need about 1 GiB for downloads and 60 GiB for the pre-baked model' <<<\"\$1\"" _ "$OUT"
 DISK=193 BREV=$REV inst --dry-run --port $((BP+120)) --from-source
 chk "disk, --from-source: unchanged (193 GiB is too little)" bash -c "[ $RC != 0 ] && grep -q 'BF16 source 109 GiB, baking 80 GiB' <<<\"\$1\"" _ "$OUT"
-BREV=$REV inst --yes --no-serve --port $((BP+120))
+BREV=$REV inst_hf --yes --no-serve --port $((BP+120))
 chk "pre-baked: model downloaded at the pinned revision, checked, in place; no BF16 download, no bake" bash -c "[ $RC = 0 ] && grep -q 'hf download nxtlvltech/Qwen4-35B-A3B-B-Line-int4 --revision $REV --local-dir $D/home/models/qwen4-35b-a3b-w4.part' '$D/calls.log' && ! grep -q 'hf download Qwen/' '$D/calls.log' && [ '$(calls bake)' = 0 ] && [ -f '$D/home/models/qwen4-35b-a3b-w4/.bline-baked' ] && [ -f '$D/home/models/qwen4-35b-a3b-w4/experts-L01.safetensors' ] && [ ! -e '$D/home/models/qwen4-35b-a3b-w4.part' ] && [ ! -e '$D/home/models/qwen4-35b-a3b-w4/.cache' ] && [ ! -e '$D/home/models/qwen4-35b-a3b-w4/.gitattributes' ] && grep -qx done:bake '$D/home/.bline/state'" _ "$OUT"
 chk "pre-baked: the drafter still comes from RadixArk at its pinned revision" grep -q 'hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7' "$D/calls.log"
 chk "pre-baked: step 5 is skipped" has "baked model ready"
-n0=$(calls "hf download nxtlvltech"); BREV=$REV inst --yes --no-serve --port $((BP+120)); n1=$(calls "hf download nxtlvltech")
+n0=$(calls "hf download nxtlvltech"); BREV=$REV inst_hf --yes --no-serve --port $((BP+120)); n1=$(calls "hf download nxtlvltech")
 chk "pre-baked: a rerun finds the model and downloads nothing" bash -c "[ $RC = 0 ] && [ '$n0' = 1 ] && [ '$n1' = 1 ]"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 # files that must stop the install: nothing is renamed into place, nothing is baked, and a fixed rerun finishes
 for mode in bad:"does not match its sha256" extra:"files that are not in the checksum list: evil.safetensors" link:"not a plain file: link.safetensors" sums:"differs from the one shipped" format:"not this installer's 4-bit format"; do
   k=${mode%%:*}; want=${mode#*:}
   machine "pbx$k" 2; echo "$k" > "$D/hf-bad"
-  BREV=$REV inst --yes --no-serve --port $((BP+121))
+  BREV=$REV inst_hf --yes --no-serve --port $((BP+121))
   chk "pre-baked, $k: stops with the reason ($want); nothing in place, no bake, the part folder kept" bash -c "[ $RC != 0 ] && grep -qF -- \"\$2\" <<<\"\$1\" && grep -q 'Nothing was used' <<<\"\$1\" && [ ! -e '$D/home/models/qwen4-35b-a3b-w4' ] && [ -d '$D/home/models/qwen4-35b-a3b-w4.part' ] && [ '$(calls bake)' = 0 ] && ! grep -qx done:bake '$D/home/.bline/state'" _ "$OUT" "$want"
   rm -f "$D/hf-bad"; case $k in extra|link) rm -rf "$D/home/models/qwen4-35b-a3b-w4.part" ;; esac   # a stray file stays until you delete the part folder, as the message says
-  BREV=$REV inst --yes --no-serve --port $((BP+121))
+  BREV=$REV inst_hf --yes --no-serve --port $((BP+121))
   chk "pre-baked, $k: after the cause is gone, the same command finishes (resumes in the part folder)" bash -c "[ $RC = 0 ] && [ -f '$D/home/models/qwen4-35b-a3b-w4/.bline-baked' ] && [ ! -e '$D/home/models/qwen4-35b-a3b-w4.part' ]" _ "$OUT"
 done
 # ...and a stray file left in the part folder keeps stopping the install (it is never deleted for you)
-machine pbstray 2; echo extra > "$D/hf-bad"; BREV=$REV inst --yes --no-serve --port $((BP+121)); rm -f "$D/hf-bad"; BREV=$REV inst --yes --no-serve --port $((BP+121))
+machine pbstray 2; echo extra > "$D/hf-bad"; BREV=$REV inst_hf --yes --no-serve --port $((BP+121)); rm -f "$D/hf-bad"; BREV=$REV inst_hf --yes --no-serve --port $((BP+121))
 chk "pre-baked, a stray file in the part folder: still stops after the cause is gone (delete the folder, as told)" bash -c "[ $RC != 0 ] && grep -q 'evil.safetensors' <<<\"\$1\" && [ ! -e '$D/home/models/qwen4-35b-a3b-w4' ]" _ "$OUT"
-machine pbcut 2; touch "$D/hf-fail"; BREV=$REV inst --yes --no-serve --port $((BP+122))
+machine pbcut 2; touch "$D/hf-fail"; BREV=$REV inst_hf --yes --no-serve --port $((BP+122))
 chk "pre-baked, connection cut half way: stops, the half download is not taken for a model" bash -c "[ $RC != 0 ] && [ ! -e '$D/home/models/qwen4-35b-a3b-w4' ] && [ -d '$D/home/models/qwen4-35b-a3b-w4.part' ]" _ "$OUT"
 BREV=$REV inst --dry-run --port $((BP+122))
 chk "...a dry run then still plans the download (the part folder is not a model)" has "will download the pre-baked 4-bit model"
-BREV=$REV inst --yes --no-serve --port $((BP+122))
+BREV=$REV inst_hf --yes --no-serve --port $((BP+122))
 chk "...the rerun finishes it (hf resumes)" bash -c "[ $RC = 0 ] && [ -f '$D/home/models/qwen4-35b-a3b-w4/.bline-baked' ]" _ "$OUT"
-machine pbfs 2; BREV=$REV inst --yes --no-serve --port $((BP+123)) --from-source
+machine pbfs 2; BREV=$REV inst_hf --yes --no-serve --port $((BP+123)) --from-source
 chk "--from-source with a revision pinned: today's path (Qwen BF16 download + bake), no pre-baked download" bash -c "[ $RC = 0 ] && grep -q 'hf download Qwen/Qwen4-35B-A3B --revision 849378c8db0d4537b7c6731738147378729d8920' '$D/calls.log' && ! grep -q 'B-Line-int4' '$D/calls.log' && [ '$(calls bake)' = 1 ] && ! grep -q 'pre-baked model download is not available' <<<\"\$1\"" _ "$OUT"
 machine pbmine 2; mkdir -p "$D/home/a"; ( cd "$D/home/a"; PATH="$D/bin:$PATH" FAKE_CALLS=/dev/null hf download x/Qwen4-35B-A3B --local-dir bf )
-BREV=$REV inst --yes --no-serve --port $((BP+124)) --model-dir "$D/home/a"
+BREV=$REV inst_hf --yes --no-serve --port $((BP+124)) --model-dir "$D/home/a"
 chk "pre-baked default, BF16 files already on disk: baked from them, nothing downloaded for the model" bash -c "[ $RC = 0 ] && [ '$(calls bake)' = 1 ] && ! grep -q 'B-Line-int4' '$D/calls.log' && ! grep -q 'hf download Qwen/' '$D/calls.log'" _ "$OUT"
 machine pbown 2; mkdir -p "$D/home/models/qwen4-35b-a3b-w4"; echo x > "$D/home/models/qwen4-35b-a3b-w4/mine.txt"
-BREV=$REV inst --yes --no-serve --port $((BP+125))
+BREV=$REV inst_hf --yes --no-serve --port $((BP+125))
 chk "pre-baked, a folder of yours at the target: stops, nothing deleted or downloaded" bash -c "[ $RC != 0 ] && [ -f '$D/home/models/qwen4-35b-a3b-w4/mine.txt' ] && ! grep -q 'B-Line-int4' '$D/calls.log'" _ "$OUT"
 machine pbhave 2; mkdir -p "$D/home/b"; ( cd "$D/home/b"; PATH="$D/bin:$PATH" FAKE_CALLS=/dev/null hf download x/Qwen4-35B-A3B-B-Line-int4 --local-dir m; cd m && rm -rf .cache .gitattributes && : )
-BREV=$REV inst --yes --no-serve --port $((BP+126)) --model-dir "$D/home/b"
+BREV=$REV inst_hf --yes --no-serve --port $((BP+126)) --model-dir "$D/home/b"
 chk "a baked model given with --model-dir is used as before: no download, no bake" bash -c "[ $RC = 0 ] && ! grep -q 'B-Line-int4' '$D/calls.log' && [ '$(calls bake)' = 0 ]" _ "$OUT"
 # the checkout must contain the commit that added the format (a git checkout is asked; the fake git answers for the test)
 machine pbgit 2; mkdir -p "$RR/.git"; printf '#!/bin/sh\n[ "$3" = cat-file ] && exit 1\nexit 0\n' > "$D/bin/git"; chmod +x "$D/bin/git"
-BREV=$REV inst --yes --no-serve --port $((BP+127))
+BREV=$REV inst_hf --yes --no-serve --port $((BP+127))
 chk "pre-baked, a checkout without the format's commit: stops before any download, names --from-source" bash -c "[ $RC != 0 ] && grep -q 'does not contain commit ca440bc' <<<\"\$1\" && grep -q -- '--from-source' <<<\"\$1\" && ! grep -q 'B-Line-int4' '$D/calls.log'" _ "$OUT"
-printf '#!/bin/sh\nexit 0\n' > "$D/bin/git"; BREV=$REV inst --yes --no-serve --port $((BP+127)); rmdir "$RR/.git"
+printf '#!/bin/sh\nexit 0\n' > "$D/bin/git"; BREV=$REV inst_hf --yes --no-serve --port $((BP+127)); rmdir "$RR/.git"
 chk "pre-baked, a checkout that has the commit: goes on" bash -c "[ $RC = 0 ] && grep -q 'B-Line-int4' '$D/calls.log'" _ "$OUT"
 # an unfinished bake of ours at the target is removed only after the yes to the download
 machine pbstale 2; MO=$D/home/models/qwen4-35b-a3b-w4; mkdir -p "$D/home/.bline"; ( cd "$D/home" && mkdir -p models && cd models && OUT=$MO FAKE_CALLS=/dev/null "$D/scripts/b70/bake.sh" ); rm -f "$MO/experts-L01.safetensors"
 printf 'model\t%s\n' "$MO" > "$D/home/.bline/added.list"
-BREV=$REV inst --port $((BP+128))
+BREV=$REV inst_hf --port $((BP+128))
 chk "pre-baked, our unfinished bake at the target, no yes given (no terminal, no --yes): stops, the bake is kept" bash -c "[ $RC != 0 ] && [ -f '$MO/config.json' ] && ! grep -q 'B-Line-int4' '$D/calls.log'" _ "$OUT"
-BREV=$REV inst --yes --no-serve --port $((BP+128))
+BREV=$REV inst_hf --yes --no-serve --port $((BP+128))
 chk "pre-baked, our unfinished bake at the target, with the yes: replaced by the download" bash -c "[ $RC = 0 ] && [ -f '$MO/.bline-baked' ] && [ -f '$MO/SHA256SUMS' ] && [ ! -e '$MO.work' ]" _ "$OUT"
 chk "--help lists --from-source" bash -c "'$RR/scripts/install.sh' --help | grep -q -- '--from-source'"
 if [ -f "$REPO/scripts/data/qwen4-35b-a3b-bline-int4.sha256" ]; then
@@ -722,12 +730,12 @@ for n in 1 2 3; do
   BREV=$REV inst --dry-run --port $BP --bits 4; out_b4=$OUT; rc_b4=$RC
   chk "--bits 4 dry-run ($n cards, pre-baked): byte-for-byte identical to default" bash -c "[ '$rc_def' = 0 ] && [ '$rc_b4' = 0 ] && [ \"\$1\" = \"\$2\" ]" _ "$out_def" "$out_b4"
 done
-machine b4run 2; inst --yes --no-serve --bits 4 --port $((BP+130))
+machine b4run 2; inst_hf --yes --no-serve --bits 4 --port $((BP+130))
 chk "--bits 4 run: bakes into -w4 without BITS=8" bash -c "[ $RC = 0 ] && grep -q '^bake SRC=$D/home/models-src/Qwen4-35B-A3B OUT=$D/home/models/qwen4-35b-a3b-w4 BUILD=$D/build$' '$D/calls.log'"
 # --bits 8 on one card: allowed, one 1-card copy with XEN_W8_ONE_CARD=1 and the -w8 name
 machine b8one 1; inst --dry-run --bits 8 --port $BP
 chk "--bits 8 on 1 card (dry-run): plans one 1-card copy, warns with the measured speeds (152 / 186, 171 for 16 users), writes nothing" bash -c "[ $RC = 0 ] && grep -q 'copy1: card(s) 0 ' <<<\"\$1\" && ! grep -q 'copy2' <<<\"\$1\" && grep -q 'about 152 tok/s for one user' <<<\"\$1\" && grep -q '171 for 16 users' <<<\"\$1\" && [ -z \"\$(find '$D/home' '$D/build' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
-inst --yes --bits 8 --port $((BP+136))
+inst_hf --yes --bits 8 --port $((BP+136))
 chk "--bits 8 on 1 card (real run): serve-1card with XEN_W8_ONE_CARD=1 on the w8 model, the smoke test and summary use qwen4-35b-a3b-w8" bash -c "[ $RC = 0 ] && grep -q '^serve-1card CARD=0 PORT=$((BP+136)) .* MODEL=$D/home/models/qwen4-35b-a3b-w8 .*W8ONE=1 ' '$D/calls.log' && ! grep -q '^serve-2card' '$D/calls.log' && grep -q 'smoke test: the model answered: \"hello from 1c-0-' <<<\"\$1\" && grep -q 'model name: qwen4-35b-a3b-w8;' <<<\"\$1\" && grep -q 'models/qwen4-35b-a3b-w8.env' '$D/home/.bline/added.list'" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 machine b8c1 2; inst --dry-run --bits 8 --cards 1 --port $BP
@@ -757,10 +765,10 @@ chk "--bits 8 on 3 cards: a 2-card copy (cards 0,1) plus a 1-card copy (card 2),
 machine b8ram6 3 79; inst --dry-run --bits 8 --port $BP
 chk "--bits 8 on 3 cards with 79 GiB RAM: the 2-card copy fits, the 1-card copy (needs 51 more) does not: said plainly" bash -c "[ $RC = 0 ] && grep -q 'copy1: card(s) 0,1' <<<\"\$1\" && ! grep -q 'copy2' <<<\"\$1\" && grep -q 'RAM allows only 1 of 2 copies' <<<\"\$1\"" _ "$OUT"
 # --bits 8 with a placeholder BAKED8_REV (BREV8 unset in these tests) falls back to from-source with BITS=8
-machine b8fb 2; inst --yes --bits 8 --port $((BP+132))
+machine b8fb 2; inst_hf --yes --bits 8 --port $((BP+132))
 chk "--bits 8 with placeholder BAKED8_REV: plain message, falls back to from-source with BITS=8, serves -w8" bash -c "[ $RC = 0 ] && grep -q 'pre-baked model download is not available in this version yet' <<<\"\$1\" && grep -q 'hf download Qwen/Qwen4-35B-A3B --revision 849378c8db0d4537b7c6731738147378729d8920' '$D/calls.log' && ! grep -q 'B-Line-int8' '$D/calls.log' && grep -q '^bake BITS=8 SRC=$D/home/models-src/Qwen4-35B-A3B OUT=$D/home/models/qwen4-35b-a3b-w8 BUILD=$D/build$' '$D/calls.log' && grep -q '^serve-2card CARDS=0,1 PORT=$((BP+132)) .* MODEL=$D/home/models/qwen4-35b-a3b-w8 ' '$D/calls.log' && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
 chk "--bits 8: the smoke test and the summary use the -w8 preset's served name (qwen4-35b-a3b-w8)" bash -c "grep -q 'smoke test: the model answered: \"hello from 2c-0,1-' <<<\"\$1\" && grep -q 'model name: qwen4-35b-a3b-w8;' <<<\"\$1\" && grep -q 'models/qwen4-35b-a3b-w8.env' '$D/home/.bline/added.list'" _ "$OUT"
-inst --yes --bits 8 --port $((BP+132))
+inst_hf --yes --bits 8 --port $((BP+132))
 chk "--bits 8 rerun: idempotent (no second download or bake, server kept running)" bash -c "[ $RC = 0 ] && [ '$(calls bake)' = 1 ] && [ \$(grep -c '^hf ' '$D/calls.log') = 2 ] && grep -q 'already serving with this layout' <<<\"\$1\"" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 # disk checks for --bits 8: ~65 GB pre-baked, ~215 GB from source
@@ -777,18 +785,18 @@ chk "--bits 8 pre-baked disk: 71 GiB free is enough, writes nothing" bash -c "[ 
 machine b8emp 2; : > "$D/data/qwen4-35b-a3b-bline-int8.sha256"
 BREV8=$REV inst --dry-run --bits 8 --port $BP
 chk "--bits 8 with pinned rev but empty int8 manifest: stops cleanly and suggests --from-source" bash -c "[ $RC != 0 ] && grep -q 'qwen4-35b-a3b-bline-int8.sha256 is empty' <<<\"\$1\" && grep -q -- '--from-source' <<<\"\$1\"" _ "$OUT"
-machine b8pb 2; BREV8=$REV inst --yes --no-serve --bits 8 --port $((BP+134))
+machine b8pb 2; BREV8=$REV inst_hf --yes --no-serve --bits 8 --port $((BP+134))
 chk "--bits 8 with pinned rev: downloads B-Line-int8, verifies sha256 + rtn8 format, skips bake" bash -c "[ $RC = 0 ] && grep -q 'hf download nxtlvltech/Qwen4-35B-A3B-B-Line-int8 --revision $REV --local-dir $D/home/models/qwen4-35b-a3b-w8.part' '$D/calls.log' && [ '$(calls bake)' = 0 ] && [ -f '$D/home/models/qwen4-35b-a3b-w8/.bline-baked' ]" _ "$OUT"
 for mode in bad:"does not match its sha256" sums:"differs from the one shipped" format:"not this installer's 8-bit format"; do
   k=${mode%%:*}; want=${mode#*:}
   machine "b8x$k" 2; echo "$k" > "$D/hf-bad"
-  BREV8=$REV inst --yes --no-serve --bits 8 --port $((BP+134))
+  BREV8=$REV inst_hf --yes --no-serve --bits 8 --port $((BP+134))
   chk "--bits 8 pre-baked, $k: stops with the reason ($want); nothing in place, no bake" bash -c "[ $RC != 0 ] && grep -qF -- \"\$2\" <<<\"\$1\" && grep -q 'Nothing was used' <<<\"\$1\" && [ ! -e '$D/home/models/qwen4-35b-a3b-w8' ] && [ '$(calls bake)' = 0 ]" _ "$OUT" "$want"
 done
 machine b8git 2; mkdir -p "$RR/.git"; printf '#!/bin/sh\n[ "$3" = cat-file ] && exit 1\nexit 0\n' > "$D/bin/git"; chmod +x "$D/bin/git"
-BREV8=$REV inst --yes --no-serve --bits 8 --port $((BP+134)); rmdir "$RR/.git"
+BREV8=$REV inst_hf --yes --no-serve --bits 8 --port $((BP+134)); rmdir "$RR/.git"
 chk "--bits 8 pre-baked, a checkout without the int8 commit: stops before any download, names 0b52ab5" bash -c "[ $RC != 0 ] && grep -q 'does not contain commit 0b52ab5' <<<\"\$1\" && ! grep -q 'B-Line-int8' '$D/calls.log'" _ "$OUT"
-machine b8fs 2; BREV8=$REV inst --yes --no-serve --from-source --bits 8 --port $((BP+135))
+machine b8fs 2; BREV8=$REV inst_hf --yes --no-serve --from-source --bits 8 --port $((BP+135))
 chk "--from-source --bits 8 with pinned rev: runs BITS=8 bake.sh, no pre-baked download" bash -c "[ $RC = 0 ] && ! grep -q 'B-Line-int8' '$D/calls.log' && grep -q '^bake BITS=8 SRC=$D/home/models-src/Qwen4-35B-A3B OUT=$D/home/models/qwen4-35b-a3b-w8 BUILD=$D/build$' '$D/calls.log'" _ "$OUT"
 # --model-dir with a 4-bit baked model is not mistaken for an 8-bit model under --bits 8
 machine b8mix 2; mkdir -p "$D/home/m4"; ( cd "$D/home/m4"; OUT=$PWD FAKE_CALLS=/dev/null "$D/scripts/b70/bake.sh" )
@@ -809,7 +817,7 @@ inst --dry-run --port $BP
 chk "1x B60 dry-run: exit 0, accepted as Arc Pro B60 (24 GB), writes nothing" bash -c "[ $RC = 0 ] && grep -q 'cards: 1 found' <<<\"\$1\" && grep -q 'Arc Pro B60 (24 GB)' <<<\"\$1\" && [ -z \"\$(find '$D/home' '$D/build' '$RR/models' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
 chk "1x B60 dry-run: plain note (smaller KV pool, fewer hot experts) and measured speeds (201 / 273 / 332)" bash -c "grep -q 'smaller KV pool' <<<\"\$1\" && grep -q 'fewer hot experts' <<<\"\$1\" && grep -q '1x B60 201 tok/s' <<<\"\$1\" && grep -q '2x B60 332 tok/s' <<<\"\$1\" && grep -q '1 user 201 tok/s; 16 users together 273 tok/s' <<<\"\$1\" && grep -q 'serve-1card.sh --api-key-file KEY' <<<\"\$1\"" _ "$OUT"
 chk "1x B60 dry-run: warns and names the 24 GB preset" bash -c "grep -q 'Arc Pro B60 (24 GB) found' <<<\"\$1\" && grep -q 'XEN_CONTEXT=131072, XEN_SLOTS=4, XEN_KV_POOL_TOKENS=262144, XEN_RESERVE=1.6, XEN_VISION=0' <<<\"\$1\"" _ "$OUT"
-inst --yes --port $((BP+130))
+inst_hf --yes --port $((BP+130))
 chk "1x B60 real run: serves with serve-1card CARD=0, smoke test ok" bash -c "[ $RC = 0 ] && grep -q '^serve-1card CARD=0 PORT=$((BP+130)) ' '$D/calls.log' && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
 chk "1x B60 real run: copies.env holds the 24 GB preset" bash -c "grep -qx 'XEN_CONTEXT=131072' '$D/home/.bline/copies.env' && grep -qx 'XEN_SLOTS=4' '$D/home/.bline/copies.env' && grep -qx 'XEN_KV_POOL_TOKENS=262144' '$D/home/.bline/copies.env' && grep -qx 'XEN_RESERVE=1.6' '$D/home/.bline/copies.env' && grep -qx 'XEN_VISION=0' '$D/home/.bline/copies.env'"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
@@ -819,7 +827,7 @@ inst --dry-run --port $BP
 chk "2x B60 dry-run: exit 0, one 2-card copy, measured speed (332), writes nothing" bash -c "[ $RC = 0 ] && grep -q 'cards: 2 found' <<<\"\$1\" && grep -q 'copy1: card(s) 0,1  port $BP' <<<\"\$1\" && grep -q 'serve-2card.sh --api-key-file KEY' <<<\"\$1\" && grep -q '1 user 332 tok/s' <<<\"\$1\" && [ -z \"\$(find '$D/home' '$D/build' '$RR/models' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
 inst --dry-run --port $BP --copies-of 1
 chk "2x B60 --copies-of 1 dry-run: two 1-card copies behind router" bash -c "[ $RC = 0 ] && grep -q 'copy1: card(s) 0  port $((BP+1))' <<<\"\$1\" && grep -q 'copy2: card(s) 1  port $((BP+2))' <<<\"\$1\" && grep -q 'router: port $BP' <<<\"\$1\"" _ "$OUT"
-inst --yes --port $((BP+132))
+inst_hf --yes --port $((BP+132))
 chk "2x B60 real run: serves with serve-2card CARDS=0,1, smoke test ok" bash -c "[ $RC = 0 ] && grep -q '^serve-2card CARDS=0,1 PORT=$((BP+132)) ' '$D/calls.log' && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 
@@ -964,12 +972,12 @@ QREV=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 QDREV=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 PCI_RCS=00,00,00,00 SHARED_SW=1 machine q38_e2e 4 256
 echo "USER_Q38=1" > "$RR/models/qwen38-w4a16-intel.env"
-Q38REV=$QREV Q38DREV=$QDREV inst --model qwen38 --yes --port $((BP+150))
+Q38REV=$QREV Q38DREV=$QDREV inst_hf --model qwen38 --yes --port $((BP+150))
 chk "qwen38 e2e 4-card real run: exit 0, downloads at pinned rev, no bake, serves on 4 cards" bash -c "[ $RC = 0 ] && grep -q 'hf download Intel/Qwen3.8-Flash-Next-W4A16-AutoRound --revision $QREV --local-dir $D/home/models/qwen38-w4a16-intel.part' '$D/calls.log' && grep -q 'hf download incoai/Qwen3.8-Flash-Next-DFlash2 --revision $QDREV --local-dir $D/home/models/qwen38-flash-next-dflash2' '$D/calls.log' && [ '$(calls bake)' = 0 ] && grep -q '^serve-qwen38 CARDS=0,1,2,3 P2P=peer SLOTS=64 .* PORT=$((BP+150)) .* MODEL=$D/home/models/qwen38-w4a16-intel DRAFTER=$D/home/models/qwen38-flash-next-dflash2 ' '$D/calls.log'" _ "$OUT"
 chk "qwen38 e2e: .part renamed, .cache cleaned, smoke test + 401 pass, served name qwen38-flash-next-w4a16-intel" bash -c "[ -f '$D/home/models/qwen38-w4a16-intel/config.json' ] && [ ! -e '$D/home/models/qwen38-w4a16-intel.part' ] && [ ! -e '$D/home/models/qwen38-w4a16-intel/.cache' ] && grep -q 'smoke test: the model answered: \"hello from q38-0,1,2,3-' <<<\"\$1\" && grep -q 'no key -> refused (401)' <<<\"\$1\" && grep -q 'model name: qwen38-flash-next-w4a16-intel;' <<<\"\$1\"" _ "$OUT"
 chk "qwen38 e2e: layout records model_kind=qwen38, p2p_mode=peer, slots=64, and user models/qwen38-w4a16-intel.env backed up" bash -c "grep -qx 'model_kind=qwen38' '$D/home/.bline/layout' && grep -qx 'p2p_mode=peer' '$D/home/.bline/layout' && grep -qx 'slots=64' '$D/home/.bline/layout' && grep -qx 'USER_Q38=1' '$RR/models/qwen38-w4a16-intel.env.before-bline'"
 n0=$(calls serve-qwen38)
-Q38REV=$QREV Q38DREV=$QDREV inst --model qwen38 --yes --port $((BP+150))
+Q38REV=$QREV Q38DREV=$QDREV inst_hf --model qwen38 --yes --port $((BP+150))
 chk "qwen38 e2e rerun: idempotent (already serving, no second download/serve)" bash -c "[ $RC = 0 ] && grep -q 'already serving with this layout' <<<\"\$1\" && [ '$(calls serve-qwen38)' = '$n0' ] && [ \$(grep -c '^hf ' '$D/calls.log') = 2 ]" _ "$OUT"
 echo "SERVE_WROTE=1" > "$RR/models/qwen38-w4a16-intel.env"
 inst --uninstall --yes
@@ -977,11 +985,11 @@ chk "qwen38 uninstall: stops server, restores user env file, keeps downloaded mo
 rm -f "$RR/models/qwen38-w4a16-intel.env"
 # bad sha256 on Qwen3.8 download stops and never renames .part into place
 PCI_RCS=00,00,00,00 machine q38_badsha 4 256; echo bad > "$D/hf-bad"
-Q38REV=$QREV Q38DREV=$QDREV inst --model qwen38 --yes --no-serve --port $((BP+152))
+Q38REV=$QREV Q38DREV=$QDREV inst_hf --model qwen38 --yes --no-serve --port $((BP+152))
 chk "qwen38 bad sha256: stops, .part never renamed into place" bash -c "[ $RC != 0 ] && grep -q 'does not match its sha256' <<<\"\$1\" && [ ! -e '$D/home/models/qwen38-w4a16-intel' ] && [ -d '$D/home/models/qwen38-w4a16-intel.part' ]" _ "$OUT"
 # --purge-models deletes Qwen3.8 downloaded model + drafter
 rm -f "$D/hf-bad"
-Q38REV=$QREV Q38DREV=$QDREV inst --model qwen38 --yes --no-serve --port $((BP+152))
+Q38REV=$QREV Q38DREV=$QDREV inst_hf --model qwen38 --yes --no-serve --port $((BP+152))
 inst --uninstall --yes --purge-models
 chk "qwen38 --uninstall --purge-models: removes downloaded Qwen3.8 checkpoint and drafter" bash -c "[ $RC = 0 ] && [ ! -e '$D/home/models/qwen38-w4a16-intel' ] && [ ! -e '$D/home/models/qwen38-flash-next-dflash2' ]"
 
@@ -989,10 +997,10 @@ chk "qwen38 --uninstall --purge-models: removes downloaded Qwen3.8 checkpoint an
 chk "shipped qwen38 checksum lists: 19 + 2 sha256sum lines, 64 hex, no path with .. or a leading /" bash -c "[ \$(grep -vc '^#' '$REPO/scripts/data/qwen38-model.sha256') = 19 ] && [ \$(grep -vc '^#' '$REPO/scripts/data/qwen38-drafter.sha256') = 2 ] && ! grep -v '^#' '$REPO/scripts/data/qwen38-model.sha256' '$REPO/scripts/data/qwen38-drafter.sha256' | grep -Evq ':[0-9a-f]{64}  [A-Za-z0-9_./-]+\$' && ! grep -v '^#' '$REPO/scripts/data/qwen38-model.sha256' | awk '{print \$2}' | grep -E '(^/|\.\.)'"
 chk "shipped qwen38 installer pins both revisions to the 40-hex commits of this release" bash -c "grep -q '^Q38_REV=\\\${BLINE_Q38_REV:-4c67bf686b7f7fd386bae6b07ab59e8ff1d5b897}\$' '$REPO/scripts/install.sh' && grep -q '^Q38_DRAFT_REV=\\\${BLINE_Q38_DRAFT_REV:-a22a1744e85c17364dcc54a6a420af7135d4c7f6}\$' '$REPO/scripts/install.sh'"
 PCI_RCS=00,00,00,00 machine q38_oldname 4 256; mv "$D/data/qwen38-model.sha256" "$D/data/qwen38-w4a16-intel.sha256"; mv "$D/data/qwen38-drafter.sha256" "$D/data/qwen38-flash-next-dflash2.sha256"
-Q38REV=$QREV Q38DREV=$QDREV inst --model qwen38 --yes --no-serve --port $((BP+154))
+Q38REV=$QREV Q38DREV=$QDREV inst_hf --model qwen38 --yes --no-serve --port $((BP+154))
 chk "qwen38 list under the old file names: still checked, install completes" bash -c "[ $RC = 0 ] && grep -q 'matches its sha256' <<<\"\$1\" && [ -f '$D/home/models/qwen38-w4a16-intel/config.json' ]" _ "$OUT"
 PCI_RCS=00,00,00,00 machine q38_nolist 4 256; rm -f "$D/data/qwen38-model.sha256" "$D/data/qwen38-drafter.sha256"
-Q38REV=$QREV Q38DREV=$QDREV inst --model qwen38 --yes --no-serve --port $((BP+156))
+Q38REV=$QREV Q38DREV=$QDREV inst_hf --model qwen38 --yes --no-serve --port $((BP+156))
 chk "qwen38 pinned revision without a checksum list: refused before any download" bash -c "[ $RC != 0 ] && grep -q 'no checksum list for Intel/Qwen3.8-Flash-Next-W4A16-AutoRound' <<<\"\$1\" && ! grep -q '^hf ' '$D/calls.log'" _ "$OUT"
 
 
@@ -1001,11 +1009,11 @@ CARD_DEV_ID=0xe20b machine sc12 1
 inst --dry-run --port $BP
 chk "1x B580 without --small-cards: not used, says how to turn it on, stops (no supported card)" bash -c "[ $RC != 0 ] && grep -q 'Arc B580 (12 GB)' <<<\"\$1\" && grep -q -- '--small-cards' <<<\"\$1\" && grep -q 'no Arc Pro B70 / B65 / B60 card found' <<<\"\$1\"" _ "$OUT"
 inst --dry-run --small-cards --port $BP
-chk "1x B580 --small-cards dry-run: accepted as Arc B580 (12 GB), experimental warning, 12 GB preset, no files written" bash -c "[ $RC = 0 ] && grep -q 'cards: 1 found' <<<\"\$1\" && grep -q 'Arc B580 (12 GB)' <<<\"\$1\" && grep -q 'EXPERIMENTAL' <<<\"\$1\" && grep -q 'the 12 GB preset' <<<\"\$1\" && grep -q 'not measured on a native 12 GB card' <<<\"\$1\" && [ -z \"\$(find '$D/home' '$D/build' '$RR/models' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
+chk "1x B580 --small-cards dry-run: accepted as Arc B580 (12 GB), experimental warning, DFlash 2 drafter on, 12 GB preset, no files written" bash -c "[ $RC = 0 ] && grep -q 'cards: 1 found' <<<\"\$1\" && grep -q 'Arc B580 (12 GB)' <<<\"\$1\" && grep -q 'EXPERIMENTAL' <<<\"\$1\" && grep -q 'the 12 GB preset' <<<\"\$1\" && grep -q 'DFlash 2 drafter on' <<<\"\$1\" && ! grep -q 'no drafter' <<<\"\$1\" && grep -q 'not measured on a native 12 GB card' <<<\"\$1\" && grep -q 'speeds were measured on a capped 32 GB B70' <<<\"\$1\" && [ -z \"\$(find '$D/home' '$D/build' '$RR/models' -mindepth 1 2>/dev/null)\" ]" _ "$OUT"
 chk "1x B580 --small-cards dry-run: the plan runs serve-smallcard.sh with SMALL=12, not serve-1card.sh" bash -c "grep -q 'SMALL=12 PORT=$BP .*serve-smallcard.sh --api-key-file KEY' <<<\"\$1\" && ! grep -q 'serve-1card.sh' <<<\"\$1\"" _ "$OUT"
 inst --dry-run --small-cards --bits 8 --port $BP
 chk "--small-cards --bits 8: refused plainly" bash -c "[ $RC != 0 ] && grep -q '4-bit model only' <<<\"\$1\"" _ "$OUT"
-inst --yes --small-cards --port $((BP+140))
+inst_hf --yes --small-cards --port $((BP+140))
 chk "1x B580 --small-cards real run: serves with serve-smallcard SMALL=12 CARD=0, smoke test ok" bash -c "[ $RC = 0 ] && grep -q '^serve-smallcard CARD=0 SMALL=12 PORT=$((BP+140)) ' '$D/calls.log' && ! grep -q '^serve-1card' '$D/calls.log' && grep -q 'smoke test: the model answered' <<<\"\$1\"" _ "$OUT"
 chk "1x B580 real run: the layout names the class; the 24 GB copies.env preset is not written" bash -c "grep -qx 'smallcard=12' '$D/home/.bline/layout' && ! grep -q 'XEN_RESERVE=1.6' '$D/home/.bline/copies.env'"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
@@ -1049,7 +1057,7 @@ inst --dry-run --low-ram off --port $BP
 chk "32 GB host, --low-ram off: says off, no plan line" bash -c "grep -q 'low-RAM settings: off (--low-ram off)' <<<\"\$1\" && ! grep -q 'low-RAM settings in' <<<\"\$1\"" _ "$OUT"
 inst --low-ram maybe --dry-run
 chk "--low-ram with a bad value: refused" bash -c "[ $RC = 2 ] && grep -q -- '--low-ram must be auto, on or off' <<<\"\$1\"" _ "$OUT"
-inst --yes --port $((BP+170))
+inst_hf --yes --port $((BP+170))
 chk "32 GB host real run: copies.env holds both low-RAM settings" bash -c "[ $RC = 0 ] && grep -qx 'XEN_PLE_RESIDENT=0' '$D/home/.bline/copies.env' && grep -qx 'XEN_PREFIX_CACHE_GIB=3' '$D/home/.bline/copies.env' && grep -q 'preset written to' <<<\"\$1\"" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 machine lrmem 1 32
@@ -1057,7 +1065,7 @@ printf 'MemTotal: 31472492 kB\nMemAvailable: 12582912 kB\n' > "$D/meminfo"   # d
 MEMLOCK=8192 inst --dry-run --port $BP
 chk "32 GB host, 12 GiB free, low-RAM auto: the RAM check passes (table not counted), reads 30 GiB" bash -c "[ $RC = 0 ] && grep -q 'RAM: 30 GiB (12 available): room for 1 server copies with the low-RAM settings' <<<\"\$1\" && ! grep -q 'STOP\|at least 29' <<<\"\$1\"" _ "$OUT"
 chk "low-RAM on: no memlock warning for the table" hasnt "memlock hard limit"
-inst --yes --low-ram off --port $((BP+171))
+inst_hf --yes --low-ram off --port $((BP+171))
 chk "same host, --low-ram off, real run: stops as before (needs 29 GiB)" bash -c "[ $RC != 0 ] && grep -q 'at least 29 GiB free' <<<\"\$1\" && grep -q -- '--low-ram off' <<<\"\$1\"" _ "$OUT"
 MEMLOCK=8192 inst --dry-run --low-ram off --port $BP
 chk "same host, --low-ram off, dry run: the warning, then the rest of the dry run (exit 0), memlock warned" bash -c "[ $RC = 0 ] && grep -q 'warn  RAM: 12 GiB available' <<<\"\$1\" && grep -q 'memlock hard limit' <<<\"\$1\"" _ "$OUT"
@@ -1071,7 +1079,7 @@ inst --dry-run --low-ram on --port $BP
 chk "256 GB host, --low-ram on: forced, plan line" bash -c "grep -q 'low-RAM settings: ON (--low-ram on)' <<<\"\$1\" && grep -q 'low-RAM settings in' <<<\"\$1\"" _ "$OUT"
 machine lr32b 1 32
 mkdir -p "$D/home/.bline"; printf 'XEN_RESERVE=1.0\n' > "$D/home/.bline/copies.env"
-inst --yes --port $((BP+171))
+inst_hf --yes --port $((BP+171))
 chk "32 GB host with your own copies.env: left alone, the missing settings named in a warning" bash -c "[ $RC = 0 ] && [ \"\$(cat '$D/home/.bline/copies.env')\" = 'XEN_RESERVE=1.0' ] && grep -q 'add XEN_PLE_RESIDENT=0' <<<\"\$1\" && grep -q 'add XEN_PREFIX_CACHE_GIB=3' <<<\"\$1\"" _ "$OUT"
 BLINE_HOME=$D/home/.bline "$RR/scripts/bline-ctl.sh" stop >/dev/null 2>&1
 machine lr32q 1 32
@@ -1138,89 +1146,148 @@ export BLINE_ENGINE_MANIFEST=$FX/eng/pin.json BLINE_ENGINE_URL=https://127.0.0.1
 machine pe1 1
 inst --dry-run --no-serve --port $((BP+190))
 chk "prebuilt: dry run on a machine that fits plans the download and verify, runs no build, writes nothing" bash -c "[ $RC = 0 ] && grep -q 'download and verify the prebuilt engine' <<<\"\$1\" && ! grep -q '^build ' '$D/calls.log' 2>/dev/null && [ ! -e '$D/build/xenithium-server' ]" _ "$OUT"
-inst --yes --no-serve --port $((BP+190))
+inst_hf --yes --no-serve --port $((BP+190))
 chk "prebuilt: a real run installs the pinned release: no build.sh call, the server is in place, no sudo" bash -c "[ $RC = 0 ] && [ \$(grep -c '^build ' '$D/calls.log') = 0 ] && [ -x '$D/build/xenithium-server' ] && [ -f '$D/build/.bline-prebuilt.json' ] && grep -q 'prebuilt engine installed' <<<\"\$1\" && ! grep -q '^sudo' '$D/calls.log'" _ "$OUT"
 chk "prebuilt: the installed files are the release's (manifest hashes), the libraries of oneAPI are not in it" bash -c "python3 -I -c \"
 import json,hashlib,os,sys
 m=json.load(open('$FX/eng/pin.json')); b='$D/build'
 assert all(hashlib.sha256(open(os.path.join(b,f['path']),'rb').read()).hexdigest()==f['sha256'] for f in m['files'])
 assert not any(n.startswith(('libsycl','libdnnl','libur')) for n in os.listdir(b))\""
-inst --yes --no-serve --port $((BP+190))
+inst_hf --yes --no-serve --port $((BP+190))
 chk "prebuilt: a rerun skips step 3 and says it is the prebuilt release" bash -c "[ $RC = 0 ] && grep -q 'already built' <<<\"\$1\" && grep -q 'prebuilt release' <<<\"\$1\" && [ \$(grep -c '^build ' '$D/calls.log') = 0 ]" _ "$OUT"
-inst --yes --no-serve --build-from-source --port $((BP+190))
+inst_hf --yes --no-serve --build-from-source --port $((BP+190))
 chk "prebuilt: --build-from-source over a prebuilt tree compiles (build.sh runs) and the prebuilt marker is gone" bash -c "[ $RC = 0 ] && [ \$(grep -c '^build ' '$D/calls.log') -ge 1 ] && [ ! -e '$D/build/.bline-prebuilt.json' ] && [ -x '$D/build/xenithium-server' ]" _ "$OUT"
 machine pe2 1
-inst --yes --no-serve --build-from-source --port $((BP+191))
+inst_hf --yes --no-serve --build-from-source --port $((BP+191))
 chk "prebuilt: --build-from-source on a fresh machine builds and never touches the release server" bash -c "[ $RC = 0 ] && [ \$(grep -c '^build ' '$D/calls.log') -ge 1 ] && grep -q -- '--build-from-source: the engine is compiled here' <<<\"\$1\" && [ ! -e '$D/build/.bline-prebuilt.json' ]" _ "$OUT"
 machine pe3 1
-NEO_DIR=$D/home/neo-26.35.1 inst --yes --no-serve --port $((BP+192))
+NEO_DIR=$D/home/neo-26.35.1 inst_hf --yes --no-serve --port $((BP+192))
 chk "prebuilt: another NEO compute runtime than the pin: builds from source and says why" bash -c "[ $RC = 0 ] && grep -q 'no usable prebuilt engine' <<<\"\$1\" && grep -q 'NEO' <<<\"\$1\" && [ \$(grep -c '^build ' '$D/calls.log') -ge 1 ] && [ ! -e '$D/build/.bline-prebuilt.json' ]" _ "$OUT"
 machine pe5 1
-python3 -I -c "import json,sys; m=json.load(open(sys.argv[1])); m['release_tag']='PLACEHOLDER'; json.dump(m,open(sys.argv[2],'w'))" "$REPO/scripts/data/engine-release.json" "$D/data/engine-release.json"; BLINE_ENGINE_MANIFEST= inst --yes --no-serve --port $((BP+193))
+python3 -I -c "import json,sys; m=json.load(open(sys.argv[1])); m['release_tag']='PLACEHOLDER'; json.dump(m,open(sys.argv[2],'w'))" "$REPO/scripts/data/engine-release.json" "$D/data/engine-release.json"; BLINE_ENGINE_MANIFEST= inst_hf --yes --no-serve --port $((BP+193))
 chk "prebuilt: a PLACEHOLDER pin (nothing published) builds from source and says why" bash -c "[ $RC = 0 ] && grep -q 'PLACEHOLDER' <<<\"\$1\" && [ \$(grep -c '^build ' '$D/calls.log') -ge 1 ]" _ "$OUT"
 machine pe5b 1
 cp "$REPO/tests/install/engine-release-rc7.json" "$D/data/engine-release.json"; BLINE_ENGINE_MANIFEST= inst --dry-run --no-serve --port $((BP+193))
 chk "prebuilt: a real pin (the rc7 one, a test fixture) fits the fake matching machine: the dry run plans the download (no network, nothing written), no build" bash -c "[ $RC = 0 ] && grep -q 'download and verify the prebuilt engine' <<<\"\$1\" && grep -q 'github.com/nxtlvlyt/b-line/releases/download/bline-rc7' <<<\"\$1\" || grep -q 'bline-engine-fetch.py fetch' <<<\"\$1\"; [ ! -e '$D/build/xenithium-server' ]" _ "$OUT"
 machine pe6 1
-BLINE_ENGINE_URL=https://127.0.0.1:$EP/bad/$EN inst --yes --no-serve --port $((BP+194))
+BLINE_ENGINE_URL=https://127.0.0.1:$EP/bad/$EN inst_hf --yes --no-serve --port $((BP+194))
 chk "prebuilt: a tampered tarball stops step 3 with a plain message and the way out, build dir untouched" bash -c "[ $RC != 0 ] && grep -q 'sha256 mismatch' <<<\"\$1\" && grep -q -- '--build-from-source' <<<\"\$1\" && [ ! -e '$D/build/xenithium-server' ]" _ "$OUT"
-inst --yes --no-serve --port $((BP+194))
+inst_hf --yes --no-serve --port $((BP+194))
 chk "prebuilt: after the bad tarball, the same command with the good URL finishes" bash -c "[ $RC = 0 ] && [ -f '$D/build/.bline-prebuilt.json' ]" _ "$OUT"
 machine pe7 1
-BLINE_ENGINE_URL=http://127.0.0.1:$EP/ok/$EN inst --yes --no-serve --port $((BP+195))
+BLINE_ENGINE_URL=http://127.0.0.1:$EP/ok/$EN inst_hf --yes --no-serve --port $((BP+195))
 chk "prebuilt: a plain http:// engine URL is refused (https only); nothing installed" bash -c "[ $RC != 0 ] && grep -q 'https' <<<\"\$1\" && [ ! -e '$D/build/xenithium-server' ]" _ "$OUT"
 machine pe8 1
-inst --uninstall --yes --port $((BP+195)) >/dev/null; inst --yes --no-serve --port $((BP+195)) >/dev/null
+inst_hf --uninstall --yes --port $((BP+195)) >/dev/null; inst_hf --yes --no-serve --port $((BP+195)) >/dev/null
 inst --uninstall --yes --port $((BP+195))
 chk "prebuilt: uninstall removes the build dir and the download cache this installer made" bash -c "[ ! -e '$D/build' ] && [ ! -e '$D/home/.bline/cache' ]" _ "$OUT"
 unset BLINE_ENGINE_MANIFEST BLINE_ENGINE_URL
 chk "prebuilt: the shipped install.sh --help describes the prebuilt default" bash -c "'$RR/scripts/install.sh' --help | grep -q 'downloads and verifies it instead of compiling'"
 
-# ---- native downloader
+# ---- native downloader (default in 1.0: models + drafters via bline-fetch.py, no hf or pipx required)
 REVN=0123456789abcdef0123456789abcdef01234567
+REV8N=1123456789abcdef0123456789abcdef01234567
+DREV_Q4=cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7
+QREVN=2223456789abcdef0123456789abcdef01234567
+QDREVN=3323456789abcdef0123456789abcdef01234567
 machine nd1 2
 cp "$REPO/scripts/data/mirrors.json" "$D/data/"
 MT=$W/modelsrc; rm -rf "$MT"; PATH="$D/bin:$PATH" FAKE_CALLS=/dev/null "$D/bin/hf" download x/Qwen4-35B-A3B-B-Line-int4 --local-dir "$MT" >/dev/null 2>&1; rm -rf "$MT/.cache" "$MT/.gitattributes"
-MP=$(fixture mdl --model "$MT" --rev "$REVN"); export SSL_CERT_FILE=$FX/mdl/cert.pem
+MT8=$W/modelsrc8; rm -rf "$MT8"; PATH="$D/bin:$PATH" FAKE_CALLS=/dev/null "$D/bin/hf" download x/Qwen4-35B-A3B-B-Line-int8 --local-dir "$MT8" >/dev/null 2>&1; rm -rf "$MT8/.cache" "$MT8/.gitattributes"
+DT=$W/draftsrc; rm -rf "$DT"; PATH="$D/bin:$PATH" FAKE_CALLS=/dev/null "$D/bin/hf" download x/Qwen4-35B-A3B-Dflash2 --local-dir "$DT" >/dev/null 2>&1
+QMT=$W/q38src; rm -rf "$QMT"; PATH="$D/bin:$PATH" FAKE_CALLS=/dev/null "$D/bin/hf" download Intel/Qwen3.8-Flash-Next-W4A16-AutoRound --local-dir "$QMT" >/dev/null 2>&1; rm -rf "$QMT/.cache"
+QDT=$W/q38dsrc; rm -rf "$QDT"; PATH="$D/bin:$PATH" FAKE_CALLS=/dev/null "$D/bin/hf" download incoai/Qwen3.8-Flash-Next-DFlash2 --local-dir "$QDT" >/dev/null 2>&1
+MP=$(fixture mdl --model "$MT" --rev "$REVN" --extra "$REV8N=$MT8" --extra "$DREV_Q4=$DT" --extra "$QREVN=$QMT" --extra "$QDREVN=$QDT"); export SSL_CERT_FILE=$FX/mdl/cert.pem
 python3 -I "$RR/scripts/bline-fetch.py" make-sizes --manifest "$D/data/qwen4-35b-a3b-bline-int4.sha256" --dir "$MT" --out "$D/data/qwen4-35b-a3b-bline-int4.sha256.sizes" >/dev/null 2>&1
+python3 -I "$RR/scripts/bline-fetch.py" make-sizes --manifest "$D/data/qwen4-35b-a3b-dflash2.sha256" --dir "$DT" --out "$D/data/qwen4-35b-a3b-dflash2.sha256.sizes" >/dev/null 2>&1
 export BLINE_FETCH_URL_TEMPLATE=https://127.0.0.1:$MP/{rev}/{path}
-BREV=$REVN inst --yes --no-serve --downloader native --port $((BP+196))
-chk "native downloader: the pre-baked model comes through bline-fetch (no hf call for it), progress and ETA shown, verified, in place" bash -c "[ $RC = 0 ] && ! grep -q 'hf download nxtlvltech' '$D/calls.log' && grep -q 'ETA' <<<\"\$1\" && grep -q 'sha256 ok' <<<\"\$1\" && [ -f '$D/home/models/qwen4-35b-a3b-w4/.bline-baked' ] && [ -f '$D/home/models/qwen4-35b-a3b-w4/experts-L01.safetensors' ] && [ ! -e '$D/home/models/qwen4-35b-a3b-w4.part' ]" _ "$OUT"
-machine nd0 2; cp "$REPO/scripts/data/mirrors.json" "$D/data/"
-BREV=$REVN inst --dry-run --downloader native --port $((BP+196))
-chk "native downloader: --dry-run says it would use bline-fetch" has "bline-fetch"
+# strip hf, huggingface-cli and pipx from PATH completely for default native tests
+rm -f "$D/bin/hf"
+NOHF_BIN=$W/nohf-bin; rm -rf "$NOHF_BIN"; mkdir -p "$NOHF_BIN"
+for _p in /usr/bin /bin; do
+  [ -d "$_p" ] || continue
+  for _b in "$_p"/*; do
+    _bn=$(basename "$_b")
+    case $_bn in hf|huggingface-cli|pipx) continue ;; esac
+    [ -L "$NOHF_BIN/$_bn" ] || [ -e "$NOHF_BIN/$_bn" ] || ln -s "$_b" "$NOHF_BIN/$_bn"
+  done
+done
+NOHF_PATH="$D/bin:$W/pbin:$NOHF_BIN"
+chk "nohf test env has no hf, huggingface-cli, or pipx on PATH" bash -c "PATH='$NOHF_PATH'; ! command -v hf && ! command -v huggingface-cli && ! command -v pipx"
+OUT=$(env HOME="$D/home" BLINE_HOME="$D/home/.bline" BLINE_SYSFS="$D/sys" BLINE_OS_RELEASE="$D/os-release" BLINE_MEMINFO="$D/meminfo" \
+  BLINE_KERNEL="7.0.0-44-generic" BLINE_SCRIPTS="$D/scripts" BLINE_DATA="$D/data" PATH="$NOHF_PATH" ONEAPI_ROOT="$D/oneapi" \
+  XEN_ONEAPI=/nonexistent FAKE_CALLS="$D/calls.log" BLINE_BUILD="$D/build" BUILD=/wrong/inherited/build BLINE_FAKE_LIBS="libze_loader.so.1 level_zero/ze_api.h" \
+  BLINE_FAKE_DISK_GB=500 BLINE_FAKE_MEMLOCK_KB=unlimited BLINE_STAGGER=0 BLINE_TICK=1 BLINE_QUICK_DEATH=2 BLINE_WAIT=60 \
+  BLINE_BAKED_REV="$REVN" BLINE_DEV_DRI="$D/dev/dri" SSL_CERT_FILE="$SSL_CERT_FILE" BLINE_FETCH_URL_TEMPLATE="$BLINE_FETCH_URL_TEMPLATE" \
+  "$RR/scripts/install.sh" --yes --no-serve --port $((BP+196)) 2>&1 </dev/null); RC=$?
+chk "native default (no --downloader flag, no hf/pipx on PATH): pre-baked Qwen4 int4 + DFlash2 drafter both fetched via bline-fetch, ETA + sha256 ok, zero hf calls" bash -c "[ $RC = 0 ] && ! grep -q '^hf ' '$D/calls.log' && ! grep -qi 'pipx' <<<\"\$1\" && grep -q 'ETA' <<<\"\$1\" && grep -q 'sha256 ok' <<<\"\$1\" && [ -f '$D/home/models/qwen4-35b-a3b-w4/.bline-baked' ] && [ -f '$D/home/models/qwen4-35b-a3b-w4/experts-L01.safetensors' ] && [ ! -e '$D/home/models/qwen4-35b-a3b-w4.part' ] && [ -f '$D/home/models-src/Qwen4-35B-A3B-Dflash2/model.safetensors' ] && [ -f '$D/home/models-src/Qwen4-35B-A3B-Dflash2/config.json' ]" _ "$OUT"
+# default native: Qwen4 int8 + drafter without hf/pipx
+machine nd1_w8 2; cp "$REPO/scripts/data/mirrors.json" "$D/data/"; rm -f "$D/bin/hf"
+python3 -I "$RR/scripts/bline-fetch.py" make-sizes --manifest "$D/data/qwen4-35b-a3b-bline-int8.sha256" --dir "$MT8" --out "$D/data/qwen4-35b-a3b-bline-int8.sha256.sizes" >/dev/null 2>&1
+python3 -I "$RR/scripts/bline-fetch.py" make-sizes --manifest "$D/data/qwen4-35b-a3b-dflash2.sha256" --dir "$DT" --out "$D/data/qwen4-35b-a3b-dflash2.sha256.sizes" >/dev/null 2>&1
+OUT=$(env HOME="$D/home" BLINE_HOME="$D/home/.bline" BLINE_SYSFS="$D/sys" BLINE_OS_RELEASE="$D/os-release" BLINE_MEMINFO="$D/meminfo" \
+  BLINE_KERNEL="7.0.0-44-generic" BLINE_SCRIPTS="$D/scripts" BLINE_DATA="$D/data" PATH="$D/bin:$W/pbin:$NOHF_BIN" ONEAPI_ROOT="$D/oneapi" \
+  XEN_ONEAPI=/nonexistent FAKE_CALLS="$D/calls.log" BLINE_BUILD="$D/build" BUILD=/wrong/inherited/build BLINE_FAKE_LIBS="libze_loader.so.1 level_zero/ze_api.h" \
+  BLINE_FAKE_DISK_GB=500 BLINE_FAKE_MEMLOCK_KB=unlimited BLINE_STAGGER=0 BLINE_TICK=1 BLINE_QUICK_DEATH=2 BLINE_WAIT=60 \
+  BLINE_BAKED8_REV="$REV8N" BLINE_DEV_DRI="$D/dev/dri" SSL_CERT_FILE="$SSL_CERT_FILE" BLINE_FETCH_URL_TEMPLATE="$BLINE_FETCH_URL_TEMPLATE" \
+  "$RR/scripts/install.sh" --yes --no-serve --bits 8 --port $((BP+196)) 2>&1 </dev/null); RC=$?
+chk "native default (no hf/pipx): pre-baked Qwen4 int8 + drafter both fetched via bline-fetch, zero hf calls" bash -c "[ $RC = 0 ] && ! grep -q '^hf ' '$D/calls.log' && [ -f '$D/home/models/qwen4-35b-a3b-w8/.bline-baked' ] && [ -f '$D/home/models-src/Qwen4-35B-A3B-Dflash2/model.safetensors' ]" _ "$OUT"
+# default native: pinned Qwen3.8 + drafter (with # blob git-sha1 lines) without hf/pipx
+PCI_RCS=00,00,00,00 SHARED_SW=1 machine nd1_q38 4 256; cp "$REPO/scripts/data/mirrors.json" "$D/data/"; rm -f "$D/bin/hf"
+python3 -I "$RR/scripts/bline-fetch.py" make-sizes --manifest "$D/data/qwen38-model.sha256" --dir "$QMT" --out "$D/data/qwen38-model.sha256.sizes" >/dev/null 2>&1
+python3 -I "$RR/scripts/bline-fetch.py" make-sizes --manifest "$D/data/qwen38-drafter.sha256" --dir "$QDT" --out "$D/data/qwen38-drafter.sha256.sizes" >/dev/null 2>&1
+OUT=$(env HOME="$D/home" BLINE_HOME="$D/home/.bline" BLINE_SYSFS="$D/sys" BLINE_OS_RELEASE="$D/os-release" BLINE_MEMINFO="$D/meminfo" \
+  BLINE_KERNEL="7.0.0-44-generic" BLINE_SCRIPTS="$D/scripts" BLINE_DATA="$D/data" PATH="$D/bin:$W/pbin:$NOHF_BIN" ONEAPI_ROOT="$D/oneapi" \
+  XEN_ONEAPI=/nonexistent FAKE_CALLS="$D/calls.log" BLINE_BUILD="$D/build" BUILD=/wrong/inherited/build BLINE_FAKE_LIBS="libze_loader.so.1 level_zero/ze_api.h" \
+  BLINE_FAKE_DISK_GB=500 BLINE_FAKE_MEMLOCK_KB=unlimited BLINE_STAGGER=0 BLINE_TICK=1 BLINE_QUICK_DEATH=2 BLINE_WAIT=60 \
+  BLINE_Q38_REV="$QREVN" BLINE_Q38_DRAFT_REV="$QDREVN" BLINE_DEV_DRI="$D/dev/dri" SSL_CERT_FILE="$SSL_CERT_FILE" BLINE_FETCH_URL_TEMPLATE="$BLINE_FETCH_URL_TEMPLATE" \
+  "$RR/scripts/install.sh" --model qwen38 --yes --no-serve --port $((BP+196)) 2>&1 </dev/null); RC=$?
+chk "native default (no hf/pipx): pinned Qwen3.8 + drafter (# blob git-sha1 + sha256) both fetched via bline-fetch, zero hf calls" bash -c "[ $RC = 0 ] && ! grep -q '^hf ' '$D/calls.log' && [ -f '$D/home/models/qwen38-w4a16-intel/config.json' ] && [ -f '$D/home/models/qwen38-w4a16-intel/model.safetensors.index.json' ] && [ -f '$D/home/models/qwen38-flash-next-dflash2/config.json' ] && [ -f '$D/home/models/qwen38-flash-next-dflash2/model.safetensors' ]" _ "$OUT"
+machine nd0 2; cp "$REPO/scripts/data/mirrors.json" "$D/data/"; rm -f "$D/bin/hf"
+OUT=$(env HOME="$D/home" BLINE_HOME="$D/home/.bline" BLINE_SYSFS="$D/sys" BLINE_OS_RELEASE="$D/os-release" BLINE_MEMINFO="$D/meminfo" \
+  BLINE_KERNEL="7.0.0-44-generic" BLINE_SCRIPTS="$D/scripts" BLINE_DATA="$D/data" PATH="$D/bin:$W/pbin:$NOHF_BIN" ONEAPI_ROOT="$D/oneapi" \
+  XEN_ONEAPI=/nonexistent FAKE_CALLS="$D/calls.log" BLINE_BUILD="$D/build" BUILD=/wrong/inherited/build BLINE_FAKE_LIBS="libze_loader.so.1 level_zero/ze_api.h" \
+  BLINE_FAKE_DISK_GB=500 BLINE_FAKE_MEMLOCK_KB=unlimited BLINE_BAKED_REV="$REVN" BLINE_DEV_DRI="$D/dev/dri" \
+  "$RR/scripts/install.sh" --dry-run --port $((BP+196)) 2>&1 </dev/null); RC=$?
+chk "native default: --dry-run plans bline-fetch (no hf/pipx needed)" bash -c "[ $RC = 0 ] && grep -q 'bline-fetch' <<<\"\$1\" && ! grep -qi 'pipx' <<<\"\$1\"" _ "$OUT"
 BLINE_TEST_INSECURE=1 BLINE_FETCH_URL_TEMPLATE='https://user:pw@127.0.0.1:1/{rev}/{path}?token=SECRETVALUE123' BREV=$REVN inst --dry-run --downloader native --port $((BP+196))
 chk "dry-run plan line: a token or password in the mirror URL is masked; the installer never passes --test-allow-insecure even with BLINE_TEST_INSECURE=1" bash -c "grep -q 'bline-fetch' <<<\"\$1\" && ! grep -q 'SECRETVALUE123' <<<\"\$1\" && ! grep -q 'pw@' <<<\"\$1\" && ! grep -q 'test-allow-insecure' <<<\"\$1\"" _ "$OUT"
 # --import-dir: files already on disk under other names; the template points nowhere, so a download would fail
 machine nd2 2
 cp "$REPO/scripts/data/mirrors.json" "$D/data/"
 python3 -I "$RR/scripts/bline-fetch.py" make-sizes --manifest "$D/data/qwen4-35b-a3b-bline-int4.sha256" --dir "$MT" --out "$D/data/qwen4-35b-a3b-bline-int4.sha256.sizes" >/dev/null 2>&1
-IMP=$W/usbdisk; rm -rf "$IMP"; mkdir -p "$IMP/a/b"; i=0
+python3 -I "$RR/scripts/bline-fetch.py" make-sizes --manifest "$D/data/qwen4-35b-a3b-dflash2.sha256" --dir "$DT" --out "$D/data/qwen4-35b-a3b-dflash2.sha256.sizes" >/dev/null 2>&1
+IMP=$W/usbdisk; rm -rf "$IMP"; mkdir -p "$IMP/a/b" "$IMP/d"; i=0
 while IFS= read -r f; do i=$((i+1)); cp "$MT/$f" "$IMP/a/b/blob$i.bin"; done < <(cd "$MT" && find . -type f -printf '%P\n')
+cp "$DT/model.safetensors" "$IMP/d/draft-weights.bin"; cp "$DT/config.json" "$IMP/d/draft-cfg.bin"
 for j in 1 2 3; do head -c $((1000 + j)) /dev/urandom > "$IMP/noise$j"; done
 BLINE_FETCH_URL_TEMPLATE=https://127.0.0.1:1/{rev}/{path} BREV=$REVN inst --yes --no-serve --import-dir "$IMP" --port $((BP+197))
-chk "import-dir: every file is found by size then sha256 under another name; nothing is downloaded; model installed and verified" bash -c "[ $RC = 0 ] && grep -q 'skipped by size' <<<\"\$1\" && ! grep -q 'hf download nxtlvltech' '$D/calls.log' && [ -f '$D/home/models/qwen4-35b-a3b-w4/.bline-baked' ]" _ "$OUT"
+chk "import-dir: every model + drafter file is found by size then sha256 under another name; nothing is downloaded; installed and verified" bash -c "[ $RC = 0 ] && grep -q 'skipped by size' <<<\"\$1\" && ! grep -q '^hf ' '$D/calls.log' && [ -f '$D/home/models/qwen4-35b-a3b-w4/.bline-baked' ] && [ -f '$D/home/models-src/Qwen4-35B-A3B-Dflash2/model.safetensors' ]" _ "$OUT"
 chk "import-dir: the scanned folder is left as it was" bash -c "[ \$(ls '$IMP/a/b' | wc -l) = $i ] && [ -f '$IMP/noise1' ]"
 machine nd3 2
 cp "$REPO/scripts/data/mirrors.json" "$D/data/"
 python3 -I "$RR/scripts/bline-fetch.py" make-sizes --manifest "$D/data/qwen4-35b-a3b-bline-int4.sha256" --dir "$MT" --out "$D/data/qwen4-35b-a3b-bline-int4.sha256.sizes" >/dev/null 2>&1
+python3 -I "$RR/scripts/bline-fetch.py" make-sizes --manifest "$D/data/qwen4-35b-a3b-dflash2.sha256" --dir "$DT" --out "$D/data/qwen4-35b-a3b-dflash2.sha256.sizes" >/dev/null 2>&1
 IMP2=$W/usbdisk2; rm -rf "$IMP2"; mkdir -p "$IMP2"; cp "$MT/experts-L00.safetensors" "$IMP2/one.bin"
 BREV=$REVN inst --yes --no-serve --import-dir "$IMP2" --port $((BP+198))
-chk "import-dir: part of the model on disk -> that part is reused, the rest is fetched from the mirror, installed" bash -c "[ $RC = 0 ] && grep -q 'not found on this machine' <<<\"\$1\" && [ -f '$D/home/models/qwen4-35b-a3b-w4/.bline-baked' ]" _ "$OUT"
+chk "import-dir: part of the model on disk -> that part is reused, the rest + drafter fetched from the mirror, installed" bash -c "[ $RC = 0 ] && grep -q 'not found on this machine' <<<\"\$1\" && [ -f '$D/home/models/qwen4-35b-a3b-w4/.bline-baked' ] && [ -f '$D/home/models-src/Qwen4-35B-A3B-Dflash2/model.safetensors' ]" _ "$OUT"
 machine nd4 2
 cp "$REPO/scripts/data/mirrors.json" "$D/data/"
 BREV=$REVN inst --yes --no-serve --import-dir "$IMP2" --port $((BP+199))
 chk "import-dir without a sizes list: stops with the plain 'pre-filter is mandatory' message, nothing downloaded" bash -c "[ $RC != 0 ] && grep -q 'mandatory' <<<\"\$1\" && ! grep -q 'hf download nxtlvltech' '$D/calls.log' && [ ! -f '$D/home/models/qwen4-35b-a3b-w4/.bline-baked' ]" _ "$OUT"
 unset BLINE_FETCH_URL_TEMPLATE SSL_CERT_FILE
 chk "native downloader: --downloader with a bad value is refused (exit 2)" bash -c "'$RR/scripts/install.sh' --downloader curl >/dev/null 2>&1; [ \$? = 2 ]"
-chk "--help lists --downloader, --import-dir and --mirror" bash -c "'$RR/scripts/install.sh' --help | grep -q -- '--downloader hf|native' && '$RR/scripts/install.sh' --help | grep -q -- '--import-dir DIR'"
+chk "--help lists --downloader (native default), --import-dir and --mirror" bash -c "'$RR/scripts/install.sh' --help | grep -q -- '--downloader hf|native' && '$RR/scripts/install.sh' --help | grep -q 'native (default)' && '$RR/scripts/install.sh' --help | grep -q -- '--import-dir DIR'"
 
-echo "== --build-from-source"
+echo "== --build-from-source and stale-warning regressions"
 machine bfs 1
 inst --dry-run --build-from-source --port $BP
 chk "--build-from-source: accepted, dry run builds nothing and downloads nothing" bash -c "[ $RC = 0 ] && grep -q 'cards: 1 found' <<<\"\$1\" && [ ! -e '$D/build/xenithium-server' ]" _ "$OUT"
-inst --yes --no-serve --build-from-source --port $((BP+180))
+inst_hf --yes --no-serve --build-from-source --port $((BP+180))
 chk "--build-from-source real run: says the engine is compiled here, build.sh runs once, exit 0" bash -c "[ $RC = 0 ] && grep -q -- '--build-from-source: the engine is compiled here' <<<\"\$1\" && [ \$(grep -c '^build ' '$D/calls.log') -ge 1 ]" _ "$OUT"
+chk "install.sh build step has no stale thinking-budget-host / launch-host failure note" bash -c "! grep -qE 'thinking-budget-host|launch-host' <<<\"\$1\" && ! grep -qE 'thinking-budget-host|launch-host' '$REPO/scripts/install.sh'" _ "$OUT"
+chk "build.sh builds xenithium-launch by default and does not ignore ctest failure" bash -c "grep -q 'xenithium-launch' '$REPO/scripts/b70/build.sh' && ! grep -q 'ctest.*|| true' '$REPO/scripts/b70/build.sh' && ! grep -q 'thinking-budget-host' '$REPO/scripts/b70/build.sh'"
+chk "Dockerfile runs full ctest without stale thinking-budget-host / launch exclusions" bash -c "! grep -qE 'thinking-budget-host|-E.*launch' '$REPO/docker/Dockerfile'"
 chk "--help lists --build-from-source and tells it from --from-source" bash -c "'$RR/scripts/install.sh' --help | grep -q -- '--build-from-source   compile the engine' && '$RR/scripts/install.sh' --help | grep -q -- '--from-source '"
 echo
 echo "$PASS passed, $FAIL failed"

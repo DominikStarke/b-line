@@ -24,6 +24,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--engine")
 ap.add_argument("--model")
 ap.add_argument("--rev", default="r1")
+ap.add_argument("--extra", action="append", default=[], help="REV=DIR extra model tree to serve under /REV/<path>")
 ap.add_argument("--work", required=True)
 ap.add_argument("--info", required=True)
 a = ap.parse_args()
@@ -55,11 +56,18 @@ if a.engine:
     files["/bad/" + name] = bytes([data[0] ^ 1]) + data[1:]
     shutil.copy(os.path.join(out, name + ".manifest.json"), os.path.join(a.work, "pin.json"))
     info.update(name=name, pin=os.path.join(a.work, "pin.json"))
-if a.model:
-    for root, _, fs in os.walk(a.model):
+def add_tree(rev, root_dir):
+    for root, _, fs in os.walk(root_dir):
         for f in fs:
             p = os.path.join(root, f)
-            files["/%s/%s" % (a.rev, os.path.relpath(p, a.model).replace(os.sep, "/"))] = open(p, "rb").read()
+            files["/%s/%s" % (rev, os.path.relpath(p, root_dir).replace(os.sep, "/"))] = open(p, "rb").read()
+
+
+if a.model:
+    add_tree(a.rev, a.model)
+for spec in a.extra:
+    rev, root_dir = spec.split("=", 1)
+    add_tree(rev, root_dir)
 with fakeserver.Server(files, cert, key) as srv:
     info["port"] = srv.port
     json.dump(info, open(a.info + ".tmp", "w"))
