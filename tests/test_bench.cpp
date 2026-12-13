@@ -893,7 +893,7 @@ class FakeEndpoint {
   static void send_all(int fd, const std::string &bytes) { (void)::send(fd, bytes.data(), bytes.size(), MSG_NOSIGNAL); }
   static void send_chunk(int fd, const std::string &event) {
     const std::string data = "data: " + event + "\n\n";
-    char size[16];
+    char size[32];  // a size_t is 16 hex digits at most, plus "\r\n" and the NUL: 16 is one byte short (-Wformat-truncation)
     std::snprintf(size, sizeof(size), "%zx\r\n", data.size());
     send_all(fd, size + data + "\r\n");
   }

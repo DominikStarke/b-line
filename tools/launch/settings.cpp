@@ -4428,6 +4428,10 @@ std::string bline_trim(std::string_view s) {
 }
 }  // namespace
 
+bool bline_is_ui_front(const BlineLayout &l) {
+  return l.router_port == 0 && l.ui_port > 0 && l.ui_port == l.port;
+}
+
 BlineLayout load_bline_layout(const std::string &bline_home) {
   BlineLayout l;
   l.home = bline_home;
@@ -4477,7 +4481,9 @@ BlineLayout load_bline_layout(const std::string &bline_home) {
     else if (k == "ui_port") l.ui_port = bline_int(v);
   }
   if (l.scripts.empty()) l.scripts = join_path(l.repo, "scripts");
-  if (l.copy_host.empty()) l.copy_host = l.router_port > 0 ? "127.0.0.1" : l.host;
+  // Behind a router or behind the single-port front door the copies are private: scripts/bline-ctl.sh:115 gives
+  // them 127.0.0.1 in exactly those two cases, and a bare single copy listens on the address the user chose.
+  if (l.copy_host.empty()) l.copy_host = (l.router_port > 0 || bline_is_ui_front(l)) ? "127.0.0.1" : l.host;
   return l;
 }
 

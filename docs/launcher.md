@@ -296,7 +296,14 @@ It is off with `--standalone`, with an explicit `--env`, and in a test that name
   (`XEN_MODEL=model`, `XEN_DRAFTER_MODEL=drafter`, `XEN_SERVED_NAME=served_name`, `XEN_HOST=host`,
   `XEN_PORT` = the router's port when there is one, else `port=`, else the first copy's, else 8000, and
   `XEN_SLOTS=slots`), then `$BLINE_HOME/copies.env` over that. The Settings frame's title names the file and
-  the install (`bline copies.env (router :8237)`, or `(2 copies, :8235)`).
+  the install (`bline copies.env (router :8237)`, or `(2 copies, :8235)`). Behind the single-port front door
+  the number is the port a client reaches, not the backend's: `(1 copy, :8000)`, never `(1 copy, :8001)`.
+- a layout with no `router` line and a `ui_port=` equal to its `port=` is the **single-port front door**
+  (`bline_is_ui_front()`), the layout `scripts/install.sh` writes by default for a one- or two-card install:
+  `port=8000`, `ui_port=8000`, `copy copy1 0 8001 /dev/dri/renderD128` and no `router`. `scripts/bline-ui.py`
+  serves `/ui` and `/v1` on `:8000` and proxies to `copy1` on `copy_host:8001`, so `copy1`'s port is an
+  **internal backend port**. With no `copy_host=` line the launcher defaults it to `127.0.0.1` here, exactly as
+  `scripts/bline-ctl.sh` does; a bare single copy with no `ui_port=` keeps listening on `host=`.
 - **The layout's own five keys never live in `copies.env`**: `XEN_MODEL`, `XEN_DRAFTER_MODEL`, `XEN_HOST`,
   `XEN_PORT` and `XEN_MODELS_DIR` belong to `$BLINE_HOME/layout` alone. `scripts/bline-ctl.sh` starts every copy
   with `PORT=<that copy's port>` and `HOST=<copy_host>` in its environment and `SERVE_ENV=<home>/copies.env`, and
@@ -309,22 +316,33 @@ It is off with `--standalone`, with an explicit `--env`, and in a test that name
 - `s` writes `$BLINE_HOME/copies.env` atomically - its comments, blank lines and lines the catalog does not
   know stay as written, and a setting at its default is dropped, as in every other settings file here - and then
   syncs the layout's own keys (`model`, `drafter`, `served_name`, `host`, `port`, `slots`) back to
-  `$BLINE_HOME/layout`, in that same single atomic write. With `port=` it also moves the port field of the one
-  line that owns the API port, so the TUI and `scripts/bline-ctl.sh` cannot disagree about it: with a router,
-  `router <old>` becomes `router <new>` and every `copy ...` line is left byte for byte (each copy keeps its own
-  port); with one copy and no router, that single `copy NAME CARDS <port> [RENDER_NODES]` line takes the new port
-  with its name, cards and render nodes kept. Every other line - the other `copy ...` lines, `router ...`,
-  `keyfile=`, comments - stays byte for byte, so `scripts/bline-ctl.sh` keeps reading the same install it was
-  given. A port field that is not the line's own number is never rewritten (a hand-edited layout is not guessed
-  at). A key the layout does not have and an empty value is left out (writing `host=` would blank the script's own
-  fallback).
+  `$BLINE_HOME/layout`, in that same single atomic write. Which line owns the API port depends on the layout, and
+  the three cases are distinct on purpose:
+  - **a router** (`router <port>`): `router <old>` becomes `router <new>` and every `copy ...` line is left byte
+    for byte (each copy keeps its own port). A `ui_port=` that *is* the router's port moves with it, so
+    `scripts/bline-ui.py` never keeps fronting a port nothing listens on.
+  - **the single-port front door** (no `router`, `ui_port=` == `port=`): `port=` **and** `ui_port=` both take the
+    new port in that one write, and `copy1`'s line is left **byte for byte** - it stays on its internal backend
+    port. The one exception is a collision: when the new API port *is* `copy1`'s port, `copy1` moves one port
+    away (`<new> + 1`, or `<new> - 1` past 65000) so the front door and its backend never share a socket. Saving
+    `XEN_PORT=8001` on the default install therefore writes `port=8001`, `ui_port=8001` and
+    `copy copy1 0 8002 /dev/dri/renderD128`.
+  - **a bare single copy** (no `router`, no `ui_port=`): that single
+    `copy NAME CARDS <port> [RENDER_NODES]` line takes the new port with its name, cards and render nodes kept -
+    its port *is* the API port.
+  Every other line - the other `copy ...` lines, `router ...`, `keyfile=`, comments - stays byte for byte, so
+  `scripts/bline-ctl.sh` keeps reading the same install it was given. A port field that is not the line's own
+  number is never rewritten (a hand-edited layout is not guessed at). A key the layout does not have and an empty
+  value is left out (writing `host=` would blank the script's own fallback).
 - the first-run hint stays out of this mode: `install.sh` has already written the layout and picked the model,
   and `copies.env` only appears on the first `scripts/bline-ctl.sh start`, so a "no settings file yet" popup
   would fire on every fresh B-Line install and say nothing true.
 - `r` runs `scripts/bline-ctl.sh start` with `BLINE_HOME` set, and `x` runs `scripts/bline-ctl.sh stop`: the
   supervisor owns the copies and restarts any that dies, so the launcher never spawns a server behind its back.
   The pre-launch check lists the supervisor script, the layout, the API key file and the API port instead of the
-  cards and the memory plan (the serve scripts own those).
+  cards and the memory plan (the serve scripts own those). The layout line names the port a client reaches:
+  `1 copy, :8000 (copy1 :8001)` behind the front door, `2 copies, router :8237` with a router, and the copy's own
+  port for a bare single copy.
 - a running install is adopted from `$BLINE_HOME/run/router.pid`, `copy1.pid` or `supervisor.pid`, watched on
   the layout's API port, with `$BLINE_HOME/logs/copy1.log` (or `router.log`) tailed in the Logs tab.
 - the Chat tab uses the layout's `keyfile=` and `served_name` and the API port automatically (the key is never

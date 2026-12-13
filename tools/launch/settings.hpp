@@ -313,6 +313,11 @@ struct BlineLayout {
 // lines, read the same way (a line counts only when it starts with the key; values are taken raw, no quoting and
 // no $HOME expansion). valid = false when the file is missing or unreadable; every other field stays empty.
 BlineLayout load_bline_layout(const std::string &bline_home);
+// The single-port front door scripts/install.sh writes by default: no `router` line, a `ui_port=` that is the
+// layout's own `port=`. scripts/bline-ui.py then serves /ui and /v1 on that one port and proxies to copy1 on
+// copy_host:copy1's own port (scripts/bline-ctl.sh gives the copies 127.0.0.1 in exactly this case), so
+// copy1's port is an INTERNAL backend port and must never be dragged onto the front door's.
+bool bline_is_ui_front(const BlineLayout &l);
 // The port a client reaches the API on: the router's, else the layout's port=, else the first copy's, else 8000
 // (the server's own default).
 int bline_api_port(const BlineLayout &l);

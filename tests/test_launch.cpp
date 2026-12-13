@@ -2064,6 +2064,88 @@ void test_bline_unify(const std::string &root) {
     expect(one2.values().at("XEN_PORT") == "8250", "bline: re-opening the one-copy install reads 8250 from the layout alone");
   }
 
+  // ---- the DEFAULT single-port install (scripts/install.sh, 1 or 2 cards): port=8000, ui_port=8000 and
+  // `copy copy1 0 8001`, with no `router` line. scripts/bline-ui.py fronts /ui and /v1 on :8000 and proxies to
+  // copy1 on 127.0.0.1:8001, so copy1's 8001 is an INTERNAL backend port: saving must never put it on :8000.
+  {
+    const std::string fh = t + "/bline-front";
+    mkdir(fh.c_str(), 0755);
+    const std::string front_layout =
+        "# the default single-port install, as scripts/install.sh writes it\n"
+        "repo=" + root + "\n"
+        "scripts=" + root + "/scripts\n"
+        "model_kind=qwen38\n"
+        "model=" + model + "\n"
+        "served_name=bline-front\n"
+        "keyfile=" + keyfile + "\n"
+        "host=0.0.0.0\n"
+        "port=8000\n"
+        "slots=6\n"
+        "copy copy1 0 8001 /dev/dri/renderD128\n"
+        "ui_port=8000\n";
+    write(fh + "/layout", front_layout);
+    // 1) the layout is recognised as the front door, and its copies listen on loopback only (bline-ctl.sh:115)
+    const BlineLayout fl = load_bline_layout(fh);
+    expect(bline_is_ui_front(fl) && fl.router_port == 0 && fl.ui_port == 8000 && fl.port == 8000 &&
+               bline_api_port(fl) == 8000,
+           "bline: port=8000 + ui_port=8000 + no router is the single-port front door, and its API port is :8000");
+    expect(fl.copy_host == "127.0.0.1" && fl.host == "0.0.0.0",
+           "bline: a front-door layout with no copy_host= line defaults its copies to 127.0.0.1 (scripts/bline-ctl.sh:115), not to host=");
+    BlineLayout not_front;
+    not_front.port = 8000;  // no ui_port= at all: a bare single copy on the host's own address
+    not_front.copies.push_back(BlineCopy{"copy1", "0", "-", 8001});
+    BlineLayout routed;
+    routed.port = 8000;
+    routed.router_port = 8000;
+    routed.ui_port = 8000;
+    expect(!bline_is_ui_front(not_front) && !bline_is_ui_front(routed),
+           "bline: a bare single copy and a routed install are NOT the front door (bline_is_ui_front is exactly routerless + ui_port == port)");
+
+    // 2) the Settings title names the front door's port, not the backend's
+    AppConfig fcfg = cfg;
+    fcfg.bline_home = fh;
+    App front(fcfg);
+    Canvas fc2;
+    fc2.resize(120, 36);
+    front.draw(fc2);
+    const std::string ftitle = screen(fc2);
+    expect(has(ftitle, "bline copies.env (1 copy, :8000)") && !has(ftitle, ":8001"),
+           "bline: the Settings title shows the front-door port :8000, never copy1's internal :8001");
+
+    // 3) `s` with the port unchanged: port=, ui_port= AND copy1's line all stay exactly as they were
+    front.set_value("XEN_SLOTS", "7");
+    expect(front.dirty(), "bline: the front-door install is dirty after one settings change");
+    front.handle(ch('s'));
+    std::string fly;
+    read_text(fh + "/layout", fly);
+    expect(has(fly, "port=8000\n") && has(fly, "ui_port=8000\n") && has(fly, "slots=7\n") &&
+               has(fly, "copy copy1 0 8001 /dev/dri/renderD128\n") && !has(fly, "copy copy1 0 8000"),
+           "bline: s on the front door with the port unchanged leaves port=8000, ui_port=8000 and copy1 on 8001 byte for byte");
+
+    // 4) a new front-door port moves port= and ui_port= together and still never touches copy1's 8001
+    front.set_value("XEN_PORT", "9000");
+    front.handle(ch('s'));
+    read_text(fh + "/layout", fly);
+    expect(has(fly, "port=9000\n") && has(fly, "ui_port=9000\n") && !has(fly, "port=8000\n") &&
+               has(fly, "copy copy1 0 8001 /dev/dri/renderD128\n") && !has(fly, "copy copy1 0 9000"),
+           "bline: s with XEN_PORT=9000 writes port=9000 AND ui_port=9000 in one write and leaves copy1 on 8001");
+    App front2(fcfg);  // the next start reads the same three numbers back
+    expect(front2.values().at("XEN_PORT") == "9000", "bline: re-opening the front-door install reads XEN_PORT=9000 from the layout");
+
+    // 5) the collision: XEN_PORT lands ON copy1's internal 8001, so copy1 moves to 8002 instead of colliding
+    front2.set_value("XEN_PORT", "8001");
+    front2.handle(ch('s'));
+    read_text(fh + "/layout", fly);
+    expect(has(fly, "port=8001\n") && has(fly, "ui_port=8001\n") &&
+               has(fly, "copy copy1 0 8002 /dev/dri/renderD128\n") && !has(fly, "copy copy1 0 8001"),
+           "bline: s with XEN_PORT=8001 (copy1's own port) moves copy1 to 8002 and syncs ui_port, so nothing shares a port");
+    App front3(fcfg);
+    fc2.resize(120, 36);
+    front3.draw(fc2);
+    expect(has(screen(fc2), "bline copies.env (1 copy, :8001)") && front3.values().at("XEN_PORT") == "8001",
+           "bline: after the collision move the title and the re-opened install both read the new :8001");
+  }
+
   // ---- the first-run popup: a B-Line install already has a layout and a model (copies.env only appears on the
   // first `bline-ctl.sh start`), so it gets no welcome; the hint stays for a repo mode with no settings file yet
   {

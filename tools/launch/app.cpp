@@ -884,12 +884,14 @@ struct App::Impl {
   }
 
   // The Settings frame's title in this mode: the file, the copies and the router (what bline-ctl.sh status shows).
+  // Behind the single-port front door the number is the port a client reaches (/ui and /v1 on it), not the
+  // internal backend port copy1 listens on behind bline-ui.py.
   std::string bline_target_name() const {
     std::string s = "bline copies.env";
     if (bline.router_port > 0) s += " (router :" + std::to_string(bline.router_port) + ")";
     else if (!bline.copies.empty())
       s += " (" + std::to_string(bline.copies.size()) + (bline.copies.size() == 1 ? " copy" : " copies") + ", :" +
-           std::to_string(bline.copies[0].port) + ")";
+           std::to_string(bline_is_ui_front(bline) ? bline_api_port(bline) : bline.copies[0].port) + ")";
     if (!is_file(target)) s += " (new)";
     return s;
   }
@@ -1881,7 +1883,9 @@ struct App::Impl {
   // default is dropped, as in every other settings file here) and then $BLINE_HOME/layout, whose `model=`,
   // `drafter=`, `served_name=`, `host=`, `port=` and `slots=` lines scripts/bline-ctl.sh reads. Its `copy ...`,
   // `router ...`, `keyfile=` lines and every comment stay byte for byte (update_bline_layout_port), except the port
-  // field of the one line that owns the API port: `router <port>` with a router, the single copy's otherwise.
+  // field of the one line that owns the API port: `router <port>` with a router, the single copy's otherwise -
+  // EXCEPT behind the single-port front door (bline_is_ui_front), where copy1's port is an internal backend port
+  // and moves only when the new API port would land on it.
   bool save_bline() {
     std::string text;
     read_text(bline.copies_env_path, text);
@@ -1937,8 +1941,33 @@ struct App::Impl {
     // `copy ...` lines are then left byte for byte.
     const int new_port = std::atoi(val("XEN_PORT").c_str());
     const bool router_line = bline.router_port > 0;
-    const int old_port = router_line ? bline.router_port : (bline.copies.size() == 1 ? bline.copies[0].port : 0);
-    if (!update_bline_layout_port(bline.layout_path, up, router_line, old_port, new_port, &err)) {
+    // The single-port front door scripts/install.sh writes by default (no `router`, `ui_port=` == `port=`):
+    // scripts/bline-ui.py serves /ui and /v1 on that one port and proxies to copy1 on copy_host:copy1's own port,
+    // so copy1's port is an internal backend port. Dragging it onto the front door's port (the old behaviour) put
+    // it on the same socket as bline-ui.py and bricked the install on the next start.
+    const bool ui_front = bline_is_ui_front(bline);
+    // A `ui_port=` that IS the API port moves with it, in this same write, or bline-ctl.sh would keep fronting the
+    // old port: the front door's own, and a router install whose ui_port= is the router's.
+    const bool ui_rides_api = ui_front || (router_line && bline.ui_port > 0 && bline.ui_port == bline.router_port);
+    if (ui_rides_api && new_port > 0) up["ui_port"] = val("XEN_PORT");
+    int old_port = 0, rewrite_new = 0;
+    const bool one_copy = bline.copies.size() == 1;
+    if (router_line) {  // the router's line owns the API port; every `copy ...` line is left byte for byte
+      old_port = bline.router_port;
+      rewrite_new = new_port;
+    } else if (ui_front) {
+      // copy1's port stays byte for byte UNLESS the new API port lands on it; then it moves one port away (up, or
+      // down past 65000) so the front door and its backend never share a socket. old_port / rewrite_new stay 0
+      // otherwise, and rewrite_layout_ports() then rewrites nothing at all.
+      if (one_copy && new_port > 0 && new_port == bline.copies[0].port) {
+        old_port = bline.copies[0].port;
+        rewrite_new = new_port <= 65000 ? new_port + 1 : new_port - 1;
+      }
+    } else if (one_copy) {  // a bare single copy: its port IS the API port, so it follows XEN_PORT
+      old_port = bline.copies[0].port;
+      rewrite_new = new_port;
+    }
+    if (!update_bline_layout_port(bline.layout_path, up, router_line, old_port, rewrite_new, &err)) {
       say(err, th::err, 6);
       return false;
     }
@@ -1949,8 +1978,14 @@ struct App::Impl {
     bline.port = new_port;
     bline.slots = std::atoi(val("XEN_SLOTS").c_str());
     if (new_port > 0) {  // what bline-ctl.sh binds on its next start: the router's line, or the one copy's
+      if (ui_rides_api) bline.ui_port = new_port;
       if (router_line) bline.router_port = new_port;
-      else if (bline.copies.size() == 1) bline.copies[0].port = new_port;
+      else if (one_copy) {
+        // the front door's backend keeps its own port unless it was just moved off the new API port
+        if (ui_front) {
+          if (rewrite_new > 0) bline.copies[0].port = rewrite_new;
+        } else bline.copies[0].port = new_port;
+      }
     }
     const int n = dirty_count();
     saved = vals;
@@ -2399,6 +2434,10 @@ struct App::Impl {
     check(is_file(script) ? 1 : 0, "supervisor script", is_file(script) ? tilde(script) : "missing: an install of B-Line");
     std::string lay_detail = std::to_string(bline.copies.size()) + (bline.copies.size() == 1 ? " copy" : " copies");
     if (bline.router_port > 0) lay_detail += ", router :" + std::to_string(bline.router_port);
+    else if (bline_is_ui_front(bline) && !bline.copies.empty())
+      // the front door is what a client reaches; copy1's own port is the backend behind it
+      lay_detail += ", :" + std::to_string(bline_api_port(bline)) + " (" + bline.copies[0].name + " :" +
+                    std::to_string(bline.copies[0].port) + ")";
     else if (!bline.copies.empty()) lay_detail += ", " + bline.copies[0].name + " :" + std::to_string(bline.copies[0].port);
     check(bline.valid ? 1 : 0, "layout " + tilde(bline.layout_path), lay_detail);
     std::string key_detail;
