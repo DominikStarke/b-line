@@ -15,6 +15,8 @@
 #   scripts/bline-ctl.sh logs [NAME]      follow a log (NAME: copy1, copy2, ..., router, ui, supervisor; default all)
 #   scripts/bline-ctl.sh models ARGS...   the model picker: models list | models info ID | models install ID;
 #                                         works even before install.sh has written a layout
+#   scripts/bline-ctl.sh doctor [--live|--json]  read-only host & server diagnostics (driver, cards, VRAM, ports,
+#                                         key file, /health, common fixes); works with or without a layout
 #   scripts/bline-ctl.sh unit             print a systemd --user unit that runs the supervisor (optional; see docs/install.md)
 #   scripts/bline-ctl.sh update [options] the transactional day-2 upgrade (bline-update.py: --check, --dry-run, --yes,
 #                                         --from-tarball, --tarball-sha256=HEX, --build-from-source, --no-restart, ...)
@@ -39,11 +41,15 @@ RUN=$BLINE_HOME/run
 LOGS=$BLINE_HOME/logs
 if [ "$(id -u)" = 0 ] && [ "${BLINE_ALLOW_ROOT:-0}" != 1 ]; then echo "bline-ctl: run it as the user that installed B-Line, not as root" >&2; exit 2; fi
 cmd=${1:-status}
-# stop works from the pid files alone (also after the layout is gone); models and the update/settings commands work
-# without a layout too (the repo is then this script's folder); everything else needs the layout
+# stop works from the pid files alone (also after the layout is gone); models, doctor and the update/settings
+# commands work without a layout too (the repo is then this script's folder); everything else needs the layout
+USAGE="usage: bline-ctl.sh start|stop [--restore-clocks]|restore-clocks|restart|status|logs [NAME]|models|doctor [--live|--json]|unit|update|check-settings|reset-settings"
 case $cmd in
-  stop|restore-clocks|models|update|check-settings|reset-settings) ;;
-  *) [ -f "$LAYOUT" ] || { echo "bline-ctl: no $LAYOUT: run scripts/install.sh first" >&2; exit 1; } ;;
+  -h|--help|help) echo "$USAGE"; exit 0 ;;
+  start|restart|status|logs|unit|supervise)
+    [ -f "$LAYOUT" ] || { echo "bline-ctl: no $LAYOUT: run scripts/install.sh first" >&2; exit 1; } ;;
+  stop|restore-clocks|models|doctor|update|check-settings|reset-settings) ;;
+  *) echo "$USAGE" >&2; exit 2 ;;
 esac
 
 # layout: key=value lines (repo, scripts, model_kind, model, drafter, served_name, keyfile, neo_dir, ze_loader,
@@ -73,6 +79,7 @@ done < <(cat "$LAYOUT" 2>/dev/null)
 # no layout (models, update, check-settings, reset-settings, stop): the repo is the one this script lives in (BASH_SOURCE, symlink-resolved)
 [ -n "$REPO" ] || REPO=$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")
 if [ "$cmd" = models ]; then shift; exec python3 -I "$REPO/scripts/bline-models.py" "$@"; fi
+if [ "$cmd" = doctor ]; then shift; exec python3 -I "$REPO/scripts/bline-doctor.py" --bline-home "$BLINE_HOME" --repo "$REPO" "$@"; fi
 # behind a router the copies listen on 127.0.0.1 only; a single copy listens on the host you chose
 if [ -z "$COPY_HOST" ]; then if [ -n "$ROUTER_PORT" ]; then COPY_HOST=127.0.0.1; else COPY_HOST=$HOST_L; fi; fi
 reach() { case $1 in 0.0.0.0|localhost|"") echo 127.0.0.1 ;; *) echo "$1" ;; esac; }
@@ -358,5 +365,5 @@ EOF
     [ -f "$REPO/scripts/bline-update.py" ] || { echo "bline-ctl: $REPO/scripts/bline-update.py is missing (an older checkout?); run scripts/install.sh again" >&2; exit 1; }
     exec python3 -I "$REPO/scripts/bline-update.py" "$cmd" --bline-home "$BLINE_HOME" --repo "$REPO" "${@:2}"
     ;;
-  *) echo "usage: bline-ctl.sh start|stop [--restore-clocks]|restore-clocks|restart|status|logs [NAME]|unit|update|check-settings|reset-settings" >&2; exit 2 ;;
+  *) echo "$USAGE" >&2; exit 2 ;;
 esac
