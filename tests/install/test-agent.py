@@ -1073,6 +1073,19 @@ def sec_reg_fixes(work):
     acc_reasons = {p: guard(p) for p in accept_pats}
     check(S, "F7 guard accepts group prefixes / lazy quantifiers / sequential in-group quantifiers",
           all(v is None for v in acc_reasons.values()), acc_reasons)
+    # Regression (F7 follow-up): '(?:' must step past its ':' like every other group opener, so a
+    # non-capturing group with overlapping branches is caught. '(?:a|aa)+' is the classic ReDoS
+    # shape but used to slip through because ':' polluted the first branch prefix.
+    reg_bad, reg_ok = "(?:a|aa)+", "(?:foo|bar)+"
+    reg_reason = guard(reg_bad)
+    check(S, "F7 regression: '(?:a|aa)+' is statically rejected as quantified overlapping alternation",
+          reg_reason is not None and "overlapping" in reg_reason, reg_reason)
+    check(S, "F7 regression: '(?:foo|bar)+' is still accepted (disjoint branches)",
+          guard(reg_ok) is None, guard(reg_ok))
+    rj_reg = rx_tools["grep_text"].execute({"query": reg_bad, "regex": True, "path": "rx.txt"}, xctx)
+    check(S, "F7 regression: grep_text(regex=True, '(?:a|aa)+') refused before any I/O",
+          rj_reg.ok is False and rj_reg.error_code == "invalid_args" and "safety guard" in rj_reg.output,
+          (rj_reg.error_code, rj_reg.output[:120]))
     # Each pattern must also really MATCH its fixture line through grep_text(regex=True).
     expect_hit = {"(?:foo|bar)": "foo bar", r"(\w+\s+\w+)": "foo bar", r"([a-z]+_[0-9]+)": "abc_123",
                   "a.*?b": "aXYZb", r"\w+?": "foo bar", r"(?i)hello\s+world": "HELLO   WORLD",

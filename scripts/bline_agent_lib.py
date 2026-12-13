@@ -1186,6 +1186,9 @@ def _check_regex_safe(pattern):
     It must not reject ordinary linear-time regexes: group prefixes (`(?:`, `(?=`, `(?!`, `(?<=`,
     `(?<!`, `(?P<name>`, `(?i)` / `(?aiLmsux-imsx:)`), lazy quantifiers (`.*?`, `\\w+?`, `a{1,3}?`)
     and several sequential quantifiers inside one group (`(\\w+\\s+\\w+)`, `([a-z]+_[0-9]+)`).
+    The whole opener is stepped past (`(?:`/`(?=`/`(?!` -> 1 char, `(?<=`/`(?<!` -> 2 chars) so the
+    group body is scanned without the opener polluting a branch prefix: `(?:a|aa)+` is rejected as
+    overlapping alternation while `(?:foo|bar)+` stays accepted.
     """
     if not isinstance(pattern, str) or not pattern:
         return "empty pattern"
@@ -1248,7 +1251,12 @@ def _check_regex_safe(pattern):
                     else:
                         j = k                           # unknown '(?x' -- let re.error decide
                 else:
-                    j = k                               # '(?=', '(?!', '(?<=', '(?<!', '(?#...'
+                    if k < n and pattern[k] == "<" and k + 1 < n and pattern[k + 1] in "=!":
+                        j = k + 2                       # '(?<=' / '(?<!' -- step past the whole opener
+                    elif k < n and pattern[k] in "=!:":
+                        j = k + 1                       # '(?=' / '(?!' / '(?:' -- step past the opener
+                    else:
+                        j = k                           # '(?#...' or unknown '(?x' -- let re.error decide
             if push:
                 stack.append([False, [], ""])
             closed = None
