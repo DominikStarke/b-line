@@ -1056,6 +1056,83 @@ def sec_reg_fixes(work):
           r_lit.ok and "VALUE = 1" in r_lit.output and r_rx.ok and "VALUE = 1" in r_rx.output
           and r_walk.ok and "note.txt" in r_walk.output, (r_lit.output[:80], r_rx.output[:80], r_walk.output[:80]))
 
+    # ------------------------------------------- F7(b2): the static guard must not false-positive
+    # (?:...), .*?, (\w+\s+\w+), (?i)... and {m,n} are all linear-time; they used to be rejected.
+    rx_ws = os.path.join(work, "regfix-rxws")
+    os.makedirs(rx_ws, exist_ok=True)
+    with open(os.path.join(rx_ws, "rx.txt"), "w") as f:
+        f.write("foo bar\nabc_123\naXYZb\nHELLO   WORLD\naaa\n")
+    rx_cfg = AG.AgentConfig(enabled=True, workspaces=(AG.WorkspaceEntry("wsX", "regfix-rxws", rx_ws),),
+                            hard_deny=cfg.hard_deny)
+    rx_jail = AG.WorkspaceJail(rx_cfg.workspaces, hard_deny=rx_cfg.hard_deny)
+    rx_tools = {t.name: t for t in AG.build_workspace_tools(rx_jail, rx_cfg)}
+    xctx = AG._TurnContext("t-f7rx", "plan", "wsX")
+    accept_pats = ["(?:foo|bar)", r"(\w+\s+\w+)", r"([a-z]+_[0-9]+)", "a.*?b", r"\w+?",
+                   r"(?i)hello\s+world", "a{1,3}?", r"H(?=ELLO)", r"(?!z)foo", r"(?<=f)oo",
+                   r"(?P<g>foo)", "(?i:a|b)+"]
+    acc_reasons = {p: guard(p) for p in accept_pats}
+    check(S, "F7 guard accepts group prefixes / lazy quantifiers / sequential in-group quantifiers",
+          all(v is None for v in acc_reasons.values()), acc_reasons)
+    # Each pattern must also really MATCH its fixture line through grep_text(regex=True).
+    expect_hit = {"(?:foo|bar)": "foo bar", r"(\w+\s+\w+)": "foo bar", r"([a-z]+_[0-9]+)": "abc_123",
+                  "a.*?b": "aXYZb", r"\w+?": "foo bar", r"(?i)hello\s+world": "HELLO   WORLD",
+                  "a{1,3}?": "foo bar", r"H(?=ELLO)": "HELLO   WORLD", r"(?!z)foo": "foo bar",
+                  r"(?<=f)oo": "foo bar", r"(?P<g>foo)": "foo bar", "(?i:a|b)+": "foo bar"}
+    acc_runs, none_ctx_runs = {}, {}
+    for p in accept_pats:
+        try:
+            rx = rx_tools["grep_text"].execute({"query": p, "regex": True, "path": "rx.txt"}, xctx)
+            acc_runs[p] = bool(rx.ok) and expect_hit[p] in rx.output
+        except Exception as exc:
+            acc_runs[p] = "raised %r" % (exc,)
+        try:
+            # ctx=None must work end to end: no AttributeError on stop_event / default_workspace.
+            rxn = rx_tools["grep_text"].execute({"query": p, "regex": True, "path": "rx.txt"}, None)
+            none_ctx_runs[p] = bool(rxn.ok) and expect_hit[p] in rxn.output
+        except Exception as exc:
+            none_ctx_runs[p] = "raised %r" % (exc,)
+    check(S, "F7 grep_text(regex=True) matches every previously-rejected linear pattern",
+          all(v is True for v in acc_runs.values()), acc_runs)
+    check(S, "F7 grep_text(regex=True) works with ctx=None (no AttributeError on stop_event)",
+          all(v is True for v in none_ctx_runs.values()), none_ctx_runs)
+    # Isolate the stop_event branch: an explicit workspace keeps _ws_arg() off ctx, so the only
+    # remaining ctx dereference in the regex path is the post-scan 'stopped' classification.
+    try:
+        r_nc = rx_tools["grep_text"].execute({"query": "foo", "regex": True, "path": "rx.txt",
+                                              "workspace": "wsX"}, None)
+        nc_ok, nc_detail = bool(r_nc.ok) and "foo bar" in r_nc.output, "ok=%s %r" % (r_nc.ok, r_nc.output[:70])
+    except Exception as exc:
+        nc_ok, nc_detail = False, "raised %r" % (exc,)
+    check(S, "F7 grep_text(regex=True, ctx=None, explicit workspace): no AttributeError on ctx.stop_event",
+          nc_ok, nc_detail)
+    # The stop-event branch itself: a set stop_event must still be reported as 'stopped'.
+    stop_ctx = AG._TurnContext("t-stop", "plan", "wsX")
+    stop_ctx.stop_event.set()
+    r_stopped = rx_tools["grep_text"].execute({"query": "foo", "regex": True, "path": "rx.txt"}, stop_ctx)
+    check(S, "F7 a pre-set stop_event is still honoured (error_code 'stopped', not a crash)",
+          r_stopped.ok is False and r_stopped.error_code == "stopped",
+          (r_stopped.error_code, r_stopped.output[:120]))
+
+    reject_pats = ["^(a+)+$", "([a-z]+)*", "((a+)b)+", "(.*a){10}", "(a|aa)+", "([a-z]|a)+",
+                   r"\1", "(?P=x)x", "(a|a)+", "((a+)|b)+"]
+    rej_reasons = {p: guard(p) for p in reject_pats}
+    check(S, "F7 guard still rejects every ReDoS shape and both backreference spellings",
+          all(v for v in rej_reasons.values()), rej_reasons)
+    check(S, "F7 guard names backreferences for \\1 and (?P=x)",
+          "backreference" in (rej_reasons[r"\1"] or "") and "backreference" in (rej_reasons["(?P=x)x"] or ""),
+          rej_reasons)
+    rej_runs = {}
+    for p in reject_pats:
+        rj = rx_tools["grep_text"].execute({"query": p, "regex": True, "path": "rx.txt"}, xctx)
+        rej_runs[p] = (rj.ok is False and rj.error_code == "invalid_args"
+                       and "safety guard" in rj.output)
+    check(S, "F7 grep_text(regex=True) refuses the ReDoS shapes before any I/O",
+          all(v is True for v in rej_runs.values()), rej_runs)
+    check(S, "F7 guard rejects unbalanced groups and unterminated classes as before",
+          guard("(foo") == "unbalanced '('" and guard("foo)") == "unbalanced ')'"
+          and guard("[a-z") == "unterminated character class" and guard("") == "empty pattern",
+          {p: guard(p) for p in ("(foo", "foo)", "[a-z", "")})
+
     # ---------------------------------------------------------------- F9a: .git hard-deny + fd verify order
     for mode_label, force_fb in (("openat2", False), ("nofollow-fallback", True)):
         gj = AG.WorkspaceJail(cfg.workspaces, hard_deny=cfg.hard_deny, force_fallback=force_fb)
@@ -1282,6 +1359,18 @@ def sec_reg_fixes(work):
           ("no shell or network access" in p_plain) == (not has_web)
           and "no shell or network access" not in p_ext and "no shell access" in p_ext
           and "web" in p_ext and "skills" in p_ext, (p_plain[-120:], p_ext[-160:]))
+
+    # 'skills' alone grants no network access -- the claim must stay "no shell OR network".
+    rt_net = AG.AgentRuntime(cfg, "http://127.0.0.1:1/v1/chat/completions", api_key=None)
+    p_skills_only = rt_net._build_system_prompt("ask", "ws0")
+    rt_net.register_tool(AG.ToolSpec("load_skill", "skill", {}, lambda a, c: None, category="skills"))
+    p_skills = rt_net._build_system_prompt("ask", "ws0")
+    rt_net.register_tool(AG.ToolSpec("mcp_x", "m", {}, lambda a, c: None, category="mcp"))
+    p_mcp = rt_net._build_system_prompt("ask", "ws0")
+    check(S, "F20a skills-only Ask prompt keeps 'no shell or network access'; web/mcp drops it",
+          "no shell or network access" in p_skills and "no shell or network access" not in p_mcp
+          and "no shell access" in p_mcp and "skills" in p_skills and "mcp" in p_mcp,
+          (p_skills[-140:], p_mcp[-140:]))
 
     write_cfg(cfg_path, {"enabled": True, "workspaces": [ws], "web_fetch": True, "web_search": "ddg",
                          "skills_enabled": True, "mcp_config": mcp_in, "max_rounds": 4})

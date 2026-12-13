@@ -1182,6 +1182,10 @@ def _check_regex_safe(pattern):
     Rejects nested quantifiers (`(a+)+`, `([a-z]+)*`, `(.*a){10}`), quantified alternations with
     overlapping branches (`(a|aa)+`) and backreferences (`\\1`..`\\9`). This is a fast pre-filter,
     not a proof: the isolated worker + wall-clock deadline is the real backstop.
+
+    It must not reject ordinary linear-time regexes: group prefixes (`(?:`, `(?=`, `(?!`, `(?<=`,
+    `(?<!`, `(?P<name>`, `(?i)` / `(?aiLmsux-imsx:)`), lazy quantifiers (`.*?`, `\\w+?`, `a{1,3}?`)
+    and several sequential quantifiers inside one group (`(\\w+\\s+\\w+)`, `([a-z]+_[0-9]+)`).
     """
     if not isinstance(pattern, str) or not pattern:
         return "empty pattern"
@@ -1193,14 +1197,15 @@ def _check_regex_safe(pattern):
     n = len(pattern)
     stack = []            # each frame: [has_inner_quantifier, prefixes, current_prefix]
     closed = None         # group info popped by the most recent ')'
-    prev_atom = False
+    prev_kind = "none"    # "none" | "atom" | "group" | "quant" -- what may legally repeat next
     while i < n:
         c = pattern[i]
         if c == "\\":
             if i + 1 < n and pattern[i + 1].isdigit():
                 return "backreference"
             i += 2
-            prev_atom = True
+            prev_kind = "atom"
+            closed = None
             continue
         if c == "[":
             j = i + 1
@@ -1215,13 +1220,40 @@ def _check_regex_safe(pattern):
             if stack and len(stack[-1][1]) < 3:
                 stack[-1][2] = "*"
             i = j + 1
-            prev_atom = True
+            prev_kind = "atom"
+            closed = None
             continue
         if c == "(":
-            stack.append([False, [], ""])
+            j = i + 1
+            push = True
+            if j < n and pattern[j] == "?":
+                k = j + 1
+                if k < n and pattern[k] == "P":
+                    if k + 1 < n and pattern[k + 1] == "=":
+                        return "backreference"          # (?P=name) -- same policy as \1
+                    if k + 1 < n and pattern[k + 1] == "<":
+                        e = pattern.find(">", k + 2)
+                        if e < 0:
+                            return "unbalanced '('"
+                        j = e + 1                       # step past the whole '(?P<name>'
+                elif k < n and pattern[k] in "aiLmsux-":
+                    e = k
+                    while e < n and pattern[e] in "aiLmsux-":
+                        e += 1
+                    if e < n and pattern[e] == ")":
+                        j = e + 1                       # '(?i)' -- inline flags, no group frame
+                        push = False
+                    elif e < n and pattern[e] == ":":
+                        j = e + 1                       # '(?i:...)' -- scoped group frame
+                    else:
+                        j = k                           # unknown '(?x' -- let re.error decide
+                else:
+                    j = k                               # '(?=', '(?!', '(?<=', '(?<!', '(?#...'
+            if push:
+                stack.append([False, [], ""])
             closed = None
-            i += 1
-            prev_atom = False
+            i = j
+            prev_kind = "none"
             continue
         if c == ")":
             if not stack:
@@ -1229,10 +1261,12 @@ def _check_regex_safe(pattern):
             frame = stack.pop()
             frame[1].append(frame[2] or "")
             closed = frame
-            if stack:
+            # Only a group that ACTUALLY repeats may taint its parent: a plain '(\w+\s+\w+)'
+            # must not make the next sequential quantifier look nested.
+            if frame[0] and stack:
                 stack[-1][0] = True
             i += 1
-            prev_atom = True
+            prev_kind = "group"
             continue
         if c == "|":
             if stack:
@@ -1240,38 +1274,48 @@ def _check_regex_safe(pattern):
                 stack[-1][2] = ""
             closed = None
             i += 1
-            prev_atom = False
+            prev_kind = "none"
             continue
         if c in "*+?" or c == "{":
+            next_i = i + 1
             if c == "{":
                 j = pattern.find("}", i + 1)
                 body = pattern[i + 1:j] if j > 0 else ""
                 if j < 0 or not _QUANT_RE.fullmatch(body):
                     i += 1
-                    prev_atom = True
+                    prev_kind = "atom"
+                    closed = None
                     continue
-            if not prev_atom:
+                next_i = j + 1                         # step past all of {m,n}, not just the '{'
+            if c == "?" and prev_kind == "quant":
+                prev_kind = "none"                     # lazy modifier of an existing quantifier
+                closed = None
+                i += 1
+                continue
+            if prev_kind not in ("atom", "group"):
                 return "quantifier with nothing to repeat"
-            if closed is not None:
+            if prev_kind == "group" and closed is not None:
                 if closed[0]:
                     return "nested quantifier (a group that already repeats is repeated again)"
                 if len(closed[1]) > 1 and _branch_overlaps(closed[1]):
                     return "quantified alternation with overlapping branches"
-                closed = None
-            elif stack and stack[-1][0]:
-                return "nested quantifier (a group that already repeats is repeated again)"
+            # Sequential quantifiers inside one group are linear-time by themselves; only mark the
+            # group so that quantifying the GROUP later is caught through closed[0].
             if stack:
                 stack[-1][0] = True
-            prev_atom = False
-            i += 1
+            prev_kind = "quant"
+            closed = None
+            i = next_i
             continue
         if c in "^$":
-            prev_atom = False
+            prev_kind = "none"
+            closed = None
             i += 1
             continue
         if stack and len(stack[-1][1]) < 3 and not stack[-1][2]:
             stack[-1][2] = c
-        prev_atom = True
+        prev_kind = "atom"
+        closed = None
         i += 1
     if stack:
         return "unbalanced '('"
@@ -1463,7 +1507,7 @@ def build_workspace_tools(jail, config):
         w = args.get("workspace")
         if isinstance(w, str) and w.strip():
             return w.strip()
-        return ctx.default_workspace
+        return None if ctx is None else ctx.default_workspace
 
     def exec_list_dir(args, ctx):
         path = args.get("path", ".")
@@ -1735,7 +1779,7 @@ def build_workspace_tools(jail, config):
                     _flush()
                 if worker.last_error == "timeout":
                     regex_state = "timeout"
-                elif worker.last_error == "stopped" or ctx.stop_event.is_set():
+                elif worker.last_error == "stopped" or (stop_evt is not None and stop_evt.is_set()):
                     regex_state = "stopped"
                 elif worker.last_error in ("eof", "worker_error"):
                     regex_state = "worker_error"
@@ -2214,7 +2258,9 @@ class AgentRuntime:
                 + extra_note
             )
         elif mode == "ask":
-            net_claim = "you have no shell access" if cats else "you have no shell or network access"
+            # F20a: 'skills' alone does NOT grant network access -- only web / mcp tools do.
+            has_net = any(c in ("web", "mcp") for c in cats)
+            net_claim = "you have no shell access" if has_net else "you have no shell or network access"
             lines.append(
                 "B-Line Agent (Ask mode): You may read and propose edits in the allow-listed workspace '%s' using "
                 "the provided tools. Every write_file or patch_file call waits for explicit user approval of its diff; "
