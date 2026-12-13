@@ -21,7 +21,7 @@ variables.
 ## 1.0 (Dec 2026, Eastern, dev)
 
 B-Line is our modified fork of Niluthon's Xenithium (Apache-2.0). 1.0 brings the web chat page, opt-in
-agent tools, a one-command installer with its own downloader, a host doctor, new docs, and two community
+agent tools, a one-command installer with its own downloader, a host doctor, new docs, and three community
 contributions together. Everything marked opt-in is off by default, and the default path behaves as rc11
 did.
 
@@ -88,8 +88,14 @@ did.
   at the start of step 2: when the pin fits this host, step 2 installs the runtime libraries only (NEO 26.44 runtime,
   Level Zero `libze_loader.so.1` runtime without forcing a loader compile when `libze-dev` is absent, and oneAPI 2026.2
   runtime with `libdnnl.so.3` across umbrella and split-apt layouts) and asks for no compiler, build tools, or sudo.
-  The shipped `scripts/data/engine-release.json` carries a strictly validated local PC test pin
-  (`v1.0.0-pc-local-test-not-published`) to be replaced with the icpx-built octo tarball at v1.0.0 publish time.
+  No local-test stub is shipped: `scripts/data/engine-release.json` carries the unpublished `PLACEHOLDER` pin
+  (no 1.0 tarball exists yet, so no fake hashes and no fake binaries), `bline-engine-fetch.py` refuses it strictly
+  and accepts it for shape only with `--allow-placeholder` (a pin whose `git_describe` says `not-published` is
+  refused the same way), and `install.sh` prints `no prebuilt engine published yet` and compiles from source until
+  the `v1.0.0` tag publishes the icpx-built tarballs. On a fresh Ubuntu 26.04 host with no oneAPI at all, step 2
+  checks eligibility with `--lenient-versions`, then installs the runtime libraries only through one `sudo` step
+  (`scripts/install-deps.sh --runtime`: the oneAPI runtime without the compiler, plus `libze1`), skips the build
+  tools and the `ze-loader` compile, and re-checks the strict verdict before step 3 downloads.
 - **Prebuilt Docker image and release CI (`docs/docker.md`):** `compose.yaml` defaults to
   `ghcr.io/nxtlvlyt/b-line:v1.0.0` (`XEN_IMAGE` overrides); `scripts/docker.sh pull` fetches it with no local compile,
   and `scripts/docker.sh --profile ui up -d` adds the hardened `ui` profile service (loopback-only port, read-only API
@@ -124,6 +130,9 @@ did.
 - **Opt-in API output token cap** (`XEN_MAX_OUTPUT_TOKENS` / `--max-output-tokens`, "Max output" in the
   launcher): caps generated tokens, reasoning included, for Chat Completions, Responses and Completions;
   `0` disables the cap; `/v1/models` reports it when enabled. PR #19 by **TanWeiXuan**.
+- **`--default-thinking` / `XEN_DEFAULT_THINKING`:** what a chat request that names no thinking field gets —
+  `off` answers straight away, `low` / `high` / `xhigh` thinks at that effort (the flag wins over the
+  environment variable, and a request's own field wins over both). PR #23 by **Derik Nel (`deriknel`)**.
 - **`XEN_DEPS_DEBS` Docker build-arg:** reuse pre-fetched locked PPA `.deb` files in container builds
   (Podman only — `docker build` has no `--volume`); it covers the locked PPA `.deb` files only. PR #24
   by **nilo85**.

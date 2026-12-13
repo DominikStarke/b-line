@@ -52,21 +52,30 @@ os.makedirs(work)
 
 # ---- 1 the pin and the manifest rules ----------------------------------------------------------------------------
 pin = json.load(open(os.path.join(REPO, "scripts", "data", "engine-release.json")))
-# the last published pin (the engine built from the tag bline-rc7), kept as a fixture for the rejection tests below;
-# the shipped pin is the v1.0.0 one, packed by scripts/b70/build-release.sh from a local PC test build (its
-# git_describe says so) and replaced by the icpx-built tarball when the 1.0 release is published
+# the last published pin (the engine built from the tag bline-rc7), kept as a fixture for the rejection tests below.
+# The pin this repository ships is NOT published: no 1.0 tarball exists yet, so it is the unpublished PLACEHOLDER
+# pin (the shape build-release.sh writes before a real build, no fake 15 KB binaries and no fake hashes) and every
+# installer compiles from source until the v1.0.0 tag publishes the icpx-built tarball (docs/releasing.md step 2).
 rel = json.load(open(os.path.join(REPO, "tests", "install", "engine-release-rc7.json")))
-check("shipped pin: well formed (shape, 64-hex sha256 fields), credit exact",
-      bef.validate_manifest(pin) == [] and pin["credit"] == "B-Line, built on Niluthon's Xenithium",
-      bef.validate_manifest(pin))
-check("shipped pin: strictly valid and a real release (no PLACEHOLDER): release_tag v1.0.0, https asset of that tag",
-      bef.validate_manifest(pin) == [] and pin["release_tag"] == "v1.0.0"
-      and pin["tarball"]["url"].startswith("https://github.com/nxtlvlyt/b-line/releases/download/v1.0.0/")
-      and pin["tarball"]["name"] == "bline-engine-v1.0.0-linux-x86_64-bmg-neo26.44.tar.gz", bef.validate_manifest(pin))
-check("shipped pin: targets the Arc Pro B70 (e223), the B65 (e222) and the B60 (e211), with real sha256 sums and sizes",
-      [str(i).lower() for i in pin["target"]["pci_ids"]] == ["e223", "e222", "e211"]
-      and all(f["size"] > 0 for f in pin["files"]) and any(f["sha256"] != "0" * 64 for f in pin["files"]),
-      pin["target"])
+check("shipped pin: the unpublished PLACEHOLDER pin is well formed for shape only (validate --allow-placeholder), credit exact",
+      bef.validate_manifest(pin, allow_placeholder=True) == [] and pin["credit"] == "B-Line, built on Niluthon's Xenithium",
+      bef.validate_manifest(pin, allow_placeholder=True))
+check("shipped pin: says it is not published: release_tag, git_commit and git_describe are PLACEHOLDER, built 1970-01-01T00:00:00Z, epoch 0",
+      pin["release_tag"] == "PLACEHOLDER" and pin["git_commit"] == "PLACEHOLDER" and pin["git_describe"] == "PLACEHOLDER"
+      and pin["built_utc"] == "1970-01-01T00:00:00Z" and pin["source_date_epoch"] == 0,
+      {k: pin.get(k) for k in ("release_tag", "git_commit", "git_describe", "built_utc", "source_date_epoch")})
+check("shipped pin: strictly refused and carries no fake binary: tarball, all 10 files and the deps lock are 64 zeros and size 0",
+      bef.validate_manifest(pin) != [] and pin["tarball"]["sha256"] == "0" * 64 and pin["tarball"]["size"] == 0
+      and len(pin["files"]) == 10 and all(f["sha256"] == "0" * 64 and f["size"] == 0 for f in pin["files"])
+      and pin["toolchain"]["deps_lock_sha256"] == "0" * 64, bef.validate_manifest(pin))
+check("shipped pin: keeps the real target and requirements (B70 e223, B65 e222, B60 e211; bmg; NEO 26.44.40734.8, oneAPI 2026.2, libdnnl.so.3)",
+      [str(i).lower() for i in pin["target"]["pci_ids"]] == ["e223", "e222", "e211"] and pin["target"]["variant"] == "bmg"
+      and pin["requirements"]["compute_runtime"] == "26.44.40734.8" and pin["requirements"]["oneapi_runtime"] == "2026.2"
+      and pin["requirements"]["onednn_soname"] == "libdnnl.so.3", pin["target"])
+check("shipped pin: names the unpublished PLACEHOLDER asset on https, never a local file",
+      pin["tarball"]["name"] == "bline-engine-PLACEHOLDER-linux-x86_64-bmg-neo26.44.tar.gz"
+      and pin["tarball"]["url"] == "https://github.com/nxtlvlyt/b-line/releases/download/PLACEHOLDER/bline-engine-PLACEHOLDER-linux-x86_64-bmg-neo26.44.tar.gz",
+      pin["tarball"])
 check("the last published pin (rc7 fixture): a real release (strictly valid: 64-hex everywhere, https GitHub asset of bline-rc7, NEO 26.44.40734.8, oneAPI 2026.2)",
       bef.validate_manifest(rel) == [] and rel["release_tag"] != "PLACEHOLDER" and rel["tarball"]["url"].startswith("https://github.com/nxtlvlyt/b-line/releases/download/bline-rc7/")
       and rel["requirements"]["compute_runtime"] == "26.44.40734.8" and rel["requirements"]["oneapi_runtime"] == "2026.2", bef.validate_manifest(rel))
@@ -105,6 +114,36 @@ bad(lambda m: m["files"][0].update(mode="4755"), "a setuid mode")
 bad(lambda m: m["files"].append(dict(m["files"][0])), "a file listed twice")
 bad(lambda m: m["files"].append({"path": "manifest.json", "sha256": "0" * 64, "size": 1, "mode": "0644"}), "manifest.json inside files[]")
 bad(lambda m: m.update(schema_version=2), "an unknown schema_version")
+
+# F2: the pin a published v1.0.0 release will use, built from the shipped shape (only the release fields differ), and
+# the local-test stub this replaces: a published-looking tag whose git_describe says the build was never published.
+ship = copy.deepcopy(pin)
+ship["release_tag"] = "v1.0.0"
+ship["git_commit"] = "28349fe602af24de66c74d50660379ae24e0139d"
+ship["git_describe"] = "v1.0.0"
+ship["built_utc"] = "2026-12-12T22:57:40Z"
+ship["source_date_epoch"] = 1797116260
+ship["tarball"].update(name="bline-engine-v1.0.0-linux-x86_64-bmg-neo26.44.tar.gz",
+                       sha256="31493a9cec1c9b0fcf7bdea83016995c1a34dff9af2acd2316c839b9a241066f", size=12878,
+                       url="https://github.com/nxtlvlyt/b-line/releases/download/v1.0.0/bline-engine-v1.0.0-linux-x86_64-bmg-neo26.44.tar.gz")
+for f in ship["files"]:
+    f["sha256"] = hashlib.sha256(f["path"].encode()).hexdigest()
+    f["size"] = 15000
+ship["toolchain"]["deps_lock_sha256"] = "a62d809dfc9fbbec1da7371f7142e668f6c3d7774b99bd4723e59bc09bad6802"
+SHIPF = os.path.join(work, "ship-v1.0.0.json")
+json.dump(ship, open(SHIPF, "w"))
+check("a published v1.0.0 pin of the shipped shape is strictly valid (what the release replaces the PLACEHOLDER with)",
+      bef.validate_manifest(ship) == [], bef.validate_manifest(ship))
+stub = copy.deepcopy(ship)
+stub["git_describe"] = "v1.0.0-pc-local-test-not-published"
+STUBF = os.path.join(work, "pin-not-published.json")
+json.dump(stub, open(STUBF, "w"))
+upper = copy.deepcopy(stub)
+upper["git_describe"] = "v1.0.0-PC-LOCAL-TEST-NOT-PUBLISHED"
+check("F2: validate_manifest() rejects a published-looking tag whose git_describe says 'not-published' (any case), shape-only with allow_placeholder",
+      any("not-published" in e for e in bef.validate_manifest(stub))
+      and any("not-published" in e.lower() for e in bef.validate_manifest(upper))
+      and bef.validate_manifest(stub, allow_placeholder=True) == [], bef.validate_manifest(stub))
 
 # ---- 2 the packer -------------------------------------------------------------------------------------------------
 repo = os.path.join(work, "repo")
@@ -256,10 +295,24 @@ json.dump(ph, open(phf, "w"))
 r = run([sys.executable, "-I", FETCH, "check-compat", "--manifest", phf], env=HOSTENV)
 check("compat: a PLACEHOLDER pin is a manifest error (exit 1), so install.sh compiles", r.returncode == 1 and "PLACEHOLDER" in r.stderr, r.stderr)
 SHIP = os.path.join(REPO, "scripts", "data", "engine-release.json")
+r = run([sys.executable, "-I", FETCH, "validate", "--manifest", SHIP], env=HOSTENV)
+check("F2: validate refuses the shipped PLACEHOLDER pin strictly (exit 1) and accepts it for shape with --allow-placeholder (exit 0)",
+      r.returncode == 1 and "PLACEHOLDER" in r.stdout + r.stderr
+      and run([sys.executable, "-I", FETCH, "validate", "--manifest", SHIP, "--allow-placeholder"], env=HOSTENV).returncode == 0,
+      r.stdout + r.stderr)
 r = run([sys.executable, "-I", FETCH, "check-compat", "--manifest", SHIP], env=HOSTENV)
-check("compat: the shipped v1.0.0 pin fits the matching host (NEO 26.44.40734.8, oneAPI 2026.2), exit 0", r.returncode == 0, r.stdout + r.stderr)
-check("compat: the shipped pin is refused for another NEO compute runtime (exit 3), so install.sh would compile there",
-      run([sys.executable, "-I", FETCH, "check-compat", "--manifest", SHIP], env=dict(HOSTENV, BLINE_NEO_VERSION="26.35.1")).returncode == 3)
+check("F2: check-compat on the shipped PLACEHOLDER pin is a manifest error (exit 1), so install.sh says no prebuilt engine published yet and compiles",
+      r.returncode == 1 and "PLACEHOLDER" in r.stderr, r.stderr)
+r = run([sys.executable, "-I", FETCH, "check-compat", "--manifest", STUBF], env=HOSTENV)
+check("F2: check-compat on a 'not-published' pin is a manifest error (exit 1) naming git_describe, never a doomed download",
+      r.returncode == 1 and "not-published" in r.stderr, r.stderr)
+r = run([sys.executable, "-I", FETCH, "validate", "--manifest", STUBF], env=HOSTENV)
+check("F2: validate on a 'not-published' pin is exit 1 and says why", r.returncode == 1 and "not-published" in r.stdout + r.stderr, r.stdout + r.stderr)
+r = run([sys.executable, "-I", FETCH, "check-compat", "--manifest", SHIPF], env=HOSTENV)
+check("compat: a published v1.0.0 pin of the shipped shape fits the matching host (NEO 26.44.40734.8, oneAPI 2026.2), exit 0",
+      r.returncode == 0, r.stdout + r.stderr)
+check("compat: that pin is refused for another NEO compute runtime (exit 3), so install.sh would compile there",
+      run([sys.executable, "-I", FETCH, "check-compat", "--manifest", SHIPF], env=dict(HOSTENV, BLINE_NEO_VERSION="26.35.1")).returncode == 3)
 RELF = os.path.join(REPO, "tests", "install", "engine-release-rc7.json")
 r = run([sys.executable, "-I", FETCH, "check-compat", "--manifest", RELF], env=HOSTENV)
 check("compat: a real pin (rc7 fixture) fits the matching host (NEO 26.44.40734.8, oneAPI 2026.2) and not another NEO", r.returncode == 0 and
@@ -275,11 +328,18 @@ def pcisys(name, dev_id):
 b60root = pcisys("sys-b60", "0xe211")
 b70root = pcisys("sys-b70", "0xe223")
 b65root = pcisys("sys-b65", "0xe222")
-r = run([sys.executable, "-I", FETCH, "check-compat", "--manifest", SHIP], env=dict(HOSTENV, BLINE_SYSFS=b60root))
-check("compat: a B60-only host (0xe211) passes check-compat against the shipped pin, which lists e223, e222 and e211",
+r = run([sys.executable, "-I", FETCH, "check-compat", "--manifest", SHIPF], env=dict(HOSTENV, BLINE_SYSFS=b60root))
+check("compat: a B60-only host (0xe211) passes check-compat against a pin that lists e223, e222 and e211",
       r.returncode == 0, r.stdout + r.stderr)
 check("compat: a B65-only host (0xe222) passes it too",
-      run([sys.executable, "-I", FETCH, "check-compat", "--manifest", SHIP], env=dict(HOSTENV, BLINE_SYSFS=b65root)).returncode == 0)
+      run([sys.executable, "-I", FETCH, "check-compat", "--manifest", SHIPF], env=dict(HOSTENV, BLINE_SYSFS=b65root)).returncode == 0)
+check("F3: --lenient-versions relaxes only an unknown version: a mismatched NEO is still exit 3, an unknown NEO is exit 0, and an unpublished pin is still exit 1",
+      run([sys.executable, "-I", FETCH, "check-compat", "--manifest", SHIPF, "--lenient-versions"],
+          env=dict(HOSTENV, BLINE_SYSFS=b70root, BLINE_NEO_VERSION="26.35.1")).returncode == 3
+      and run([sys.executable, "-I", FETCH, "check-compat", "--manifest", SHIPF, "--lenient-versions"],
+              env=dict(HOSTENV, BLINE_SYSFS=b70root, BLINE_NEO_VERSION="", BLINE_ONEAPI_VERSION="")).returncode == 0
+      and run([sys.executable, "-I", FETCH, "check-compat", "--manifest", SHIP, "--lenient-versions"], env=HOSTENV).returncode == 1
+      and run([sys.executable, "-I", FETCH, "check-compat", "--manifest", STUBF, "--lenient-versions"], env=HOSTENV).returncode == 1)
 r = run([sys.executable, "-I", FETCH, "check-compat", "--manifest", tgzB + ".manifest.json"], env=dict(HOSTENV, BLINE_SYSFS=b70root))
 check("compat: the b60 tarball's manifest (e211 only) refuses a B70-only host (0xe223) and accepts a B60 host",
       r.returncode == 3 and "e211" in r.stdout
@@ -372,6 +432,17 @@ with fakeserver.Server({URLP: tar_bytes}, cert, key) as srv:
     r = fetch(srv)
     check("fetch: a server that sends more than the manifest size is stopped (cap), nothing installed", r.returncode == 1 and not os.path.exists(dest), r.stderr)
     srv.extra.clear()
+    # F20: the size-mismatch line must name the size the download really got. The .part is deleted before the message
+    # is built, so measuring it afterwards printed "-1 bytes" instead of the real count.
+    reset()
+    m4 = copy.deepcopy(pm)
+    m4["tarball"]["size"] = 0
+    p4 = os.path.join(work, "pin-size0.json")
+    json.dump(m4, open(p4, "w"))
+    r = fetch(srv, manifest=p4)
+    check("F20: a tarball that is not the size the pin says reports the real byte count (never -1) and keeps the build dir untouched",
+          r.returncode == 1 and ("the tarball is %d bytes" % len(tar_bytes)) in r.stderr and "-1 bytes" not in r.stderr
+          and not os.path.exists(os.path.join(cache, tname + ".part")) and not os.path.exists(dest), r.stderr)
     reset()
     r = fetch(srv, dest_=dest)
     check("fetch: after those failures a clean run still installs", r.returncode == 0, r.stderr)

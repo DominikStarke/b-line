@@ -214,5 +214,33 @@ check("docs/troubleshooting.md updates stale 'Update to rc9' fix line",
       "Update to rc9 (" not in trouble_doc
       and "Update to the latest release (rc9 or later)" in trouble_doc)
 
+# 5. F19: the 1.0 changelog counts and credits three community contributions and describes the prebuilt pin honestly,
+#    and docs/install.md names the downloader that is really the default and the prebuilt / fresh-host path that is
+#    really there (an unpublished PLACEHOLDER pin, and one sudo runtime step on a host with no oneAPI yet).
+def section(text, head):
+    return text.split(head, 1)[1].split("\n### ", 1)[0] if head in text else ""
+
+
+changes = read("CHANGES.md")
+contrib = section(changes, "### Community contributions")
+prebuilt_sec = section(changes, "### Prebuilt engine tarballs and Docker image")
+step4 = next((l for l in install_doc.splitlines() if l.startswith("| 4 | model |")), "")
+check("CHANGES.md 1.0 counts three community contributions (the count matches the rows listed)",
+      "three community" in changes and "two community" not in changes)
+check("CHANGES.md 'Community contributions' adds PR #23: --default-thinking / XEN_DEFAULT_THINKING by Derik Nel (deriknel)",
+      "PR #23" in contrib and "Derik Nel" in contrib and "deriknel" in contrib
+      and "--default-thinking" in contrib and "XEN_DEFAULT_THINKING" in contrib, contrib)
+check("CHANGES.md 'Community contributions' lists exactly PR #19, PR #23 and PR #24, once each",
+      all(contrib.count(x) == 1 for x in ("PR #19", "PR #23", "PR #24")), contrib)
+check("CHANGES.md prebuilt bullet matches F2/F3: no local PC test stub shipped, an unpublished PLACEHOLDER pin until v1.0.0 publishes real tarballs, fresh hosts use install-deps.sh --runtime",
+      "pc-local-test-not-published" not in prebuilt_sec and "PLACEHOLDER" in prebuilt_sec
+      and "install-deps.sh --runtime" in prebuilt_sec, prebuilt_sec)
+check("docs/install.md step 4 no longer claims everything is fetched with the hf command: it names the native bline-fetch.py downloader and needs no pipx/hf",
+      "Everything is fetched with the" not in install_doc and "bline-fetch.py" in step4
+      and "pipx install huggingface_hub" not in step4, step4)
+check("docs/install.md documents F2 (the shipped pin is the unpublished PLACEHOLDER pin, the installer says so and builds from source) and F3 (install-deps.sh --runtime on a fresh host)",
+      "PLACEHOLDER" in install_doc and "no prebuilt engine published yet" in install_doc
+      and "install-deps.sh --runtime" in install_doc)
+
 print("test-docs: %d checks, %d failed" % (PASS + FAIL, FAIL))
 sys.exit(1 if FAIL else 0)

@@ -1179,6 +1179,24 @@ chk "prebuilt: another NEO compute runtime than the pin: builds from source and 
 machine pe5 1
 python3 -I -c "import json,sys; m=json.load(open(sys.argv[1])); m['release_tag']='PLACEHOLDER'; json.dump(m,open(sys.argv[2],'w'))" "$REPO/scripts/data/engine-release.json" "$D/data/engine-release.json"; BLINE_ENGINE_MANIFEST= inst_hf --yes --no-serve --port $((BP+193))
 chk "prebuilt: a PLACEHOLDER pin (nothing published) builds from source and says why" bash -c "[ $RC = 0 ] && grep -q 'PLACEHOLDER' <<<\"\$1\" && [ \$(grep -c '^build ' '$D/calls.log') -ge 1 ]" _ "$OUT"
+# F2: nothing is published yet, so a missing pin, a PLACEHOLDER pin and a pin whose git_describe says it was never
+# published must all say "no prebuilt engine published yet" and compile here, instead of a download that 404s.
+machine pf1 1
+rm -f "$D/data/engine-release.json"
+BLINE_ENGINE_MANIFEST= inst --dry-run --no-serve --port $((BP+202))
+chk "F2: a missing manifest says 'no prebuilt engine published yet' and plans a source build, no prebuilt download" bash -c "[ $RC = 0 ] && grep -q 'no prebuilt engine published yet' <<<\"\$1\" && grep -q 'Compiles the server with oneAPI' <<<\"\$1\" && ! grep -q 'download and verify the prebuilt engine' <<<\"\$1\"" _ "$OUT"
+BLINE_ENGINE_MANIFEST= inst_hf --yes --no-serve --port $((BP+202))
+chk "F2: a missing manifest compiles from source (build.sh runs) and never pretends a release was installed" bash -c "[ $RC = 0 ] && [ \$(grep -c '^build ' '$D/calls.log') -ge 1 ] && grep -q 'no prebuilt engine published yet' <<<\"\$1\" && ! grep -q 'prebuilt engine installed' <<<\"\$1\"" _ "$OUT"
+machine pf2 1
+python3 -I -c "import json,sys; m=json.load(open(sys.argv[1])); m['git_describe']='v1.0.0-pc-local-test-not-published'; json.dump(m,open(sys.argv[2],'w'))" "$REPO/tests/install/engine-release-rc7.json" "$D/data/engine-release.json"
+BLINE_ENGINE_MANIFEST= inst_hf --yes --no-serve --port $((BP+203))
+chk "F2: a pin whose git_describe says not-published is rejected: 'no prebuilt engine published yet', source build, no download" bash -c "[ $RC = 0 ] && grep -q 'no prebuilt engine published yet' <<<\"\$1\" && grep -q 'not-published' <<<\"\$1\" && [ \$(grep -c '^build ' '$D/calls.log') -ge 1 ] && ! grep -q 'prebuilt engine installed' <<<\"\$1\"" _ "$OUT"
+machine pf3 1
+cp "$REPO/scripts/data/engine-release.json" "$D/data/engine-release.json"
+BLINE_ENGINE_MANIFEST= inst --dry-run --no-serve --port $((BP+204))
+chk "F2: the pin this repository ships (PLACEHOLDER, nothing published) plans a source build and says so, with no doomed fetch" bash -c "[ $RC = 0 ] && grep -q 'no prebuilt engine published yet' <<<\"\$1\" && grep -q 'PLACEHOLDER' <<<\"\$1\" && ! grep -q 'download and verify the prebuilt engine' <<<\"\$1\"" _ "$OUT"
+BLINE_ENGINE_MANIFEST= inst_hf --yes --no-serve --port $((BP+204))
+chk "F2: the shipped PLACEHOLDER pin compiles from source and names PLACEHOLDER as the reason" bash -c "[ $RC = 0 ] && grep -q 'PLACEHOLDER' <<<\"\$1\" && grep -q 'no prebuilt engine published yet' <<<\"\$1\" && [ \$(grep -c '^build ' '$D/calls.log') -ge 1 ]" _ "$OUT"
 machine pe5b 1
 cp "$REPO/tests/install/engine-release-rc7.json" "$D/data/engine-release.json"; BLINE_ENGINE_MANIFEST= inst --dry-run --no-serve --port $((BP+193))
 chk "prebuilt: a real pin (the rc7 one, a test fixture) fits the fake matching machine: the dry run plans the download (no network, nothing written), no build" bash -c "[ $RC = 0 ] && grep -q 'download and verify the prebuilt engine' <<<\"\$1\" && grep -q 'github.com/nxtlvlyt/b-line/releases/download/bline-rc7' <<<\"\$1\" || grep -q 'bline-engine-fetch.py fetch' <<<\"\$1\"; [ ! -e '$D/build/xenithium-server' ]" _ "$OUT"
@@ -1224,6 +1242,30 @@ inst --dry-run --no-serve --port $((BP+201))
 chk "prebuilt, apt split runtime layout (compiler/2026.2 libsycl + dnnl/2026.1 libdnnl): reports 2026.2, not oneDNN's 2026.1, so a valid 2026.2 runtime host is not rejected" bash -c "[ $RC = 0 ] && grep -q 'oneAPI runtime 2026.2 found' <<<\"\$1\" && ! grep -q 'oneAPI runtime 2026.1' <<<\"\$1\" && grep -q 'runtime libraries only' <<<\"\$1\"" _ "$OUT"
 inst_hf --yes --no-serve --port $((BP+201))
 chk "prebuilt, apt split runtime layout: the run installs the pinned engine with zero sudo and zero build.sh calls" bash -c "[ $RC = 0 ] && [ \$(grep -c '^sudo' '$D/calls.log') = 0 ] && [ \$(grep -c '^build ' '$D/calls.log') = 0 ] && [ -x '$D/build/xenithium-server' ] && [ -f '$D/build/.bline-prebuilt.json' ]" _ "$OUT"
+# F3: a fresh Ubuntu 26.04 host with a REAL published pin and no oneAPI at all (no icpx, no runtime libraries, no
+# build tools, no Level Zero loader). Strict check-compat cannot know a oneAPI version that is not installed yet, so
+# step 2 must install the runtime libraries only (scripts/install-deps.sh --runtime) instead of the 4 GB compiler and
+# the build tools, and step 3 then downloads the prebuilt engine.
+machine pf5 1
+rm -rf "$D/oneapi" "$D/bin/cmake" "$D/bin/ninja" "$D/bin/g++"
+cat > "$D/bin/sudo" <<X
+#!/bin/sh
+echo "sudo \$*" >> "\$FAKE_CALLS"
+case "\$*" in
+  *install-deps.sh*--runtime*)
+    mkdir -p "$D/oneapi/compiler/2026.2/lib" "$D/oneapi/dnnl/2026.1/lib" "$D/home/ze-loader-1.34.0/lib"
+    : > "$D/oneapi/compiler/2026.2/lib/libsycl.so.8"; : > "$D/oneapi/dnnl/2026.1/lib/libdnnl.so.3"
+    : > "$D/home/ze-loader-1.34.0/lib/libze_loader.so.1"; exit 0 ;;
+esac
+echo "fake sudo: refused" >&2; exit 1
+X
+chmod +x "$D/bin/sudo"
+LIBS= inst --dry-run --no-serve --port $((BP+205))
+chk "F3: a fresh host (published pin, no oneAPI, no build tools, no loader) plans install-deps.sh --runtime and no build tools, no loader build" bash -c "[ $RC = 0 ] && grep -q 'install-deps.sh --runtime' <<<\"\$1\" && grep -q 'runtime libraries only' <<<\"\$1\" && ! grep -q 'apt-get install' <<<\"\$1\" && ! grep -q 'build-ze-loader.sh' <<<\"\$1\" && ! grep -q 'install oneAPI and build tools' <<<\"\$1\"" _ "$OUT"
+LIBS= inst_hf --yes --sudo --no-serve --port $((BP+205))
+unset LIBS
+chk "F3: the fresh-host run calls install-deps.sh --runtime (never the full install-deps.sh), no build tools, no loader build, no source build" bash -c "[ $RC = 0 ] && grep -q 'install-deps.sh --runtime' '$D/calls.log' && ! grep -qE 'install-deps\.sh *$' '$D/calls.log' && ! grep -q 'install build tools' '$D/calls.log' && ! grep -q 'build-ze-loader' '$D/calls.log' && ! grep -q '^build ' '$D/calls.log'" _ "$OUT"
+chk "F3: after the runtime install step 3 downloads and installs the prebuilt engine (the runtime it just installed fits the pin)" bash -c "[ -x '$D/build/xenithium-server' ] && [ -f '$D/build/.bline-prebuilt.json' ] && grep -q 'prebuilt engine installed' <<<\"\$1\" && grep -q 'oneAPI runtime 2026.2 found' <<<\"\$1\"" _ "$OUT"
 unset BLINE_ENGINE_MANIFEST BLINE_ENGINE_URL
 chk "prebuilt: the shipped install.sh --help describes the prebuilt default" bash -c "'$RR/scripts/install.sh' --help | grep -q 'downloads and verifies it instead of compiling'"
 

@@ -8,7 +8,8 @@
 #   scripts/install.sh [--model qwen4|qwen38] [--dry-run] [--yes] [--sudo] [--bits 4|8] [--cards N | --pci LIST]
 #                      [--copies-of 1|2|4] [--p2p auto|peer|host|topo] [--unsafe-cross-rc] [--slots N] [--no-drafter]
 #                      [--model-dir PATH]... [--models-dir PATH] [--port N] [--host ADDR] [--share-host] [--no-serve]
-#                      [--small-cards] [--force] [--from-source] [--no-ui] [--ui-port N]
+#                      [--small-cards] [--force] [--from-source] [--build-from-source] [--no-ui] [--ui-port N]
+#                      [--downloader hf|native] [--import-dir DIR] [--mirror NAME] [--low-ram auto|on|off]
 #                      [--uninstall [--purge-models]]
 #
 # Seven steps, each one-line status, idempotent, resumable (a failed step is run again next time; finished ones are
@@ -1279,7 +1280,7 @@ mark_done checks
 # carrying why not: step 2 then installs the runtime libraries only, and step 3 downloads and verifies the release
 # instead of compiling.
 ENGINE_MANIFEST=${BLINE_ENGINE_MANIFEST:-$DATA/engine-release.json}
-USE_PREBUILT=0; ENGINE_REASON=; ONEAPI_RT=
+USE_PREBUILT=0; ENGINE_REASON=; ONEAPI_RT=; PREBUILT_ELIGIBLE=0
 oneapi_find() { ( set +eu; . "$REPO/scripts/oneapi-env.sh" >/dev/null 2>&1; command -v icpx >/dev/null 2>&1 && icpx --version 2>/dev/null | head -1 ) 2>/dev/null || true; }
 # oneapi_runtime_ver ROOT : the newest oneAPI release (YYYY.M) under ROOT whose run-time libraries are installed.
 # Three layouts on disk, all accepted: the umbrella one (ROOT/<ver>/lib/libdnnl.so*, one level below the root), the
@@ -1314,12 +1315,14 @@ oneapi_runtime_ver() {
 }
 prebuilt_verdict() {
   local oav ccargs cc ereason
-  USE_PREBUILT=0; ENGINE_REASON=
+  USE_PREBUILT=0; ENGINE_REASON=; PREBUILT_ELIGIBLE=0
   ONEAPI_RT=$(oneapi_runtime_ver "${ONEAPI_ROOT:-/opt/intel/oneapi}")
   if [ "$BUILD_FROM_SOURCE" = 1 ]; then
     ENGINE_REASON="--build-from-source: the engine is compiled here from this source tree"
-  elif [ ! -f "$REPO/scripts/bline-engine-fetch.py" ] || [ ! -f "$ENGINE_MANIFEST" ]; then
+  elif [ ! -f "$REPO/scripts/bline-engine-fetch.py" ]; then
     ENGINE_REASON="no prebuilt engine is available in this checkout: compiling from source"
+  elif [ ! -f "$ENGINE_MANIFEST" ]; then
+    ENGINE_REASON="no prebuilt engine published yet (manifest missing): compiling from source"
   else
     oav=$(printf '%s' "${ICPX:-}" | grep -oE '20[0-9]{2}\.[0-9]+' | head -n 1 || true)
     [ -n "$oav" ] || oav=$ONEAPI_RT
@@ -1330,7 +1333,20 @@ prebuilt_verdict() {
     else
       ereason=$(printf '%s\n' "$cc" | sed -n 's/^incompatible: //p' | head -n 1)
       [ -n "$ereason" ] || ereason=$(printf '%s\n' "$cc" | grep -v '^{' | head -n 3 | tr '\n' ' ' | cut -c1-240)
-      ENGINE_REASON="no usable prebuilt engine (${ereason:-unknown reason}): compiling from source"
+      if printf '%s' "$ereason" | grep -qE 'PLACEHOLDER|not published|not-published'; then
+        ENGINE_REASON="no prebuilt engine published yet (${ereason}): compiling from source"
+      else
+        ENGINE_REASON="no usable prebuilt engine (${ereason:-unknown reason}): compiling from source"
+      fi
+      # A fresh host has no oneAPI at all, so the strict check above cannot know the version and says "compile". Ask
+      # the same question leniently (only an unknown or missing version becomes a warning; a mismatched CPU, OS,
+      # kernel, glibc, GPU or NEO release, and an unpublished or PLACEHOLDER pin, are still refused). When that fits,
+      # this host is eligible for the pinned engine and step 2 installs the runtime libraries only.
+      if [ $USE_PREBUILT = 0 ] && [ -z "${ICPX:-}" ] && [ -z "$ONEAPI_RT" ] \
+         && python3 -I "$REPO/scripts/bline-engine-fetch.py" check-compat --manifest "$ENGINE_MANIFEST" --repo "$REPO" \
+              --neo-dir "$NEO_DIR" --lenient-versions >/dev/null 2>&1; then
+        PREBUILT_ELIGIBLE=1
+      fi
     fi
   fi
   return 0
@@ -1355,11 +1371,15 @@ ICPX=$(oneapi_find)
 prebuilt_verdict
 if [ $USE_PREBUILT = 1 ]; then
   ok "the pinned prebuilt engine fits this host: this step needs the runtime libraries only, no oneAPI compiler and no build tools"
+elif [ $PREBUILT_ELIGIBLE = 1 ]; then
+  ok "this host fits the pinned prebuilt engine once its runtime libraries are installed: this step needs the runtime libraries only, no oneAPI compiler and no build tools"
 fi
 # compile tools: the engine build needs cmake and ninja; the loader build (below) also git and a C++ compiler
 missing=; for t in git cmake ninja g++; do command -v "$t" >/dev/null 2>&1 || missing="$missing $t"; done
 if [ -n "$missing" ] && [ $USE_PREBUILT = 1 ]; then
   info "compile tools missing:$missing, and none are needed: the pinned prebuilt engine fits this host, so no compiler and no build tool is installed here (no sudo)"
+elif [ -n "$missing" ] && [ $PREBUILT_ELIGIBLE = 1 ]; then
+  info "compile tools missing:$missing, and none are needed: this host fits the pinned prebuilt engine, so this step adds the oneAPI runtime libraries only (scripts/install-deps.sh --runtime below) and installs no compiler and no build tool"
 elif [ -n "$missing" ]; then
   info "compile tools missing:$missing"
   if confirm_sudo "sudo apt-get update && sudo apt-get install -y git cmake ninja-build build-essential (compile tools for the loader and the engine)"; then
@@ -1372,6 +1392,8 @@ elif sys_has_lib libze_loader.so.1 && sys_has_hdr level_zero/ze_api.h; then
 elif [ $USE_PREBUILT = 1 ] && sys_has_lib libze_loader.so.1; then skip "Level Zero loader: runtime library (libze_loader.so.1) is installed"
 elif [ $USE_PREBUILT = 1 ] && [ -n "$missing" ]; then
   hard "the Level Zero loader (libze_loader.so.1) is not installed and the compile tools that would build it are missing:$missing. The pinned prebuilt engine needs that loader at run time: install the runtime package (sudo apt install libze1) or the compile tools, then run again."
+elif [ $PREBUILT_ELIGIBLE = 1 ]; then
+  info "The Level Zero loader (libze_loader.so.1) is not installed and this step does not build it: the pinned prebuilt engine needs it only at run time, and scripts/install-deps.sh --runtime below installs it with the oneAPI runtime (Ubuntu's libze1 package)."
 else
   info "The Level Zero loader (the layer the program talks to the card through) with its headers is not installed. The installer"
   info "builds Intel's v1.34.0 from source (github.com/oneapi-src/level-zero) into $ZE_LOADER_DIR (about 2 minutes, no sudo)."
@@ -1382,6 +1404,23 @@ fi
 if [ -n "$ICPX" ] && [[ $ICPX == *2026.2* ]]; then ok "oneAPI 2026.2 found ($ICPX)"
 elif [ $USE_PREBUILT = 1 ] && [ -z "$ICPX" ] && [ -n "$ONEAPI_RT" ]; then
   ok "oneAPI runtime $ONEAPI_RT found under ${ONEAPI_ROOT:-/opt/intel/oneapi} (libdnnl.so* / libsycl.so*): the pinned prebuilt engine runs on the runtime libraries, so no oneAPI package is installed here"
+elif [ $PREBUILT_ELIGIBLE = 1 ] && [ -z "$ICPX" ] && [ -z "$ONEAPI_RT" ]; then
+  info "This host fits the pinned prebuilt engine; only the oneAPI runtime libraries are missing, so this step adds the"
+  info "runtime only: no oneAPI compiler (icpx) and no build tools (git, cmake, ninja, g++) are installed here."
+  info "The runtime-only packages, from Intel's apt repository (needs root): intel-oneapi-compiler-dpcpp-cpp-runtime-2026.2,"
+  info "intel-oneapi-dnnl-2026.1 and libze1 (the Level Zero loader runtime, libze_loader.so.1)."
+  if confirm_sudo "run scripts/install-deps.sh --runtime: Intel's oneAPI runtime (no compiler) + Level Zero runtime"; then
+    act "install oneAPI runtime" sudo "$REPO/scripts/install-deps.sh" --runtime
+    if [ $DRY = 0 ]; then
+      ONEAPI_RT=$(oneapi_runtime_ver "${ONEAPI_ROOT:-/opt/intel/oneapi}")
+      [ -n "$ONEAPI_RT" ] || die "oneAPI runtime still not found after install-deps.sh --runtime."
+      [ -e "$ZE_LOADER_DIR/lib/libze_loader.so.1" ] || sys_has_lib libze_loader.so.1 \
+        || die "libze_loader.so.1 still not found after install-deps.sh --runtime (Ubuntu's libze1 package provides it)."
+      ok "oneAPI runtime $ONEAPI_RT found under ${ONEAPI_ROOT:-/opt/intel/oneapi} (libdnnl.so* / libsycl.so*): the pinned prebuilt engine runs on the runtime libraries, so no oneAPI compiler is installed here"
+      prebuilt_verdict
+      [ $USE_PREBUILT = 1 ] || die "the pinned prebuilt engine still does not fit this host after install-deps.sh --runtime: $ENGINE_REASON"
+    fi
+  else die "install the oneAPI 2026.2 runtime and libze1 as described above, then run again."; fi
 else
   if [ -n "$ICPX" ]; then warn "found a different oneAPI compiler: $ICPX. B-Line needs 2026.2."; else info "oneAPI 2026.2 (Intel's compiler and oneDNN) was not found."; fi
   info "How to get it (Intel's official apt repository, needs root):"
