@@ -254,7 +254,14 @@ try:
 
     b8 = backend("ui8")
     rp8, _ = router([b8[0]], errfile=os.path.join(work, "router8.err"))
-    # 1 the shell: no key, 200, text/html, the security headers, and never the key itself
+    # 1 the shell: no key, 200, text/html, the security headers, and never the key itself; GET / -> 302 /ui
+    st0, hd0, body0 = ui_get(rp8, "/")
+    check("GET / without a key: 302 redirect to /ui with UI security headers",
+          st0 == 302 and hd0.get("Location") == "/ui" and body0 == b"" and all(hd0.get(k) == v for k, v in SEC.items()),
+          (st0, hd0.get("Location"), len(body0)))
+    st0h, hd0h, body0h = ui_get(rp8, "/", method="HEAD")
+    check("HEAD / without a key: 302 redirect to /ui, empty body",
+          st0h == 302 and hd0h.get("Location") == "/ui" and body0h == b"", (st0h, hd0h.get("Location")))
     st, hd, body = ui_get(rp8, "/ui")
     check("GET /ui without a key: 200 text/html", st == 200 and hd.get("Content-Type") == "text/html; charset=utf-8", (st, hd.get("Content-Type")))
     check("GET /ui carries the section 2.4 security headers", all(hd.get(k) == v for k, v in SEC.items()), {k: hd.get(k) for k in SEC})
@@ -289,13 +296,14 @@ try:
           KEY not in log8 and "Bearer" not in log8 and "Authorization" not in log8,
           {"key_in_log": KEY in log8, "bearer_in_log": "Bearer" in log8, "lines": len(log8.splitlines())})
     check("router log shows the /ui routes were served",
-          all(s in log8 for s in ("/ui 200", "/ui/api/status 401", "/ui/api/status 200")),
-          {s: s in log8 for s in ("/ui 200", "/ui/api/status 401", "/ui/api/status 200")})
+          all(s in log8 for s in ("/ 302", "/ui 200", "/ui/api/status 401", "/ui/api/status 200")),
+          {s: s in log8 for s in ("/ 302", "/ui 200", "/ui/api/status 401", "/ui/api/status 200")})
     # 4 --no-ui turns both routes off (they fall through to the router's 404)
     rp8b, _ = router([b8[0]], ["--no-ui"], errfile=os.path.join(work, "router8b.err"))
+    st0b, _, _ = ui_get(rp8b, "/")
     st, _, _ = ui_get(rp8b, "/ui")
     st2, _, _ = ui_get(rp8b, "/ui/api/status", key=KEY)
-    check("--no-ui: /ui and /ui/api/status are gone (404)", st == 404 and st2 == 404, (st, st2))
+    check("--no-ui: /, /ui and /ui/api/status are gone (404)", st0b == 404 and st == 404 and st2 == 404, (st0b, st, st2))
     # 5 a missing shell degrades to 404; the status route does not read the shell, so it still works
     rp8c, _ = router([b8[0]], ["--ui-path", os.path.join(work, "no-such-index.html")], errfile=os.path.join(work, "router8c.err"))
     st, _, body = ui_get(rp8c, "/ui")

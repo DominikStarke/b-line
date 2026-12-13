@@ -12,6 +12,7 @@
 #   scripts/bline-ctl.sh restore-clocks   only that last part, without stopping anything
 #   scripts/bline-ctl.sh restart
 #   scripts/bline-ctl.sh status           what runs, and whether each answers /health
+#   scripts/bline-ctl.sh ui               print the web dashboard URL and key file path (never prints the key)
 #   scripts/bline-ctl.sh logs [NAME]      follow a log (NAME: copy1, copy2, ..., router, ui, supervisor; default all)
 #   scripts/bline-ctl.sh models ARGS...   the model picker: models list | models info ID | models install ID;
 #                                         works even before install.sh has written a layout
@@ -73,8 +74,11 @@ done < <(cat "$LAYOUT" 2>/dev/null)
 # no layout (models, update, check-settings, reset-settings, stop): the repo is the one this script lives in (BASH_SOURCE, symlink-resolved)
 [ -n "$REPO" ] || REPO=$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")
 if [ "$cmd" = models ]; then shift; exec python3 -I "$REPO/scripts/bline-models.py" "$@"; fi
-# behind a router the copies listen on 127.0.0.1 only; a single copy listens on the host you chose
-if [ -z "$COPY_HOST" ]; then if [ -n "$ROUTER_PORT" ]; then COPY_HOST=127.0.0.1; else COPY_HOST=$HOST_L; fi; fi
+# behind a router or single-port UI front door the copies listen on 127.0.0.1 only; a bare single copy listens on the host you chose
+if [ -z "$COPY_HOST" ]; then
+  if [ -n "$ROUTER_PORT" ] || { [ -n "$UI_PORT" ] && [ "$UI_PORT" = "$PORT_L" ]; }; then COPY_HOST=127.0.0.1
+  else COPY_HOST=$HOST_L; fi
+fi
 reach() { case $1 in 0.0.0.0|localhost|"") echo 127.0.0.1 ;; *) echo "$1" ;; esac; }
 # The card clocks install.sh raised (optional step, needs root) are NOT put back by a plain stop: restart and the systemd
 # unit stop and start again, and a restart must not slow the card down. They are put back by `stop --restore-clocks`,
@@ -206,12 +210,22 @@ start_router() {
   log "started router (port $ROUTER_PORT)"
 }
 
-start_ui() {  # the dashboard of a single copy (no router): scripts/bline-ui.py, loopback only, one key entry per tab
+# Single-copy dashboard (scripts/bline-ui.py).
+# When ui_port == port (single-port default), it listens on host:ui_port and fronts copy1 for both /v1 and /ui.
+# When ui_port != port (explicit --ui-port or an older layout), it listens on 127.0.0.1:ui_port beside copy1.
+start_ui() {
+  local c1_port=$PORT_L ui_listen="127.0.0.1:$UI_PORT" ui_api="http://$(reach "$HOST_L"):$PORT_L/v1" uargs=()
+  if [ "${#COPIES[@]}" -gt 0 ]; then read -r _ _ c1_port _ <<<"${COPIES[0]}"; fi
+  if [ "$UI_PORT" = "$PORT_L" ]; then
+    ui_listen="$HOST_L:$UI_PORT"
+    ui_api="http://$(reach "$HOST_L"):$UI_PORT/v1"
+  fi
+  [ -z "$SLOTS_L" ] || uargs+=(--max-inflight "$SLOTS_L")
   ( cd "$REPO"
     export BLINE_TAG="$BLINE_HOME:ui"
-    setsid python3 -I "$REPO/scripts/bline-ui.py" --listen "127.0.0.1:$UI_PORT" \
-      --backend "http://$(reach "$COPY_HOST"):$PORT_L" --key-file "$KEYFILE" \
-      --api-base "http://$(reach "$HOST_L"):$PORT_L/v1" >> "$LOGS/ui.log" 2>&1 < /dev/null &
+    setsid python3 -I "$REPO/scripts/bline-ui.py" --listen "$ui_listen" \
+      --backend "http://$(reach "$COPY_HOST"):$c1_port" --key-file "$KEYFILE" \
+      --api-base "$ui_api" "${uargs[@]}" >> "$LOGS/ui.log" 2>&1 < /dev/null &
     echo $! > "$RUN/ui.pid" )
   log "started ui (port $UI_PORT)"
 }
@@ -321,12 +335,34 @@ case $cmd in
       [ "$st" = healthy ] || rc=1
     fi
     if [ -n "$UI_PORT" ]; then
-      st=down; alive ui && st=process-up; health "$UI_PORT" 127.0.0.1 && st=healthy
-      printf '%-8s port %-5s %s   <- the web dashboard: http://127.0.0.1:%s/ui (loopback only)\n' ui "$UI_PORT" "$st" "$UI_PORT"
+      if [ "$UI_PORT" = "$PORT_L" ]; then
+        st=down; alive ui && st=process-up; health "$UI_PORT" "$(reach "$HOST_L")" && st=healthy
+        printf '%-8s port %-5s %s   <- the one to use (API + web dashboard: http://%s:%s/ui)\n' ui "$UI_PORT" "$st" "$(reach "$HOST_L")" "$UI_PORT"
+      else
+        st=down; alive ui && st=process-up; health "$UI_PORT" 127.0.0.1 && st=healthy
+        printf '%-8s port %-5s %s   <- the web dashboard: http://127.0.0.1:%s/ui (loopback only)\n' ui "$UI_PORT" "$st" "$UI_PORT"
+      fi
       [ "$st" = healthy ] || rc=1
     fi
     settings_check
     exit $rc
+    ;;
+  ui)
+    if [ -n "$ROUTER_PORT" ]; then
+      if [ "$NO_UI_L" = 1 ]; then echo "bline-ctl: web UI is disabled (no_ui=1 in $LAYOUT)" >&2; exit 1; fi
+      echo "http://$(reach "$HOST_L"):$ROUTER_PORT/ui"
+      echo "key file: $KEYFILE"
+    elif [ -n "$UI_PORT" ]; then
+      if [ "$UI_PORT" = "$PORT_L" ]; then
+        echo "http://$(reach "$HOST_L"):$UI_PORT/ui"
+      else
+        echo "http://127.0.0.1:$UI_PORT/ui"
+      fi
+      echo "key file: $KEYFILE"
+    else
+      echo "bline-ctl: web UI is disabled (no ui_port in $LAYOUT)" >&2
+      exit 1
+    fi
     ;;
   logs)
     if [ -n "${2:-}" ]; then
@@ -358,5 +394,5 @@ EOF
     [ -f "$REPO/scripts/bline-update.py" ] || { echo "bline-ctl: $REPO/scripts/bline-update.py is missing (an older checkout?); run scripts/install.sh again" >&2; exit 1; }
     exec python3 -I "$REPO/scripts/bline-update.py" "$cmd" --bline-home "$BLINE_HOME" --repo "$REPO" "${@:2}"
     ;;
-  *) echo "usage: bline-ctl.sh start|stop [--restore-clocks]|restore-clocks|restart|status|logs [NAME]|unit|update|check-settings|reset-settings" >&2; exit 2 ;;
+  *) echo "usage: bline-ctl.sh start|stop [--restore-clocks]|restore-clocks|restart|status|ui|logs [NAME]|models ...|unit|update|check-settings|reset-settings" >&2; exit 2 ;;
 esac

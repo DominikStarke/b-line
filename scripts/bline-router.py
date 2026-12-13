@@ -25,6 +25,7 @@
 #
 # GET /health on the router: 200 when at least one copy is healthy, else 503 (no key needed).
 # GET /router/status (key needed): the copies' state as JSON.
+# GET / (no key, when UI is enabled): 302 redirect to /ui (with the UI security headers).
 # GET /ui and /ui/ (no key): the dashboard shell from --ui-path, with the UI security headers.
 # GET /ui/api/status (key needed): the section 2.4 status JSON, built by bline_ui_lib.py.
 # GET /ui/api/models (key needed): the model picker's hardware + fit JSON (bline_ui_lib.build_models_payload).
@@ -382,6 +383,11 @@ def make_handler(pool, key, args, tracker=None):
                 return self._log(200 if up else 503, None, t0)
             if self.command == "OPTIONS" and not path.startswith("/v1/"):
                 return self._send(204, raw=b"", extra={"Allow": "GET, POST, HEAD, OPTIONS"})
+            if path == "/" and ui_on and self.command in ("GET", "HEAD"):
+                hdrs = dict(UI.UI_SECURITY_HEADERS)
+                hdrs["Location"] = "/ui"
+                self._send(302, raw=b"", ctype="text/plain; charset=utf-8", extra=hdrs)
+                return self._log(302, None, t0)
             if path in ("/ui", "/ui/", "/ui/api/status", "/ui/api/models") and ui_on and self.command in ("GET", "HEAD"):
                 if path == "/ui/api/status" or path == "/ui/api/models":
                     if not self._authorized():   # both JSON payloads stay behind the key (status names the

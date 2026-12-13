@@ -470,8 +470,12 @@ def rollback(snap, bline_home, health_timeout=60, restart=None):
             host = lay.get("copy_host") or lay.get("host") or "127.0.0.1"
             host = "127.0.0.1" if host in ("0.0.0.0", "localhost", "") else host
             targets = [(host, c[2]) for c in lay["copies"]]
+            front_h = lay.get("host", "127.0.0.1")
+            front_h = "127.0.0.1" if front_h in ("0.0.0.0", "localhost", "") else front_h
             if lay.get("router_port"):
-                targets.append((lay.get("host", "127.0.0.1"), lay["router_port"]))
+                targets.append((front_h, lay["router_port"]))
+            elif lay.get("ui_port") and lay.get("ui_port") == lay.get("port"):
+                targets.append((front_h, lay["ui_port"]))
             deadline = time.time() + health_timeout
             up = False
             while time.time() < deadline:
@@ -588,8 +592,10 @@ def run_smoke_test(lay, bline_home, timeout_s=None):
     copy_host = lay.get("copy_host") or front
     copy_host = "127.0.0.1" if copy_host in ("0.0.0.0", "localhost", "") else copy_host
     router = lay.get("router_port")
-    base = "http://%s:%s" % (front if router else copy_host, router or copies[0][2])
-    targets = [(copy_host, c[2]) for c in copies] + ([(front, router)] if router else [])
+    ui_front = lay.get("ui_port") if (not router and lay.get("ui_port") and lay.get("ui_port") == lay.get("port")) else None
+    front_port = router or ui_front
+    base = "http://%s:%s" % (front if front_port else copy_host, front_port or copies[0][2])
+    targets = [(copy_host, c[2]) for c in copies] + ([(front, front_port)] if front_port else [])
     pending, deadline = list(targets), time.time() + timeout_s
     while pending and time.time() < deadline:
         pending = [t for t in pending if not _health_ok(t[0], t[1])]

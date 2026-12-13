@@ -100,7 +100,7 @@ Q38_PLE_RESIDENT_MIN_GIB=96   # auto-enable XEN_PLE_RESIDENT=1 in host-staged mo
 # ---- flags ----------------------------------------------------------------------------------------------------------
 MODEL_KIND=qwen4 MODEL_SET=0 BITS_SET=0
 SMALL_OK=0 DRY=0 YES=0 SUDO_OK=0 FORCE=0 UNINSTALL=0 PURGE=0 SHARE=0 NOSERVE=0 USE_PREBAKED=0 NO_UI=0
-CARDS_WANT= PCI_SEL= COPIES_OF=2 COPIES_OF_SET=0 MODEL_DIRS=() MODELS_ROOT= PORT=8000 HOST=127.0.0.1 UI_PORT=
+CARDS_WANT= PCI_SEL= COPIES_OF=2 COPIES_OF_SET=0 MODEL_DIRS=() MODELS_ROOT= PORT=8000 HOST=127.0.0.1 UI_PORT= UI_ON=0 UI_FRONT=0
 P2P_REQ=auto P2P_EFF=peer UNSAFE_CROSS_RC=0 SLOTS_SET= NO_DRAFTER=0 PLE_RESIDENT_EFF=
 SRC_DIR=$HOME/models-src MODEL_OUT=$HOME/models/qwen4-35b-a3b-w4
 Q38_DRAFT_OUT=$HOME/models/qwen38-flash-next-dflash2
@@ -128,11 +128,11 @@ Flags:
                         than once for files in several places. Files found this way are only read, never changed or deleted.
   --models-dir PATH     where downloads go (qwen4: PATH/src and PATH/qwen4-35b-a3b-w4|-w8; qwen38: PATH/qwen38-w4a16-intel
                         and PATH/qwen38-flash-next-dflash2)
-  --port N              the one port you use (default 8000); with several copies the copies take N+1, N+2, ...
+  --port N              the one port you use (default 8000) for both the OpenAI API (/v1) and web dashboard (/ui; / redirects to /ui);
+                        internal copies listen on 127.0.0.1 at N+1, N+2, ... (with one copy and --no-ui, copy1 takes --port directly)
   --host ADDR           IPv4 address to listen on (default 127.0.0.1; 0.0.0.0 opens it to the network; the key is required)
-  --ui-port N           the web dashboard's port when there is ONE copy (default: your --port + 1). It listens on 127.0.0.1
-                        only; enter the key from the key file once and the tab keeps it. With several copies the router
-                        serves the dashboard itself, on --port: http://<host>:<port>/ui
+  --ui-port N           optional separate loopback port for the web dashboard when there is ONE copy (default: same as --port,
+                        single-port API + /ui). With several copies the router serves the dashboard on --port: http://<host>:<port>/ui
   --no-ui               start no web dashboard (with several copies the router then runs without its own /ui too)
   --share-host          other programs (another xenithium-server, vLLM, ...) use OTHER cards of this machine: run beside
                         them on B-Line's own cards. Without it the installer stops when it sees them. Off by default.
@@ -532,7 +532,21 @@ compute_layout() {  # from MODEL_KIND, USE_CARDS, COPIES_OF, PORT, and the RAM l
     elif [ -n "${MAX_COPIES:-}" ] && [ "${#lists[@]}" -gt "$MAX_COPIES" ]; then lists=("${lists[@]:0:$MAX_COPIES}"); fi
   fi
   LAY_NAME=() LAY_CARDS=() LAY_PORT=() ROUTER_PORT=
-  if [ "${#lists[@]}" = 1 ]; then LAY_NAME=(copy1); LAY_CARDS=("${lists[0]}"); LAY_PORT=("$PORT")
+  UI_ON=0 UI_FRONT=0
+  if [ "${#lists[@]}" = 1 ]; then
+    LAY_NAME=(copy1); LAY_CARDS=("${lists[0]}")
+    if [ "$NO_UI" = 0 ] && { [ -z "$UI_PORT" ] || [ "$UI_PORT" = "$PORT" ]; }; then
+      LAY_PORT=("$((PORT+1))")
+      UI_PORT=$PORT
+      UI_ON=1
+      UI_FRONT=1
+    elif [ "$NO_UI" = 0 ]; then
+      LAY_PORT=("$PORT")
+      UI_ON=1
+    else
+      LAY_PORT=("$PORT")
+      UI_PORT=
+    fi
   else
     ROUTER_PORT=$PORT i=0
     for c in "${lists[@]}"; do i=$((i+1)); LAY_NAME+=("copy$i"); LAY_CARDS+=("$c"); LAY_PORT+=("$((PORT+i))"); done
@@ -550,6 +564,7 @@ layout_summary() {
     info "${LAY_NAME[$i]}: card(s) $(ze_list "${LAY_CARDS[$i]}")  port ${LAY_PORT[$i]}  log $BLINE_HOME/logs/${LAY_NAME[$i]}.log  KV spill $BLINE_HOME/spill/${LAY_NAME[$i]}"
   done
   [ -z "$ROUTER_PORT" ] || info "router: port $ROUTER_PORT (the one you use) -> least-busy copy, same conversation to the same copy"
+  [ "$UI_FRONT" != 1 ] || info "web ui + api: port $UI_PORT (the one you use) -> /v1 and /ui on one port (/ redirects to /ui)"
   if [ "$MODEL_KIND" = qwen38 ]; then
     if [ $t4 -gt 0 ]; then
       if [ "$P2P_EFF" = peer ]; then
@@ -1219,25 +1234,28 @@ fi
 say "  plan: $USE_CARDS card(s) -> $NCOP cop$([ "$NCOP" = 1 ] && echo y || echo ies)$([ "$NCOP" -gt 1 ] && echo ", plus one router")$([ "$MODEL_KIND" = qwen38 ] && echo " (Qwen3.8-Flash-Next, TP$COPIES_OF, $SLOTS slots, XEN_P2P_MODE=$P2P_EFF)")"
 layout_summary
 [ "$MODEL_KIND" = qwen38 ] || [ "$BITS" = 8 ] || [ "$COPIES_OF" = 1 ] || [ "$USE_CARDS" -lt 3 ] || info "one-card copies instead (--copies-of 1) give more users in total but each user is slower"
-# the web UI (scripts/bline-ui.py): only a single copy gets one of its own; with several copies the router serves /ui on --port
-UI_ON=0
-if [ $NO_UI = 1 ]; then UI_PORT=
-elif [ "$NCOP" = 1 ]; then
-  [ -n "$UI_PORT" ] || UI_PORT=$((PORT+1))
-  [ "$UI_PORT" != "$PORT" ] || die "install.sh: --ui-port must not be the copy's own port ($PORT): pick another, or skip the dashboard with --no-ui."
-  UI_ON=1
-fi
-if [ "$NCOP" = 1 ]; then port_list=$PORT; else port_list=$PORT..$((PORT+NCOP)); fi
-if [ "$UI_ON" = 1 ]; then port_list="$port_list, $UI_PORT (web UI)"; fi
+# Single-copy default: bline-ui.py takes --port for both /v1 and /ui while copy1 listens internally on --port+1.
+# With --no-ui (or an explicit different --ui-port) copy1 keeps --port itself. With several copies the router serves /ui on --port.
+if [ "$NO_UI" = 1 ]; then UI_PORT=; UI_ON=0; UI_FRONT=0; fi
 if [ "$NCOP" != 1 ] && [ -n "$UI_PORT" ]; then warn "--ui-port is only used with a single copy: with a router the dashboard is served on --port ($PORT) itself"; UI_PORT=; fi
+if [ "$UI_FRONT" = 1 ]; then
+  port_list="$PORT (API + web UI), ${LAY_PORT[0]} (copy1)"
+elif [ "$NCOP" = 1 ]; then
+  port_list=$PORT
+  if [ "$UI_ON" = 1 ]; then port_list="$port_list, $UI_PORT (web UI)"; fi
+else
+  port_list=$PORT..$((PORT+NCOP))
+fi
 pbusy=
 if ! sup_running; then
-  p=$PORT; last=$((PORT+ (NCOP>1 ? NCOP : 0)))
-  while [ "$p" -le "$last" ]; do
-    if port_busy "$p"; then [ $NOSERVE = 1 ] && pbusy="$pbusy $p" || die "port $p is already in use. Pick another with --port."; fi
-    p=$((p+1))
+  check_ports=("$PORT")
+  for lp in "${LAY_PORT[@]}"; do
+    if [ "$lp" != "$PORT" ]; then check_ports+=("$lp"); fi
   done
-  if [ "$UI_ON" = 1 ] && port_busy "$UI_PORT"; then
+  for p in "${check_ports[@]}"; do
+    if port_busy "$p"; then [ $NOSERVE = 1 ] && pbusy="$pbusy $p" || die "port $p is already in use. Pick another with --port."; fi
+  done
+  if [ "$UI_ON" = 1 ] && [ "$UI_PORT" != "$PORT" ] && port_busy "$UI_PORT"; then
     [ $NOSERVE = 1 ] && pbusy="$pbusy $UI_PORT (ui)" || die "port $UI_PORT (the web UI) is already in use. Pick another with --ui-port, or skip the dashboard with --no-ui."
   fi
 fi
@@ -1724,14 +1742,17 @@ elif info "  ${#LOW[@]} of ${#CLK[@]} clock folder(s) of the cards in use run be
   fi
 else info "  not applied (you can do it later by hand: docs/qwen38.md or docs/b70-cookbook.md step 6b)."; fi
 
+reach() { case $1 in 0.0.0.0|localhost|"") echo 127.0.0.1 ;; *) echo "$1" ;; esac; }
+FRONT=$(reach "$HOST")
 if [ $NOSERVE = 1 ]; then
   say ""
   say "${B}Stopped before serving (--no-serve)$([ $DRY = 1 ] && echo ', dry run'):${Z} steps 1-5 are done$([ $DRY = 1 ] && echo ' (in a real run)'); nothing was started."
   say "  next       the same command without --no-serve: finished steps are skipped, it starts the copies (step 6) and"
   say "             the router and smoke test (step 7). The cards and ports must be free then."
   say "  layout     $NCOP cop$([ "$NCOP" = 1 ] && echo y || echo ies) on card(s) $(IFS=,; echo "${CARD_ADDR[*]:0:$USE_CARDS}"), port(s) $port_list"
-  if [ "$UI_ON" = 1 ]; then say "  web ui     http://127.0.0.1:$UI_PORT/ui when it runs (scripts/bline-ui.py; --no-ui skips it)"
-  elif [ "$NCOP" != 1 ] && [ $NO_UI = 0 ]; then say "  web ui     http://127.0.0.1:$ROUTER_PORT/ui when it runs (the router serves it; --no-ui skips it)"
+  if [ "$UI_FRONT" = 1 ]; then say "  web ui     http://$FRONT:$UI_PORT/ui when it runs (single-port with /v1; / redirects to /ui; --no-ui skips it)"
+  elif [ "$UI_ON" = 1 ]; then say "  web ui     http://127.0.0.1:$UI_PORT/ui when it runs (scripts/bline-ui.py; --no-ui skips it)"
+  elif [ "$NCOP" != 1 ] && [ $NO_UI = 0 ]; then say "  web ui     http://$FRONT:$ROUTER_PORT/ui when it runs (the router serves it; --no-ui skips it)"
   fi
   exit 0
 fi
@@ -1760,11 +1781,9 @@ fi
 [ "$SPILL" = 0 ] && SPILL=off
 if [ "$SPILL" = off ]; then info "KV spill: off (BLINE_SPILL_GIB=off, or less than 4 GiB per copy free at $BLINE_HOME)"
 else info "KV spill: at most $SPILL GiB per copy under $BLINE_HOME/spill (BLINE_SPILL_GIB=N or off changes it)"; fi
-# the copies listen on 127.0.0.1 behind a router; a single copy listens on your --host itself (0.0.0.0 included: before
-# rc8 a single copy was given the health-check address, so --host 0.0.0.0 left it on 127.0.0.1). Health checks go to
-# reach(): 0.0.0.0 and localhost are checked at 127.0.0.1.
-reach() { case $1 in 0.0.0.0|localhost|"") echo 127.0.0.1 ;; *) echo "$1" ;; esac; }
-FRONT=$(reach "$HOST"); if [ -n "$ROUTER_PORT" ]; then COPYH=127.0.0.1; else COPYH=$HOST; fi
+# Behind a router or single-port UI front door the copies listen on 127.0.0.1; a bare single copy listens on --host itself.
+FRONT=$(reach "$HOST")
+if [ -n "$ROUTER_PORT" ] || [ "$UI_FRONT" = 1 ]; then COPYH=127.0.0.1; else COPYH=$HOST; fi
 # Level Zero numbers (what CARD / CARDS and ZE_AFFINITY_MASK mean) for the PCI cards of the layout. They differ from the
 # PCI positions when another Intel GPU (for example the CPU's) is seen by Level Zero too.
 probe_run() {  # probe_run [MASK] : xenithium-probe devices, on the cards of MASK only (Level Zero numbers) or on all
@@ -1905,7 +1924,11 @@ if [ $DRY = 1 ]; then
   if [ $SHARE = 1 ]; then info "(--share-host: every copy gets XEN_OTHER_SERVER_OK=1 and is not started while another program has its cards open)"
   elif [ "$NCOP" != 1 ]; then info "(each copy gets XEN_OTHER_SERVER_OK=1: the copies run side by side on different cards)"; fi
   [ -z "$ROUTER_PORT" ] || info "router: python3 -I scripts/bline-router.py --listen $HOST:$ROUTER_PORT --key-file KEY$([ "$MODEL_KIND" = qwen38 ] && echo " --max-inflight $SLOTS") $(for p in "${LAY_PORT[@]}"; do printf -- '--backend http://127.0.0.1:%s ' "$p"; done)"
-  [ -z "$UI_PORT" ] || info "web ui: python3 -I scripts/bline-ui.py --listen 127.0.0.1:$UI_PORT --backend http://$(reach "$COPYH"):$PORT --key-file KEY --api-base http://$(reach "$HOST"):$PORT/v1"
+  if [ "$UI_FRONT" = 1 ]; then
+    info "web ui: python3 -I scripts/bline-ui.py --listen $HOST:$UI_PORT --backend http://127.0.0.1:${LAY_PORT[0]} --key-file KEY --api-base http://$(reach "$HOST"):$UI_PORT/v1$([ "$MODEL_KIND" = qwen38 ] && echo " --max-inflight $SLOTS")"
+  elif [ -n "$UI_PORT" ]; then
+    info "web ui: python3 -I scripts/bline-ui.py --listen 127.0.0.1:$UI_PORT --backend http://$(reach "$COPYH"):${LAY_PORT[0]} --key-file KEY --api-base http://$(reach "$HOST"):$PORT/v1"
+  fi
 else
   # the serve scripts rewrite models/<id>.env at every start: keep your own copy of it once
   if [ -e "$envfile" ] && ! is_added file "$envfile" && ! is_added envbak "$envfile"; then
@@ -1955,13 +1978,23 @@ mark_done serve
 
 # ---- 7 router + smoke test ----------------------------------------------------------------------------------------
 step 7 "router and smoke test"
-BASE=http://$FRONT:${ROUTER_PORT:-${LAY_PORT[0]}}
-if [ -z "$ROUTER_PORT" ]; then skip "one copy: no router needed"
-elif [ $DRY = 1 ]; then plan "router on port $ROUTER_PORT: one key, least-busy copy, same conversation to the same copy, dead copy skipped"
+BASE=http://$FRONT:${ROUTER_PORT:-$PORT}
+if [ -n "$ROUTER_PORT" ]; then
+  if [ $DRY = 1 ]; then plan "router on port $ROUTER_PORT: one key, least-busy copy, same conversation to the same copy, dead copy skipped"
+  else
+    for _ in $(seq 1 30); do curl -fsS -m 3 -o /dev/null "$BASE/health" 2>/dev/null && break; sleep 1; done
+    curl -fsS -m 3 -o /dev/null "$BASE/health" 2>/dev/null || { tail -n 15 "$BLINE_HOME/logs/router.log" >&2 || true; die "the router does not answer on port $ROUTER_PORT (log: $BLINE_HOME/logs/router.log)."; }
+    ok "router is up (port $ROUTER_PORT)"
+  fi
+elif [ "$UI_FRONT" = 1 ]; then
+  if [ $DRY = 1 ]; then plan "single-port web UI + API proxy on port $UI_PORT (/v1 and /ui on one port, / redirects to /ui)"
+  else
+    for _ in $(seq 1 30); do curl -fsS -m 3 -o /dev/null "$BASE/health" 2>/dev/null && break; sleep 1; done
+    curl -fsS -m 3 -o /dev/null "$BASE/health" 2>/dev/null || { tail -n 15 "$BLINE_HOME/logs/ui.log" >&2 || true; die "the web UI proxy does not answer on port $UI_PORT (log: $BLINE_HOME/logs/ui.log)."; }
+    ok "web UI + API proxy is up (port $UI_PORT; single-port)"
+  fi
 else
-  for _ in $(seq 1 30); do curl -fsS -m 3 -o /dev/null "$BASE/health" 2>/dev/null && break; sleep 1; done
-  curl -fsS -m 3 -o /dev/null "$BASE/health" 2>/dev/null || { tail -n 15 "$BLINE_HOME/logs/router.log" >&2 || true; die "the router does not answer on port $ROUTER_PORT (log: $BLINE_HOME/logs/router.log)."; }
-  ok "router is up (port $ROUTER_PORT)"
+  skip "one copy: no router needed"
 fi
 if [ $DRY = 1 ]; then plan "ask one question: POST $BASE/v1/chat/completions with the key from $KEYFILE (read from a file, not printed)"
 # A smoke-test failure here stops the install with a plain message (the servers stay as serve left
@@ -1998,8 +2031,9 @@ say ""
 say "${B}$([ $DRY = 1 ] && echo "Dry run finished: nothing was changed. This is what the real run would end with." || echo Done.)${Z}"
 say "  URL        $BASE/v1   (model name: $SERVED_NAME; OpenAI API)"
 say "  API key    in the file $KEYFILE   (send it as: Authorization: Bearer <the file's content>)"
-if [ "$UI_ON" = 1 ]; then say "  Web UI  http://127.0.0.1:$UI_PORT/ui (enter the key from $KEYFILE once; kept in this tab only)"
-elif [ "$NCOP" != 1 ] && [ $NO_UI = 0 ]; then say "  Web UI  http://127.0.0.1:$ROUTER_PORT/ui (enter the key from $KEYFILE once; kept in this tab only)"
+if [ "$UI_FRONT" = 1 ]; then say "  Web UI  http://$FRONT:$UI_PORT/ui (or http://$FRONT:$UI_PORT/ ; enter the key from $KEYFILE once; kept in this tab only)"
+elif [ "$UI_ON" = 1 ]; then say "  Web UI  http://127.0.0.1:$UI_PORT/ui (or http://127.0.0.1:$UI_PORT/ ; enter the key from $KEYFILE once; kept in this tab only)"
+elif [ "$NCOP" != 1 ] && [ $NO_UI = 0 ]; then say "  Web UI  http://$FRONT:$ROUTER_PORT/ui (or http://$FRONT:$ROUTER_PORT/ ; enter the key from $KEYFILE once; kept in this tab only)"
 fi
 say "  stop       $CTL stop"
 say "  start      $CTL start"
