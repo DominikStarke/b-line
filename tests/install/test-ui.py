@@ -1030,6 +1030,8 @@ def sec_auditor(work):
     check(S, "Benchmark tab: the page can only POST start or stop (no suite, url or flag from the browser)",
           "action: action" in html and re.search(r"benchAction\(\"start\"\)", html) is not None
           and re.search(r"benchAction\(\"stop\"\)", html) is not None and "--suite" not in html)
+    check(S, "Setup tab: points to Connect your tools (docs/connect.md) with key-file guidance and no external URLs",
+          'id="setup-connect-note"' in html and "docs/connect.md" in html and "Connect your tools" in html)
 
 
 FAKE_BENCH = r"""#!/usr/bin/env python3
