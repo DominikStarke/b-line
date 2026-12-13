@@ -74,6 +74,12 @@ non-finite test vectors (vLLM, https://github.com/vllm-project/vllm). The DFlash
 capture for Qwen4 (SGLang, https://github.com/sgl-project/sglang). Numerics are checked against Hugging Face
 transformers (https://github.com/huggingface/transformers) with tools/qwen4_ref/qwen4_ref.py.
 
+Strata / Niko1221 (UX design ideas; no source code included).
+Ideas for B-Line's web chat core (atomic per-chat persistence with revision-conflict backups), SHA-256 auth-gated media
+cache, and opt-in agent and skills UX (pre-execute approval gate, loop guards, polite-search pacing, "Used skill"
+badges, secret scrubbing) were adapted from Strata (https://github.com/Niko1221/Strata, MIT licensed, by Niko1221).
+No source code from Strata is copied or distributed in this repository.
+
 Qwen3.8-Flash-Next. The model is Qwen's. The public W4A16 checkpoint the installer downloads is Intel's
 (Intel/Qwen3.8-Flash-Next-W4A16-AutoRound, Intel AutoRound), under the Qwen community licence (qwen-community-1.0) of the original
 model. Speculative decoding for it uses the DFlash 2 drafter by Inco AI (incoai/Qwen3.8-Flash-Next-DFlash2, Apache-2.0). Neither is

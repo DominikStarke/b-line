@@ -2,8 +2,8 @@
 
 <sub>B-Line, built on Niluthon's Xenithium. Added by nxtlvltech (not upstream; see NOTICE, CHANGES.md).</sub>
 
-B-Line runs on Windows 11 through WSL2 (Windows' Linux VM) with Docker. This page is built on **a Reddit r/IntelArc
-user's WSL2 report**: Windows 11 + WSL2, Docker, Ubuntu 24.04, an Arc Pro B60 24 GB, Level Zero through `/dev/dxg`, no
+B-Line runs on Windows 11 through WSL2 (Windows' Linux VM) with Docker. This page is built on [**a Reddit r/IntelArc
+user's WSL2 report**](https://www.reddit.com/r/IntelArc/comments/1ygd7sl/comment/19tunbdefk536/): Windows 11 + WSL2, Docker, Ubuntu 24.04, an Arc Pro B60 24 GB, Level Zero through `/dev/dxg`, no
 xe driver, up to 299 tok/s on code. We have no Arc card on Windows ourselves: everything below the report's own numbers
 is **not tested by us on Windows yet**. Tell us what you see (an issue with the server's first 60 lines and
 `xenithium-bench run --suite quick` is ideal).

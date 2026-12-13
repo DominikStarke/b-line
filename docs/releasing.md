@@ -36,8 +36,9 @@ scripts/b70/build-release.sh --tag v0.2.0-bline.1 --variant b60 --pci-ids e211  
   `--pci-ids` as `target.pci_ids` (lower case, de-duplicated, `0x` allowed), which is what `check-compat` judges a host
   against;
 - records `BLINE_GIT_DESCRIBE` in place of `git describe` when you set it, so a build that is not the published tag's
-  own marks itself (the shipped v1.0.0 pin came from a local PC test build and says
-  `v1.0.0-pc-local-test-not-published`); the dirty-tree check still runs.
+  own marks itself (for example, a local test build can pass `BLINE_GIT_DESCRIBE=v1.0.0-pc-local-test-not-published`,
+  which `bline-engine-fetch.py` refuses; the shipped 1.0.0 pin stays `PLACEHOLDER` until real tarballs are published);
+  the dirty-tree check still runs.
 
 ## 2. Check on real hardware
 
