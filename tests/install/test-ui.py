@@ -1013,12 +1013,13 @@ def sec_auditor(work):
     check(S, "viewport meta present with width=device-width", m is not None and "width=device-width" in m.group(1), m)
     calls = re.findall(r"fetch\(\s*([A-Za-z_][\w.]*)", html)
     check(S, "every fetch() root is an END_* constant", len(calls) >= 4 and all(c.startswith("END_") for c in calls), calls)
-    check(S, "fetch roots are exactly the seven END_* constants",
-          set(calls) == {"END_MODELS", "END_CHAT", "END_STATUS", "END_HEALTH", "END_PICKER", "END_BENCH", "END_METRICS"},
+    check(S, "fetch roots are exactly the eight END_* constants",
+          set(calls) == {"END_MODELS", "END_CHAT", "END_STATUS", "END_HEALTH", "END_PICKER", "END_BENCH", "END_METRICS", "END_SKILLS"},
           sorted(set(calls)))
     for const, val in (("END_MODELS", '"/v1/models"'), ("END_CHAT", '"/v1/chat/completions"'),
                        ("END_STATUS", '"/ui/api/status"'), ("END_PICKER", '"/ui/api/models"'),
-                       ("END_HEALTH", '"/health"'), ("END_BENCH", '"/ui/api/bench"'), ("END_METRICS", '"/ui/api/metrics"')):
+                       ("END_HEALTH", '"/health"'), ("END_BENCH", '"/ui/api/bench"'), ("END_METRICS", '"/ui/api/metrics"'),
+                       ("END_SKILLS", '"/ui/api/skills"')):
         check(S, "constant %s is root-relative %s" % (const, val),
               ("var %s = %s;" % (const, val)) in html)
     check(S, "credit footer present", "B-Line, built on Niluthon's Xenithium" in html)
