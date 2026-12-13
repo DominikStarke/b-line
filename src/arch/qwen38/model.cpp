@@ -112,6 +112,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   const auto mc = model::ModelConfig::load(dir);
   const auto arch = model::open_arch(mc);
   cfg_ = Config::parse(mc);
+  cfg_.apply_moe_topk(opt.moe_topk, opt.moe_topk_norm);  // opt-in; unset = the checkpoint's top-k, nothing changes
   if (cfg_.wfmt == ExpertFormat::w8r1) {  // int8-row experts (W8A16): the forms their kernels have
     auto refuse = [](const std::string &what) {
       throw std::invalid_argument("qwen38 model: this checkpoint's experts are int8 rows (w8r1, W8A16): " + what);

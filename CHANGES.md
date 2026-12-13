@@ -18,6 +18,17 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
+## Unreleased (c587): opt-in test-time MoE top-k with per-token norm calibration (qwen38)
+
+Off by default; unset, the route and every output are as before. `XEN_MOE_TOPK` / `--moe-topk N` (1..16) runs the router
+with N routed experts per token instead of the checkpoint's, and `XEN_MOE_TOPK_NORM` / `--moe-topk-norm token_alpha`
+rescales the renormalised weights per token by `sum(p of the top-r) / sum(p of the top-k_train)` (Ebing and Glavas,
+arXiv 2612.13386, Eq. 4; reported on Qwen4-35B-A3B in sgl-project/sglang#57122). `k_train` comes from the checkpoint. Works in
+decode, prompt reading, the drafter verify steps and on one and two cards. See `docs/server-env.md`. Host tests:
+`moe-topk-host` (the routing math against a full-softmax double-precision Eq. 4 reference on random logits, the lane
+algorithm, default-path bit identity, bounds and refusals) and `moe-topk-env-host` (flags and environment). The GPU gate
+`test-moe` runs the route and prompt path at 4 / 12 / 16 experts with and without calibration. No card result yet.
+
 ## 1.0 candidate (rc11) (Dec 2026, Eastern, unreleased): no more pauses while the spill index is written, Windows 11 + WSL2 mode, a model table with measured speeds in the installer, Benchmark and Metrics tabs in the web page, a 24 GB card preset, the optional DBlaze-FT drafter
 
 rc11 gives the same answers as rc9 on the default path (the 17 to 32 slot opt-in is off unless set). With KV spill on, the spill index is written on its own thread, so a busy disk no

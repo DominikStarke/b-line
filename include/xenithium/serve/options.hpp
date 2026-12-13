@@ -128,6 +128,12 @@ struct Options {
   // 0 = a feature is the mean of the hyper-connection streams, 1 = the capture layer's attention input (its HC mix;
   // ModelOptions::dflash_feat_tap)
   int drafter_feat_tap = 0;
+  // qwen38 (opt-in, off by default): the routed experts per token at test time and how the weights are calibrated.
+  // moe_topk 0 = the checkpoint's num_experts_per_tok; 1..16 = that many. moe_topk_norm "" / "none" = the weights renormalised
+  // over the picks (stock); "token_alpha" = also scaled by sum(top-r p) / sum(top-k_train p) (Ebing and Glavas 2026, Eq. 4).
+  // (ModelOptions::moe_topk / moe_topk_norm; kernels/moe/moe_topk_norm.hpp)
+  int moe_topk = 0;
+  std::string moe_topk_norm;
   // qwen35 step rows:
   // step_rows: a step's rows in all, 8, 16, 32, 64 or 128 (64 / 128: qwen38 on four cards only; llama / flint run 8 at
   // any setting; 8 needs slots <= 8);

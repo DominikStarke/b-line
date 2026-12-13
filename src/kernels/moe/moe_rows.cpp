@@ -84,7 +84,7 @@ inline esimd::simd<float, 8 * kW> piece_dot8(esimd::simd<uint8_t, kPieceBytes<PK
 // gathers); the keys sit in two halves with their maxima, and only the lane holding a pick
 // rescans the half it came from (one 16-key pass per pick instead of two 32-key passes in every lane).
 template <int PER>
-inline void topk_row(const sycl::sub_group &sg, int r, int E, int K, const float *logits, int ld, int32_t *ids, float *topw, float *sgo) {
+inline void topk_row(const sycl::sub_group &sg, int r, int E, int K, int nk, const float *logits, int ld, int32_t *ids, float *topw, float *sgo) {
   namespace syex = sycl::ext::oneapi::experimental;
   constexpr int kHalfK = PER / 2;
   const int lane = static_cast<int>(sg.get_local_linear_id());
@@ -108,7 +108,8 @@ inline void topk_row(const sycl::sub_group &sg, int r, int E, int K, const float
   uint32_t lm = hm[0] > hm[1] ? hm[0] : hm[1];
   int my_e = 0;
   float my_v = 0.f, top = 0.f;
-  for (int j = 0; j < K; ++j) {
+  const int picks = moe_topk_picks(K, nk);  // nk (token_alpha: k_train) > 0 and above K: the picks beyond K feed alpha only
+  for (int j = 0; j < picks; ++j) {
     const uint32_t mx = sycl::reduce_over_group(sg, lm, sycl::maximum<uint32_t>());
     if (lm == mx) {  // the one lane holding the pick
 #pragma unroll
@@ -137,9 +138,15 @@ inline void topk_row(const sycl::sub_group &sg, int r, int E, int K, const float
   }
   const float ex = lane < K ? sycl::exp(my_v - top) : 0.f;
   const float z = sycl::reduce_over_group(sg, ex, sycl::plus<float>());
+  float wv = ex / z;
+  if (nk > 0) {  // token_alpha (opt-in): alpha = z / (the top-k_train sum); my_v holds lane j's pick for every lane < picks
+    const float exn = lane < nk ? sycl::exp(my_v - top) : 0.f;
+    const float zk = sycl::reduce_over_group(sg, exn, sycl::plus<float>());
+    wv = moe_topk_weight(ex, z, zk, nk);
+  }
   if (lane < K) {
     ids[static_cast<size_t>(r) * K + lane] = my_e;
-    topw[static_cast<size_t>(r) * K + lane] = ex / z;
+    topw[static_cast<size_t>(r) * K + lane] = wv;
   }
   if (lane == 0) {
     const float g = static_cast<float>(bf16(logits[static_cast<size_t>(r) * ld + E]));
@@ -157,11 +164,11 @@ inline void swiglu_item(const float *sgu, bf16 *sh, int SI, size_t id) {
 
 template <int PER>
 sycl::event topk(sycl::queue &q, const MoeShape &s, int m, const float *logits, int ld, const MoeRowsScratch &sc) {
-  const int E = s.experts, K = s.topk;
+  const int E = s.experts, K = s.topk, NK = s.norm_k;
   int32_t *ids = sc.ids;
   float *topw = sc.topw, *sgo = sc.sg;
   return q.parallel_for<MrTopk>(sycl::nd_range<1>(static_cast<size_t>(m) * kLanes, kLanes), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kLanes)]] {
-    topk_row<PER>(it.get_sub_group(), static_cast<int>(it.get_group(0)), E, K, logits, ld, ids, topw, sgo);
+    topk_row<PER>(it.get_sub_group(), static_cast<int>(it.get_group(0)), E, K, NK, logits, ld, ids, topw, sgo);
   });
 }
 
@@ -170,7 +177,7 @@ sycl::event topk(sycl::queue &q, const MoeShape &s, int m, const float *logits, 
 // per work-group (uniform per work-group).
 template <int PER>
 sycl::event topk_swiglu(sycl::queue &q, const MoeShape &s, int m, const float *logits, int ld, const MoeRowsScratch &sc) {
-  const int E = s.experts, K = s.topk, SI = s.shared_inter;
+  const int E = s.experts, K = s.topk, NK = s.norm_k, SI = s.shared_inter;
   int32_t *ids = sc.ids;
   float *topw = sc.topw, *sgo = sc.sg;
   const float *sgu = sc.sgu;
@@ -179,7 +186,7 @@ sycl::event topk_swiglu(sycl::queue &q, const MoeShape &s, int m, const float *l
   return q.parallel_for<MrTopkSwiglu>(sycl::nd_range<1>((static_cast<size_t>(m) + wsw) * kLanes, kLanes), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kLanes)]] {
     const int g = static_cast<int>(it.get_group(0));
     if (g < m) {
-      topk_row<PER>(it.get_sub_group(), g, E, K, logits, ld, ids, topw, sgo);
+      topk_row<PER>(it.get_sub_group(), g, E, K, NK, logits, ld, ids, topw, sgo);
       return;
     }
     const size_t id = static_cast<size_t>(g - m) * kLanes + it.get_local_id(0);
@@ -656,7 +663,7 @@ sycl::event moe_rows_wire_init(sycl::queue &q, const MoeShape &s, int rows_max, 
 MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc, const MoeRowsWire *wire,
                    int parity, bf16 *out, bool a8, bool fuse) {
   if (!s.tp) throw std::invalid_argument("moe_rows: expert TP layout only");
-  if (s.experts > kGroupItems || s.experts > 32 * kLanes || s.topk > kMoeMaxTopk || s.topk > kLanes) throw std::invalid_argument("moe_rows: experts / topk");
+  if (s.experts > kGroupItems || s.experts > 32 * kLanes || s.topk > kMoeMaxTopk || s.topk > kLanes || s.norm_k < 0 || s.norm_k > kLanes) throw std::invalid_argument("moe_rows: experts / topk");
   if (s.hidden % kCombineCols || s.inter_local() % kQuarter || s.shared_inter % kW) throw std::invalid_argument("moe_rows: shape");
   // W4A8 on the block list (160 or 320 columns per card): the block kernels with per-segment h scales; without it the
   // per-segment kernels with 64-wide h groups, which would cut a 160-column card
