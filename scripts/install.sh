@@ -1409,7 +1409,11 @@ elif [ $PREBUILT_ELIGIBLE = 1 ] && [ -z "$ICPX" ] && [ -z "$ONEAPI_RT" ]; then
   info "runtime only: no oneAPI compiler (icpx) and no build tools (git, cmake, ninja, g++) are installed here."
   info "The runtime-only packages, from Intel's apt repository (needs root): intel-oneapi-compiler-dpcpp-cpp-runtime-2026.2,"
   info "intel-oneapi-dnnl-2026.1 and libze1 (the Level Zero loader runtime, libze_loader.so.1)."
-  if confirm_sudo "run scripts/install-deps.sh --runtime: Intel's oneAPI runtime (no compiler) + Level Zero runtime"; then
+  info "scripts/install-deps.sh --runtime does more than those three packages: it adds Intel's oneAPI apt source and the"
+  info "kobuk-team intel-graphics PPA (Launchpad), and pins what it installs in /etc/apt/preferences.d/xenithium-deps.pref."
+  info "A newer GPU runtime already on this host is kept, never downgraded (only --allow-downgrade would replace it). Decline"
+  info "this step and add the three packages by hand if you would rather not have that PPA and those pins on this host."
+  if confirm_sudo "run scripts/install-deps.sh --runtime: Intel's oneAPI runtime (no compiler) + Level Zero runtime + the kobuk-team PPA and apt pins"; then
     act "install oneAPI runtime" sudo "$REPO/scripts/install-deps.sh" --runtime
     if [ $DRY = 0 ]; then
       ONEAPI_RT=$(oneapi_runtime_ver "${ONEAPI_ROOT:-/opt/intel/oneapi}")

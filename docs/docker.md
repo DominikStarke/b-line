@@ -41,8 +41,10 @@ published on `127.0.0.1` only (`XEN_UI_PORT` moves it, default 8001):
 scripts/docker.sh --profile ui up -d    # the server + the Web UI
 ```
 
-Before the first `--profile ui` run, make the state folder once (`mkdir -p ./.bline-home`): compose would otherwise
-create it as root and the `ui` container, which runs as your `XEN_UID`, could not write to it.
+`scripts/docker.sh` makes the state folder for you before it calls `docker compose`: `./.bline-home` is one of the
+folders the script pre-creates, owned by your user, so the `ui` container (which runs as your `XEN_UID`) can write to
+it. Only when you run plain `docker compose` directly, without `scripts/docker.sh`, make it once by hand
+(`mkdir -p ./.bline-home`): Docker would otherwise create it as root and the container could not write to it.
 
 Then open `http://127.0.0.1:8001/ui`. The service carries the same hardening as the server: `cap_drop: ALL`,
 `no-new-privileges:true`, your user (`XEN_UID`/`XEN_GID`), the API key read-only, no docker socket, no host process

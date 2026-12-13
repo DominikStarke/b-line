@@ -25,7 +25,7 @@ if [[ "$dev" == 1 ]]; then
   echo "docker.sh: compose.dev.yaml: DEVELOPMENT ONLY (docker socket, host pid + network, your whole home folder)" >&2
 fi
 # folders the containers write to: created here, so Docker does not create them owned by root
-mkdir -p .cache build/launch
+mkdir -p .cache build/launch .bline-home
 # the API key the containerised server requires (it listens on the container's own network); never printed
 if [[ "$dev" != 1 && -z "${XEN_API_KEY_FILE:-}" && ! -s api-key ]]; then
   (umask 077; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > api-key)

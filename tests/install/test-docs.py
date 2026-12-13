@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 nxtlvltech. B-Line, built on Niluthon's Xenithium; Apache-2.0 (see LICENSE, NOTICE).
-# Documentation, link, README structure, Connect-your-tools, and Setup-tab checks.
+# Documentation, link, README structure, Connect-your-tools, Setup-tab, changelog and installer-prompt checks.
 # Host only: stdlib only, no GPU, no network, nothing written.
 #   PYTHONDONTWRITEBYTECODE=1 python3 -I tests/install/test-docs.py
 import glob
@@ -241,6 +241,27 @@ check("docs/install.md step 4 no longer claims everything is fetched with the hf
 check("docs/install.md documents F2 (the shipped pin is the unpublished PLACEHOLDER pin, the installer says so and builds from source) and F3 (install-deps.sh --runtime on a fresh host)",
       "PLACEHOLDER" in install_doc and "no prebuilt engine published yet" in install_doc
       and "install-deps.sh --runtime" in install_doc)
+
+# 6. N8.5 / N8.6: the --runtime sudo prompt is honest about the PPA and the apt pins, CHANGES.md names the connect
+#    CLI and the /ui Setup coding-tool cards, and docs/install.md names no internal host.
+inst = read("scripts/install.sh")
+_r0 = inst.find("This host fits the pinned prebuilt engine")
+_r1 = inst.find("install the oneAPI 2026.2 runtime and libze1 as described above", _r0)
+runtime_prompt = inst[_r0:_r1 + 1] if _r0 >= 0 and _r1 > _r0 else ""
+check("scripts/install.sh --runtime sudo prompt names the kobuk-team intel-graphics PPA and the /etc/apt/preferences.d/xenithium-deps.pref pins (and keeps the three package names)",
+      bool(runtime_prompt) and "kobuk-team" in runtime_prompt and "xenithium-deps.pref" in runtime_prompt
+      and "intel-oneapi-compiler-dpcpp-cpp-runtime-2026.2" in runtime_prompt
+      and "intel-oneapi-dnnl-2026.1" in runtime_prompt and "libze1" in runtime_prompt
+      and "install-deps.sh --runtime" in runtime_prompt,
+      runtime_prompt[-600:] or "the --runtime prompt block was not found")
+connect_sec = section(changes, "### Documentation and Connect your tools")
+check("CHANGES.md 'Documentation and Connect your tools' names bline-ctl.sh connect and the /ui Setup coding-tool cards",
+      ("bline-ctl.sh connect" in connect_sec or "bline-connect.py" in connect_sec)
+      and all(t in connect_sec for t in ("Codex CLI", "OpenCode", "Continue", "Aider"))
+      and "/ui" in connect_sec, connect_sec)
+check("docs/install.md names no internal host ('octoserver', any case)",
+      "octoserver" not in install_doc.lower(),
+      [line for line in install_doc.splitlines() if "octoserver" in line.lower()])
 
 print("test-docs: %d checks, %d failed" % (PASS + FAIL, FAIL))
 sys.exit(1 if FAIL else 0)

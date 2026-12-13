@@ -252,7 +252,7 @@ address for the tarball; the sha256 still has to match the pin).
   sha256 list. Without a sizes list the command stops and says so. Git-LFS pointers found on the way are named and
   skipped. Placing is `--mode auto` (a hard link on the same disk: no extra space, but the two names are one file, so
   keep the original and never edit either; otherwise a verified copy), `copy` or `link`. The scanned folders are never
-  changed. On octoserver, finding the 63 files of the 4-bit model in two model folders took 35 seconds.
+  changed. On a test host, finding the 63 files of the 4-bit model in two model folders took 35 seconds.
 - Exit codes: 0 done, 1 failed, 2 bad arguments or no sizes list, 3 `import-local` found only part of the files.
 
 `install.sh` verifies the folder afterwards exactly as it does for the Hugging Face tool, so the downloader is not

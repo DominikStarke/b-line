@@ -27,7 +27,8 @@
 #   - scripts/docker.sh against the fake docker: pull, up -d server, --profile ui up -d, build/down/logs passthrough,
 #     XEN_COMPOSE_DEV=1 still uses compose.dev.yaml, the XEN_IMAGE override reaches docker's environment,
 #     XEN_COMPOSE_WSL=1 adds compose.wsl.yaml (0 keeps it out), and ./api-key is made once mode 600 and never
-#     printed to stdout, stderr or the docker call log;
+#     printed to stdout, stderr or the docker call log; ./.bline-home is pre-created by the script (your folder,
+#     not root's) before `docker compose` is called, and docs/docker.md says so;
 #   - environment note (not graded): what `docker info` and podman allow on this host without sudo.
 import os, re, shutil, stat, subprocess, sys
 
@@ -205,6 +206,10 @@ dm_f16 = read("docs/docker.md")
 check("docs/docker.md: the ui section names the host key path ./api-key and the ./.bline-home disk chat store",
       "--key-file-display ./api-key" in dm_f16 and "./.bline-home" in dm_f16
       and "--chat-storage disk" in dm_f16 and "mkdir -p ./.bline-home" in dm_f16, dm_f16[-1200:])
+_bh = dm_f16.find("mkdir -p ./.bline-home")
+check("docs/docker.md: says scripts/docker.sh pre-creates ./.bline-home for your user, and the manual mkdir -p is only for plain `docker compose`",
+      _bh >= 0 and "scripts/docker.sh" in dm_f16[max(0, _bh - 600):_bh]
+      and "owned by your user" in dm_f16 and "plain `docker compose`" in dm_f16, dm_f16[max(0, _bh - 600):_bh + 300])
 
 
 # ---- the rendered compose config: no /dev/dri on the ui service, WSL2 route included (compose plugin, no daemon) ----
@@ -249,6 +254,7 @@ os.makedirs(BIN, exist_ok=True)
 with open(os.path.join(BIN, "docker"), "w") as f:
     f.write("#!/usr/bin/env bash\n"
             'printf \'ARGS: %s\\n\' "$*" >> "${FAKE_DOCKER_LOG:?FAKE_DOCKER_LOG unset}"\n'
+            '[[ -d .bline-home ]] && printf \'BLINE_HOME_AT_CALL: directory\\n\' >> "${FAKE_DOCKER_LOG}"\n'
             "for v in XEN_IMAGE XEN_UID XEN_GID XEN_RENDER_GID XEN_VIDEO_GID; do\n"
             '  printf \'ENV %s=%s\\n\' "$v" "${!v-}" >> "${FAKE_DOCKER_LOG}"\n'
             "done\n"
@@ -316,6 +322,28 @@ check("docker.sh logs -f server still passes through", r.returncode == 0 and "AR
 r, log = run_docker(["up", "-d", "server"], XEN_COMPOSE_DEV="1")
 check("docker.sh XEN_COMPOSE_DEV=1 still uses compose.dev.yaml (the dev path is not broken)",
       r.returncode == 0 and "-f compose.dev.yaml" in log and "DEVELOPMENT ONLY" in r.stderr, r.stdout + r.stderr + log)
+
+# ---- N5: ./.bline-home is pre-created by docker.sh (compose.yaml mounts it for --profile ui) -------------------------
+mkdir_line = next((line for line in ds.splitlines() if line.startswith("mkdir -p")), "")
+check("scripts/docker.sh: the pre-create `mkdir -p` line names .bline-home beside .cache and build/launch",
+      ".bline-home" in mkdir_line and ".cache" in mkdir_line and "build/launch" in mkdir_line, mkdir_line)
+FRESH = os.path.join(WORK, "fresh-bline-home")
+shutil.rmtree(FRESH, ignore_errors=True)
+os.makedirs(os.path.join(FRESH, "scripts"))
+shutil.copyfile(os.path.join(REPO, "scripts", "docker.sh"), os.path.join(FRESH, "scripts", "docker.sh"))
+_n[0] += 1
+fresh_log = os.path.join(WORK, "docker-call-%02d.log" % _n[0])
+fresh_env = {"PATH": BIN + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin"), "HOME": HOME, "LANG": "C",
+             "FAKE_DOCKER_LOG": fresh_log, "XEN_COMPOSE_WSL": "0"}
+fr = subprocess.run(["bash", os.path.join(FRESH, "scripts", "docker.sh"), "up", "-d"],
+                    cwd=FRESH, env=fresh_env, capture_output=True, text=True, timeout=60)
+bhome = os.path.join(FRESH, ".bline-home")
+check("docker.sh in a brand-new folder: creates ./.bline-home as a directory (nothing root-owned for the ui service)",
+      fr.returncode == 0 and os.path.isdir(bhome), "rc=%s %s %s" % (fr.returncode, bhome, fr.stderr))
+fresh_log_text = open(fresh_log).read() if os.path.exists(fresh_log) else ""
+check("docker.sh: ./.bline-home is already there when `docker compose` is called (the fake docker saw the directory)",
+      "ARGS: compose -f compose.yaml up -d" in fresh_log_text and "BLINE_HOME_AT_CALL: directory" in fresh_log_text,
+      fresh_log_text)
 
 # ---- docs ------------------------------------------------------------------------------------------------------------
 dm = read("docs/docker.md")

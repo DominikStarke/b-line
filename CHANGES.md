@@ -122,6 +122,10 @@ did.
 - New `docs/connect.md`: copy-paste setups for Codex CLI, OpenCode, Cline, Continue, Open WebUI, Aider,
   Claude Code (through a local Anthropic-to-OpenAI proxy), Python and `curl` — the key stays in the key
   file, never in URLs or logs. The `/ui` Setup tab points at it.
+- `scripts/bline-ctl.sh connect` wires a coding tool to this install in one command (`connect list`, `codex`,
+  `opencode`, `continue`, `cline`, `aider`, `openwebui`; `--dry-run` by default, `--write` or `--check`): it prints
+  the snippet and the launch line and never prints or writes the raw API key. The `/ui` Setup tab carries the same
+  tools as copy-paste cards (Codex CLI, OpenCode, Continue, Aider).
 - Broken internal links and stale references (rc8/rc9 wording, dead anchors) are fixed;
   `tests/install/test-docs.py` checks them all.
 
