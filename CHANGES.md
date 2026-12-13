@@ -230,10 +230,22 @@ answers as rc7.1.
   `serve-qwen38.sh` already turned the writer on. These are our production values; measured on 2 x B70: the time one
   save held the scheduler 930 -> 170 ms on average. `XEN_SPILL_ASYNC=0` is the old synchronous save. The settings are
   now in `docs/server-env.md` and in the launcher (`xenithium-launch`, Diagnostics).
-- The prebuilt engine pin (`scripts/data/engine-release.json`) is `PLACEHOLDER` again: it named the engine built from
-  `bline-rc7`, which does not have the crash fix above, so an rc8 install or `bline-ctl.sh update` on a matching machine
-  would have downloaded the old engine. Until an engine built from rc8 is published and pinned, step 3 and the update
-  compile. The rc7 pin is kept as a test fixture (`tests/install/engine-release-rc7.json`) for the real-pin checks.
+- Prebuilt engine tarballs for the 1.0 release (`docs/releasing.md`): `scripts/b70/build-release.sh` takes `--variant`
+  (the tarball's name and the manifest's `target.variant`; default `bmg`, the unified B70/B65/B60 build, or `b60` for an
+  `e211`-only one) and `--pci-ids` (default `e223,e222,e211`, so the Arc Pro B60 is in the target list), writes
+  `<out-dir>/SHA256SUMS` listing every tarball of the out dir, and records `BLINE_GIT_DESCRIBE` when a build marks
+  itself. `scripts/install.sh` asks the same compatibility question at the start of step 2: when the pin fits this host,
+  step 2 installs the runtime libraries only (the NEO 26.44 runtime, the Level Zero loader, the oneAPI 2026.2 runtime
+  with `libdnnl.so.3`) and asks for no oneAPI compiler and no build tools; a host that does not fit keeps the whole
+  compile path. Step 3's hash check is unchanged: a tampered tarball still stops there with `sha256 mismatch` and the
+  `--build-from-source` hint, and the build dir is left untouched.
+- The prebuilt engine pin (`scripts/data/engine-release.json`) is no longer `PLACEHOLDER`: it is the v1.0.0 pin, packed
+  by `scripts/b70/build-release.sh` from a **local PC test build** (its `git_describe` says
+  `v1.0.0-pc-local-test-not-published`), so it validates strictly, names the B70 (`e223`), the B65 (`e222`) and the B60
+  (`e211`), and carries the real sha256 sums and sizes of that build's artifacts. The tarball it names is **not
+  published yet**: the published v1.0.0 asset (built from the engine source with Intel's icpx) replaces this pin at the
+  release, and until then an install on a matching machine stops at the download with the `--build-from-source` hint.
+  The rc7 pin is kept as a test fixture (`tests/install/engine-release-rc7.json`) for the real-pin checks.
 - `scripts/install.sh --host 0.0.0.0` with a single copy: the copy now listens on 0.0.0.0. Before, it was given the
   health-check address (127.0.0.1), so the option did not open a single copy to the network (copies behind a router
   were not affected: the router listens on `--host`). Health checks still go to 127.0.0.1.

@@ -142,7 +142,9 @@ Flags:
   --build-from-source   compile the engine on this machine even when a prebuilt release is pinned and fits. Default: if the release
                         pinned in scripts/data/engine-release.json matches this machine (NEO compute runtime and oneAPI
                         versions, CPU, kernel, glibc, GPU), step 3 downloads and verifies it instead of compiling for 10-20
-                        minutes; if it does not match, or none is pinned yet, step 3 compiles. Not --from-source (the model).
+                        minutes; if it does not match, or none is pinned yet, step 3 compiles. When it fits, step 2 installs the
+                        runtime libraries only: no oneAPI compiler (icpx) and no build tools are added, and no sudo is asked.
+                        Not --from-source (the model).
   --downloader hf|native  (qwen4 pre-baked model) hf (default) is the Hugging Face tool; native is scripts/bline-fetch.py: progress
                         with ETA, resume, every file's sha256 checked as it arrives, and a fallback to the next mirror
   --import-dir DIR      (qwen4 pre-baked model, repeatable) look in DIR for model files you already have (any file name, any
@@ -1244,6 +1246,54 @@ fi
 if [ -n "$pbusy" ]; then soft "port(s)$pbusy already in use. Pick another with --port."; else ok "ports free: $port_list"; fi
 mark_done checks
 
+# ---- the prebuilt engine verdict (asked in step 2 before anything needs root, and again in step 3) ------------------
+# A pinned release is used only when scripts/bline-engine-fetch.py check-compat says this host fits it: the CPU, the
+# OS, the kernel, glibc, a GPU with one of the pin's PCI device ids, the NEO compute runtime in NEO_DIR and the oneAPI
+# release. The oneAPI version comes from the compiler when there is one, else from the oneAPI runtime libraries on disk
+# (the newest <root>/<component>/<version> folder whose lib/ holds libdnnl.so*), so a machine that has only the runtime
+# - all the prebuilt path needs - is described too. USE_PREBUILT=1 with ENGINE_REASON carrying why not: step 2 then
+# installs the runtime libraries only, and step 3 downloads and verifies the release instead of compiling.
+ENGINE_MANIFEST=${BLINE_ENGINE_MANIFEST:-$DATA/engine-release.json}
+USE_PREBUILT=0; ENGINE_REASON=; ONEAPI_RT=
+oneapi_find() { ( set +eu; . "$REPO/scripts/oneapi-env.sh" >/dev/null 2>&1; command -v icpx >/dev/null 2>&1 && icpx --version 2>/dev/null | head -1 ) 2>/dev/null || true; }
+# oneapi_runtime_ver ROOT : the newest oneAPI release (YYYY.M) under ROOT with libdnnl.so* in its lib/
+oneapi_runtime_ver() {
+  local root=$1 c v f names=()
+  [ -d "$root" ] || return 0
+  mapfile -t names < <( { for c in "$root"/*/; do
+                           c=${c%/}; [ -d "$c" ] || continue
+                           for v in "$c"/*/; do
+                             v=${v%/}; [ -d "$v/lib" ] || continue
+                             for f in "$v"/lib/libdnnl.so*; do [ -e "$f" ] || continue; printf '%s\n' "${v##*/}"; break; done
+                           done
+                         done; } | grep -E '^[0-9]{4}\.[0-9]+' | sort -u -V )
+  if [ "${#names[@]}" -gt 0 ]; then printf '%s' "${names[-1]}"; fi
+  return 0
+}
+prebuilt_verdict() {
+  local oav ccargs cc ereason
+  USE_PREBUILT=0; ENGINE_REASON=
+  ONEAPI_RT=$(oneapi_runtime_ver "${ONEAPI_ROOT:-/opt/intel/oneapi}")
+  if [ "$BUILD_FROM_SOURCE" = 1 ]; then
+    ENGINE_REASON="--build-from-source: the engine is compiled here from this source tree"
+  elif [ ! -f "$REPO/scripts/bline-engine-fetch.py" ] || [ ! -f "$ENGINE_MANIFEST" ]; then
+    ENGINE_REASON="no prebuilt engine is available in this checkout: compiling from source"
+  else
+    oav=$(printf '%s' "${ICPX:-}" | grep -oE '20[0-9]{2}\.[0-9]+' | head -n 1 || true)
+    [ -n "$oav" ] || oav=$ONEAPI_RT
+    ccargs=(check-compat --manifest "$ENGINE_MANIFEST" --repo "$REPO" --neo-dir "$NEO_DIR")
+    [ -z "$oav" ] || ccargs+=(--oneapi-version "$oav")
+    if cc=$(python3 -I "$REPO/scripts/bline-engine-fetch.py" "${ccargs[@]}" 2>&1); then
+      USE_PREBUILT=1
+    else
+      ereason=$(printf '%s\n' "$cc" | sed -n 's/^incompatible: //p' | head -n 1)
+      [ -n "$ereason" ] || ereason=$(printf '%s\n' "$cc" | grep -v '^{' | head -n 3 | tr '\n' ' ' | cut -c1-240)
+      ENGINE_REASON="no usable prebuilt engine (${ereason:-unknown reason}): compiling from source"
+    fi
+  fi
+  return 0
+}
+
 # ---- 2 runtime --------------------------------------------------------------------------------------------------
 step 2 "runtime (Intel GPU driver 26.44, Level Zero loader, oneAPI 2026.2)"
 neo_ok() { [ -e "$NEO_DIR/root/usr/lib/x86_64-linux-gnu/libze_intel_gpu.so.1" ] && [ -x "$NEO_DIR/root/usr/bin/ocloc-26.44.1" ]; }
@@ -1257,9 +1307,18 @@ else
   [ -e "$NEO_DIR" ] || added dir "$NEO_DIR"
   act "get the driver" env NEO_DIR="$NEO_DIR" "$SCRIPTS/b70/get-neo-26.44.sh"
 fi
+# The compiler probe and the prebuilt verdict run before anything that needs root, so a host that fits the pinned
+# release learns here that this step is runtime libraries only.
+ICPX=$(oneapi_find)
+prebuilt_verdict
+if [ $USE_PREBUILT = 1 ]; then
+  ok "the pinned prebuilt engine fits this host: this step needs the runtime libraries only, no oneAPI compiler and no build tools"
+fi
 # compile tools: the engine build needs cmake and ninja; the loader build (below) also git and a C++ compiler
 missing=; for t in git cmake ninja g++; do command -v "$t" >/dev/null 2>&1 || missing="$missing $t"; done
-if [ -n "$missing" ]; then
+if [ -n "$missing" ] && [ $USE_PREBUILT = 1 ]; then
+  info "compile tools missing:$missing, and none are needed: the pinned prebuilt engine fits this host, so no compiler and no build tool is installed here (no sudo)"
+elif [ -n "$missing" ]; then
   info "compile tools missing:$missing"
   if confirm_sudo "sudo apt-get update && sudo apt-get install -y git cmake ninja-build build-essential (compile tools for the loader and the engine)"; then
     act "install build tools" sudo sh -c 'apt-get update -q && apt-get install -y git cmake ninja-build build-essential'
@@ -1268,6 +1327,8 @@ fi
 if [ -e "$ZE_LOADER_DIR/lib/libze_loader.so.1" ]; then skip "Level Zero loader in $ZE_LOADER_DIR"
 elif sys_has_lib libze_loader.so.1 && sys_has_hdr level_zero/ze_api.h; then
   skip "Level Zero loader: the system one (libze1 + libze-dev) is installed. We measured with 1.34.0; a different version is untested."
+elif [ $USE_PREBUILT = 1 ] && [ -n "$missing" ]; then
+  hard "the Level Zero loader (libze_loader.so.1) is not installed and the compile tools that would build it are missing:$missing. The pinned prebuilt engine needs that loader at run time: install the runtime package (sudo apt install libze1) or the compile tools, then run again."
 else
   info "The Level Zero loader (the layer the program talks to the card through) with its headers is not installed. The installer"
   info "builds Intel's v1.34.0 from source (github.com/oneapi-src/level-zero) into $ZE_LOADER_DIR (about 2 minutes, no sudo)."
@@ -1275,9 +1336,9 @@ else
   [ -e "$ZE_LOADER_DIR" ] || added dir "$ZE_LOADER_DIR"; [ -e "$ZE_LOADER_DIR.src" ] || added dir "$ZE_LOADER_DIR.src"
   act "build the loader" env ZE_LOADER_DIR="$ZE_LOADER_DIR" "$SCRIPTS/b70/build-ze-loader.sh"
 fi
-oneapi_find() { ( set +eu; . "$REPO/scripts/oneapi-env.sh" >/dev/null 2>&1; command -v icpx >/dev/null 2>&1 && icpx --version 2>/dev/null | head -1 ) 2>/dev/null || true; }
-ICPX=$(oneapi_find)
 if [ -n "$ICPX" ] && [[ $ICPX == *2026.2* ]]; then ok "oneAPI 2026.2 found ($ICPX)"
+elif [ $USE_PREBUILT = 1 ] && [ -z "$ICPX" ] && [ -n "$ONEAPI_RT" ]; then
+  ok "oneAPI runtime $ONEAPI_RT found under ${ONEAPI_ROOT:-/opt/intel/oneapi} (libdnnl.so*): the pinned prebuilt engine runs on the runtime libraries, so no oneAPI package is installed here"
 else
   if [ -n "$ICPX" ]; then warn "found a different oneAPI compiler: $ICPX. B-Line needs 2026.2."; else info "oneAPI 2026.2 (Intel's compiler and oneDNN) was not found."; fi
   info "How to get it (Intel's official apt repository, needs root):"
@@ -1326,20 +1387,7 @@ LOADER_ENV=(env); [ ! -e "$ZE_LOADER_DIR/lib/libze_loader.so.1" ] || LOADER_ENV=
 # NEO compute runtime and oneAPI release (and the CPU, kernel, glibc and GPU fit). Anything else, or --build-from-source,
 # compiles. Nothing from the tarball is ever run by this script; bline-engine-fetch.py downloads (https only, capped),
 # checks the sha256 of the tarball and of every file, unpacks it safely and swaps it into place.
-ENGINE_MANIFEST=${BLINE_ENGINE_MANIFEST:-$DATA/engine-release.json}
-USE_PREBUILT=0; ENGINE_REASON=
-if [ "$BUILD_FROM_SOURCE" = 1 ]; then ENGINE_REASON="--build-from-source: the engine is compiled here from this source tree"
-elif [ ! -f "$REPO/scripts/bline-engine-fetch.py" ] || [ ! -f "$ENGINE_MANIFEST" ]; then ENGINE_REASON="no prebuilt engine is available in this checkout: compiling from source"
-else
-  oav=$(printf '%s' "${ICPX:-}" | grep -oE '20[0-9]{2}\.[0-9]+' | head -n 1 || true)
-  ccargs=(check-compat --manifest "$ENGINE_MANIFEST" --repo "$REPO" --neo-dir "$NEO_DIR")
-  [ -z "$oav" ] || ccargs+=(--oneapi-version "$oav")
-  if cc=$(python3 -I "$REPO/scripts/bline-engine-fetch.py" "${ccargs[@]}" 2>&1); then USE_PREBUILT=1
-  else
-    ereason=$(printf '%s\n' "$cc" | sed -n 's/^incompatible: //p' | head -n 1); [ -n "$ereason" ] || ereason=$(printf '%s\n' "$cc" | grep -v '^{' | head -n 3 | tr '\n' ' ' | cut -c1-240)
-    ENGINE_REASON="no usable prebuilt engine (${ereason:-unknown reason}): compiling from source"
-  fi
-fi
+prebuilt_verdict
 [ $USE_PREBUILT = 1 ] || info "engine: $ENGINE_REASON"
 if done_step build && [ -x "$BD/xenithium-server" ] && ! { [ "$BUILD_FROM_SOURCE" = 1 ] && [ -f "$BD/.bline-prebuilt.json" ]; }; then skip "already built: $BD/xenithium-server$([ -f "$BD/.bline-prebuilt.json" ] && echo " (prebuilt release)")"
 elif [ $USE_PREBUILT = 1 ]; then

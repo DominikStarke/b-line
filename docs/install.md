@@ -189,14 +189,23 @@ before anything is downloaded:
 - the NEO compute runtime on this machine (the `neo-<version>` folder step 2 unpacked) is the one the engine was built
   against (26.44), and the oneAPI release is the one it was built with (2026.2): an unknown or different version means
   "compile";
-- the CPU architecture, the kernel (7.0 or newer), glibc (2.39 or newer) and the GPU device ids match;
-- the pin is a real release. rc8 ships the pin as `PLACEHOLDER`: rc8 changes the engine (the prefill crash fix), so the
-  published rc7 engine would be the wrong one, and until an engine built from rc8 is published every install and every
-  `bline-ctl.sh update` compiles. (rc7.1 pinned the engine built from the tag `bline-rc7`, release asset
-  `bline-engine-v0.7.0-rc7-linux-x86_64-bmg-neo26.44.tar.gz`, NEO 26.44.40734.8, oneAPI 2026.2.)
+- the CPU architecture, the kernel (7.0 or newer), glibc (2.39 or newer) and the GPU device ids match (the pin names
+  the Arc Pro B70 `e223`, the B65 `e222` and the B60 `e211`);
+- the pin is a real release. The shipped pin is the v1.0.0 one, packed by `scripts/b70/build-release.sh` from a **local
+  PC test build**: its `git_describe` is `v1.0.0-pc-local-test-not-published`, its sha256 sums and sizes are those of
+  that build's artifacts, and the tarball it names is not published yet. The published v1.0.0 asset (built from the
+  engine source with Intel's icpx) replaces this pin at the release; until then an install on a matching machine stops
+  at the download with the `--build-from-source` hint. (rc7.1 pinned the engine built from the tag `bline-rc7`, release
+  asset `bline-engine-v0.7.0-rc7-linux-x86_64-bmg-neo26.44.tar.gz`, NEO 26.44.40734.8, oneAPI 2026.2; that pin is kept
+  as a test fixture, `tests/install/engine-release-rc7.json`.)
 
 If any of it fails the installer says why in one line (`engine: no usable prebuilt engine (...): compiling from source`)
-and compiles. Step 2 still wants oneAPI 2026.2: the prebuilt path saves the compile, not the toolchain check.
+and compiles. When the pin does fit, the installer asks the same question at the start of step 2 and then installs the
+**runtime libraries only**: no oneAPI compiler (`icpx`) and no build tools (`cmake`, `ninja`, `g++`) are added and no
+sudo is asked. What the prebuilt path still needs on the machine is the runtime: the NEO 26.44 compute runtime step 2
+unpacks, the Level Zero loader (`libze_loader.so.1`, from the system `libze1` package or built once), and the oneAPI
+2026.2 runtime libraries (`libdnnl.so.3`). A host that does not fit keeps the whole compile path (build tools, `icpx`,
+the oneDNN headers and `build.sh`).
 
 What the download does: `https://` only (a redirect to anything else is refused); a size cap (the size in the pin, at most
 1 GiB); the tarball name must be a plain `bline-engine-*.tar.gz`; the sha256 of the tarball, then of **every file inside**
