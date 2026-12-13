@@ -1194,6 +1194,36 @@ machine pe8 1
 inst_hf --uninstall --yes --port $((BP+195)) >/dev/null; inst_hf --yes --no-serve --port $((BP+195)) >/dev/null
 inst --uninstall --yes --port $((BP+195))
 chk "prebuilt: uninstall removes the build dir and the download cache this installer made" bash -c "[ ! -e '$D/build' ] && [ ! -e '$D/home/.bline/cache' ]" _ "$OUT"
+# a host with only the oneAPI runtime libraries: no icpx, no cmake, no ninja, no g++ (all the prebuilt path needs)
+machine pnc1 1
+rm -rf "$D/oneapi/compiler" "$D/bin/cmake" "$D/bin/ninja" "$D/bin/g++"
+inst --dry-run --no-serve --port $((BP+190))
+chk "prebuilt without a compiler: a B70 (0xe223) host that fits the pin plans the download and asks for no compiler, no build tool and no sudo" bash -c "[ $RC = 0 ] && grep -q 'runtime libraries only' <<<\"\$1\" && grep -q 'download and verify the prebuilt engine' <<<\"\$1\" && ! grep -q 'apt-get install' <<<\"\$1\" && ! grep -q 'would ask before sudo' <<<\"\$1\"" _ "$OUT"
+inst --yes --no-serve --port $((BP+190))
+chk "prebuilt without a compiler: the run installs the pinned release with zero sudo calls and zero build.sh calls" bash -c "[ $RC = 0 ] && [ \$(grep -c '^sudo' '$D/calls.log') = 0 ] && [ \$(grep -c '^build ' '$D/calls.log') = 0 ] && [ -x '$D/build/xenithium-server' ] && [ -f '$D/build/.bline-prebuilt.json' ] && grep -q 'prebuilt engine installed' <<<\"\$1\"" _ "$OUT"
+chk "prebuilt without a compiler: step 2 named the oneAPI runtime it found and installed no oneAPI package and no build tools" bash -c "grep -q 'oneAPI runtime 2026.2.0 found' <<<\"\$1\" && ! grep -q 'install oneAPI and build tools' '$D/calls.log' && ! grep -q 'install build tools' '$D/calls.log'" _ "$OUT"
+CARD_DEV_ID=0xe211 machine pnc2 1
+rm -rf "$D/oneapi/compiler" "$D/bin/cmake" "$D/bin/ninja" "$D/bin/g++"
+inst --yes --no-serve --port $((BP+191))
+chk "prebuilt without a compiler: a B60 (0xe211) host, also in the pin's device list, installs the prebuilt engine the same way" bash -c "[ $RC = 0 ] && grep -q 'Arc Pro B60 (24 GB)' <<<\"\$1\" && grep -q 'runtime libraries only' <<<\"\$1\" && [ \$(grep -c '^sudo' '$D/calls.log') = 0 ] && [ \$(grep -c '^build ' '$D/calls.log') = 0 ] && [ -f '$D/build/.bline-prebuilt.json' ]" _ "$OUT"
+# the umbrella oneAPI layout: one release folder straight under ONEAPI_ROOT, no <component>/<version> below it
+machine pnc3 1
+rm -rf "$D/oneapi/compiler" "$D/oneapi/dnnl" "$D/bin/cmake" "$D/bin/ninja" "$D/bin/g++"
+mkdir -p "$D/oneapi/2026.2/lib"; : > "$D/oneapi/2026.2/lib/libdnnl.so.3"
+inst --dry-run --no-serve --port $((BP+200))
+chk "prebuilt, umbrella oneAPI layout (ONEAPI_ROOT/2026.2/lib/libdnnl.so.3, one level down): the runtime is found and the plan needs no compiler, no build tool, no sudo" bash -c "[ $RC = 0 ] && grep -q 'oneAPI runtime 2026.2 found' <<<\"\$1\" && grep -q 'runtime libraries only' <<<\"\$1\" && grep -q 'download and verify the prebuilt engine' <<<\"\$1\" && ! grep -q 'apt-get install' <<<\"\$1\" && ! grep -q 'would ask before sudo' <<<\"\$1\"" _ "$OUT"
+inst --yes --no-serve --port $((BP+200))
+chk "prebuilt, umbrella oneAPI layout: the run installs the pinned engine with zero sudo and zero build.sh calls" bash -c "[ $RC = 0 ] && [ \$(grep -c '^sudo' '$D/calls.log') = 0 ] && [ \$(grep -c '^build ' '$D/calls.log') = 0 ] && [ -x '$D/build/xenithium-server' ] && [ -f '$D/build/.bline-prebuilt.json' ] && grep -q 'prebuilt engine installed' <<<\"\$1\"" _ "$OUT"
+# the apt component layout scripts/install-deps.sh --runtime leaves behind: the SYCL runtime is the compiler's 2026.2,
+# oneDNN is its own 2026.1, and there is no icpx and no build tool (the runtime-only host)
+machine pnc4 1
+rm -rf "$D/oneapi/compiler/2026.2.0" "$D/oneapi/dnnl/2026.2.0" "$D/bin/cmake" "$D/bin/ninja" "$D/bin/g++"
+mkdir -p "$D/oneapi/compiler/2026.2/lib" "$D/oneapi/dnnl/2026.1/lib"
+: > "$D/oneapi/compiler/2026.2/lib/libsycl.so.8"; : > "$D/oneapi/dnnl/2026.1/lib/libdnnl.so.3"
+inst --dry-run --no-serve --port $((BP+201))
+chk "prebuilt, apt split runtime layout (compiler/2026.2 libsycl + dnnl/2026.1 libdnnl): reports 2026.2, not oneDNN's 2026.1, so a valid 2026.2 runtime host is not rejected" bash -c "[ $RC = 0 ] && grep -q 'oneAPI runtime 2026.2 found' <<<\"\$1\" && ! grep -q 'oneAPI runtime 2026.1' <<<\"\$1\" && grep -q 'runtime libraries only' <<<\"\$1\"" _ "$OUT"
+inst --yes --no-serve --port $((BP+201))
+chk "prebuilt, apt split runtime layout: the run installs the pinned engine with zero sudo and zero build.sh calls" bash -c "[ $RC = 0 ] && [ \$(grep -c '^sudo' '$D/calls.log') = 0 ] && [ \$(grep -c '^build ' '$D/calls.log') = 0 ] && [ -x '$D/build/xenithium-server' ] && [ -f '$D/build/.bline-prebuilt.json' ]" _ "$OUT"
 unset BLINE_ENGINE_MANIFEST BLINE_ENGINE_URL
 chk "prebuilt: the shipped install.sh --help describes the prebuilt default" bash -c "'$RR/scripts/install.sh' --help | grep -q 'downloads and verifies it instead of compiling'"
 

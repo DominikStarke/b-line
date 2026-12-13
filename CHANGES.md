@@ -79,6 +79,25 @@ did.
 - **`xenithium-launch`** is built by `scripts/b70/build.sh`, and the Docker image runs the full host
   test gate (`ctest -L host`, no exclusions).
 
+### Prebuilt engine tarballs and Docker image
+
+- **Prebuilt engine tarballs for 1.0 (`docs/releasing.md`):** `scripts/b70/build-release.sh` takes `--variant`
+  (the tarball's name and the manifest's `target.variant`; default `bmg`, the unified B70/B65/B60 build, or `b60` for an
+  `e211`-only one) and `--pci-ids` (default `e223,e222,e211`, adding Arc Pro B60), writes `<out-dir>/SHA256SUMS`
+  listing every tarball in the output dir, and records `BLINE_GIT_DESCRIBE`. `scripts/install.sh` checks compatibility
+  at the start of step 2: when the pin fits this host, step 2 installs the runtime libraries only (NEO 26.44 runtime,
+  Level Zero `libze_loader.so.1` runtime without forcing a loader compile when `libze-dev` is absent, and oneAPI 2026.2
+  runtime with `libdnnl.so.3` across umbrella and split-apt layouts) and asks for no compiler, build tools, or sudo.
+  The shipped `scripts/data/engine-release.json` carries a strictly validated local PC test pin
+  (`v1.0.0-pc-local-test-not-published`) to be replaced with the icpx-built octo tarball at v1.0.0 publish time.
+- **Prebuilt Docker image and release CI (`docs/docker.md`):** `compose.yaml` defaults to
+  `ghcr.io/nxtlvlyt/b-line:v1.0.0` (`XEN_IMAGE` overrides); `scripts/docker.sh pull` fetches it with no local compile,
+  and `scripts/docker.sh --profile ui up -d` adds the hardened `ui` profile service (loopback-only port, read-only API
+  key, `devices: []`, `python3` included in runtime deps). `docker/Dockerfile` ships `LICENSE` and `NOTICE` plus OCI
+  labels (`org.xenithium=1` kept) and runs all host tests as a hard gate. `.github/workflows/release-artifacts.yml`
+  packs `bmg` and `b60` tarballs, verifies `SHA256SUMS` and manifests, builds the image, and pushes GHCR images on `v*`
+  tags. Tests: `tests/install/test-docker.py`, `tests/install/test-prebuilt.py`, `tests/install/test-install.sh`.
+
 ### Documentation and Connect your tools
 
 - The README opens with a 3-step Quick Start on the first screen, the reunited Qwen4 results table and

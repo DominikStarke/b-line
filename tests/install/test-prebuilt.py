@@ -52,14 +52,21 @@ os.makedirs(work)
 
 # ---- 1 the pin and the manifest rules ----------------------------------------------------------------------------
 pin = json.load(open(os.path.join(REPO, "scripts", "data", "engine-release.json")))
-# the last published pin (the engine built from the tag bline-rc7), kept as a fixture: rc8 changed the engine source, so
-# the shipped pin is PLACEHOLDER again until an engine built from rc8 is published (installs and updates compile meanwhile)
+# the last published pin (the engine built from the tag bline-rc7), kept as a fixture for the rejection tests below;
+# the shipped pin is the v1.0.0 one, packed by scripts/b70/build-release.sh from a local PC test build (its
+# git_describe says so) and replaced by the icpx-built tarball when the 1.0 release is published
 rel = json.load(open(os.path.join(REPO, "tests", "install", "engine-release-rc7.json")))
 check("shipped pin: well formed (shape, 64-hex sha256 fields), credit exact",
-      bef.validate_manifest(pin, allow_placeholder=True) == [] and pin["credit"] == "B-Line, built on Niluthon's Xenithium",
-      bef.validate_manifest(pin, allow_placeholder=True))
-check("shipped pin: PLACEHOLDER (the rc7 engine lacks rc8's engine fix), so strict loading refuses it and install.sh compiles",
-      pin["release_tag"] == "PLACEHOLDER" and any("PLACEHOLDER" in e for e in bef.validate_manifest(pin)))
+      bef.validate_manifest(pin) == [] and pin["credit"] == "B-Line, built on Niluthon's Xenithium",
+      bef.validate_manifest(pin))
+check("shipped pin: strictly valid and a real release (no PLACEHOLDER): release_tag v1.0.0, https asset of that tag",
+      bef.validate_manifest(pin) == [] and pin["release_tag"] == "v1.0.0"
+      and pin["tarball"]["url"].startswith("https://github.com/nxtlvlyt/b-line/releases/download/v1.0.0/")
+      and pin["tarball"]["name"] == "bline-engine-v1.0.0-linux-x86_64-bmg-neo26.44.tar.gz", bef.validate_manifest(pin))
+check("shipped pin: targets the Arc Pro B70 (e223), the B65 (e222) and the B60 (e211), with real sha256 sums and sizes",
+      [str(i).lower() for i in pin["target"]["pci_ids"]] == ["e223", "e222", "e211"]
+      and all(f["size"] > 0 for f in pin["files"]) and any(f["sha256"] != "0" * 64 for f in pin["files"]),
+      pin["target"])
 check("the last published pin (rc7 fixture): a real release (strictly valid: 64-hex everywhere, https GitHub asset of bline-rc7, NEO 26.44.40734.8, oneAPI 2026.2)",
       bef.validate_manifest(rel) == [] and rel["release_tag"] != "PLACEHOLDER" and rel["tarball"]["url"].startswith("https://github.com/nxtlvlyt/b-line/releases/download/bline-rc7/")
       and rel["requirements"]["compute_runtime"] == "26.44.40734.8" and rel["requirements"]["oneapi_runtime"] == "2026.2", bef.validate_manifest(rel))
@@ -159,6 +166,36 @@ check("packer: after packing into the repo's default dist/, the tree is still cl
       pack(os.path.join(repo, "dist")).returncode == 0 and run(git + ["status", "--porcelain"]).stdout.strip() == "",
       run(git + ["status", "--porcelain"]).stdout)
 check("packer: the real repo's .gitignore lists /dist/", "/dist/" in open(os.path.join(REPO, ".gitignore")).read().split())
+# the two tarballs of the 1.0 release: the unified bmg one (B70 + B65 + B60) and an e211-only b60 one
+vg = pack(os.path.join(work, "outG"))
+tgzG = tgz("outG")
+mg = json.load(open(tgzG + ".manifest.json"))
+check("packer: the default run is the unified bmg tarball targeting e223, e222 and e211",
+      vg.returncode == 0 and mg["target"]["pci_ids"] == ["e223", "e222", "e211"] and mg["target"]["variant"] == "bmg"
+      and mg["tarball"]["name"] == os.path.basename(tgzG), vg.stderr)
+vb = pack(os.path.join(work, "outB60"), extra=["--variant", "b60", "--pci-ids", "e211"])
+tgzB = os.path.join(work, "outB60", "bline-engine-%s-linux-x86_64-b60-neo26.44.tar.gz" % TAG)
+mb = json.load(open(tgzB + ".manifest.json"))
+check("packer: --variant b60 --pci-ids e211 packs a b60 tarball whose manifest targets e211 only",
+      vb.returncode == 0 and os.path.isfile(tgzB) and mb["target"]["pci_ids"] == ["e211"] and mb["target"]["variant"] == "b60"
+      and mb["tarball"]["name"] == os.path.basename(tgzB) and bef.validate_manifest(mb) == [], vb.stderr + str(mb["target"]))
+check("packer: 0x-prefixed, spaced and repeated --pci-ids are accepted, lower-cased and de-duplicated",
+      pack(os.path.join(work, "outP"), extra=["--variant", "b60", "--pci-ids", " 0XE211 ,e211"]).returncode == 0
+      and json.load(open(os.path.join(work, "outP", "bline-engine-%s-linux-x86_64-b60-neo26.44.tar.gz" % TAG) + ".manifest.json"))
+      ["target"]["pci_ids"] == ["e211"])
+check("packer: a bad --pci-ids entry is refused (exit 2) and writes nothing",
+      run(["bash", os.path.join(repo, "scripts", "b70", "build-release.sh"), "--tag", TAG, "--pci-ids", "e223,zz",
+           "--skip-build", "--skip-ldd", "--build-dir", bd, "--out-dir", os.path.join(work, "outBad")],
+          env={"SOURCE_DATE_EPOCH": SDE}).returncode == 2 and not os.path.exists(os.path.join(work, "outBad")))
+outS = os.path.join(work, "outS")
+pack(outS)
+pack(outS, extra=["--variant", "b60", "--pci-ids", "e211"])
+sums = dict(reversed(line.split(None, 1)) for line in open(os.path.join(outS, "SHA256SUMS"), encoding="utf-8").read().splitlines())
+check("packer: <out-dir>/SHA256SUMS lists every tarball of the out dir with its real sha256, and sha256sum -c accepts it",
+      sums == {os.path.basename(tgz("outS")): sha(tgz("outS")),
+               "bline-engine-%s-linux-x86_64-b60-neo26.44.tar.gz" % TAG:
+               sha(os.path.join(outS, "bline-engine-%s-linux-x86_64-b60-neo26.44.tar.gz" % TAG))}
+      and run(["sha256sum", "-c", "SHA256SUMS"], cwd=outS).returncode == 0, sums)
 # dry run: builds nothing, writes nothing
 shutil.rmtree(os.path.join(work, "outD"), ignore_errors=True)
 d = run(["bash", os.path.join(repo, "scripts", "b70", "build-release.sh"), "--tag", TAG, "--dry-run", "--skip-ldd", "--build-dir", os.path.join(work, "emptybuild"),
@@ -218,12 +255,36 @@ phf = os.path.join(work, "placeholder.json")
 json.dump(ph, open(phf, "w"))
 r = run([sys.executable, "-I", FETCH, "check-compat", "--manifest", phf], env=HOSTENV)
 check("compat: a PLACEHOLDER pin is a manifest error (exit 1), so install.sh compiles", r.returncode == 1 and "PLACEHOLDER" in r.stderr, r.stderr)
-r = run([sys.executable, "-I", FETCH, "check-compat", "--manifest", os.path.join(REPO, "scripts", "data", "engine-release.json")], env=HOSTENV)
-check("compat: the shipped PLACEHOLDER pin is a manifest error (exit 1), so install.sh and bline-update compile", r.returncode == 1 and "PLACEHOLDER" in r.stderr, r.stderr)
+SHIP = os.path.join(REPO, "scripts", "data", "engine-release.json")
+r = run([sys.executable, "-I", FETCH, "check-compat", "--manifest", SHIP], env=HOSTENV)
+check("compat: the shipped v1.0.0 pin fits the matching host (NEO 26.44.40734.8, oneAPI 2026.2), exit 0", r.returncode == 0, r.stdout + r.stderr)
+check("compat: the shipped pin is refused for another NEO compute runtime (exit 3), so install.sh would compile there",
+      run([sys.executable, "-I", FETCH, "check-compat", "--manifest", SHIP], env=dict(HOSTENV, BLINE_NEO_VERSION="26.35.1")).returncode == 3)
 RELF = os.path.join(REPO, "tests", "install", "engine-release-rc7.json")
 r = run([sys.executable, "-I", FETCH, "check-compat", "--manifest", RELF], env=HOSTENV)
 check("compat: a real pin (rc7 fixture) fits the matching host (NEO 26.44.40734.8, oneAPI 2026.2) and not another NEO", r.returncode == 0 and
       run([sys.executable, "-I", FETCH, "check-compat", "--manifest", RELF], env=dict(HOSTENV, BLINE_NEO_VERSION="26.35.1")).returncode == 3, r.stdout + r.stderr)
+# the GPU device ids the pin targets, judged against a fake PCI tree: B60 (0xe211), B65 (0xe222) and B70 (0xe223)
+def pcisys(name, dev_id):
+    root = os.path.join(work, name)
+    d = os.path.join(root, "bus", "pci", "devices", "0000:03:00.0")
+    os.makedirs(d)
+    open(os.path.join(d, "device"), "w").write(dev_id + "\n")
+    open(os.path.join(d, "vendor"), "w").write("0x8086\n")
+    return root
+b60root = pcisys("sys-b60", "0xe211")
+b70root = pcisys("sys-b70", "0xe223")
+b65root = pcisys("sys-b65", "0xe222")
+r = run([sys.executable, "-I", FETCH, "check-compat", "--manifest", SHIP], env=dict(HOSTENV, BLINE_SYSFS=b60root))
+check("compat: a B60-only host (0xe211) passes check-compat against the shipped pin, which lists e223, e222 and e211",
+      r.returncode == 0, r.stdout + r.stderr)
+check("compat: a B65-only host (0xe222) passes it too",
+      run([sys.executable, "-I", FETCH, "check-compat", "--manifest", SHIP], env=dict(HOSTENV, BLINE_SYSFS=b65root)).returncode == 0)
+r = run([sys.executable, "-I", FETCH, "check-compat", "--manifest", tgzB + ".manifest.json"], env=dict(HOSTENV, BLINE_SYSFS=b70root))
+check("compat: the b60 tarball's manifest (e211 only) refuses a B70-only host (0xe223) and accepts a B60 host",
+      r.returncode == 3 and "e211" in r.stdout
+      and run([sys.executable, "-I", FETCH, "check-compat", "--manifest", tgzB + ".manifest.json"], env=dict(HOSTENV, BLINE_SYSFS=b60root)).returncode == 0,
+      r.stdout + r.stderr)
 
 # ---- 4 fetch over https -------------------------------------------------------------------------------------------
 cert, key = fakeserver.make_cert(work)

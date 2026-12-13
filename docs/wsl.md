@@ -97,12 +97,16 @@ request and token counters.
 2. Docker Engine installed inside the distro (Docker Desktop's WSL2 back end may work too; nobody has told us yet) and
    Docker Compose 2.24.4 or newer (`docker compose version`).
 3. In the distro: clone B-Line, put the model where `server.env` points (`docs/install.md`, step 4, or
-   `scripts/download-model.sh`), then
+   `scripts/download-model.sh`), then pull the prebuilt image and start the server - no local compiling: the image
+   `ghcr.io/nxtlvlyt/b-line:<version>` carries the engine, the SYCL runtime, the Level Zero loader and the GPU driver
+   (the release CI publishes it; until a tag exists, build locally instead: `scripts/docker.sh build`,
+   [docker.md](docker.md)):
    ```
-   scripts/docker.sh build
-   scripts/docker.sh up -d server
+   scripts/docker.sh pull && scripts/docker.sh up -d server
    scripts/docker.sh logs -f server     # "WSL2 mode on", then "serving on http://..."
    ```
+   (The Web UI runs in the same way: `scripts/docker.sh --profile ui up -d`, then `http://127.0.0.1:8001/ui`;
+   [docker.md](docker.md).)
    `scripts/docker.sh` adds `compose.wsl.yaml` by itself when it finds `/dev/dxg` and no `/dev/dri`
    (`XEN_COMPOSE_WSL=1` / `0` forces it). That file gives the container `/dev/dxg` in place of `/dev/dri`, mounts
    `/usr/lib/wsl` read-only (the entry point adds `/usr/lib/wsl/lib` to the library path when `/dev/dxg` is there) and

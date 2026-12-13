@@ -7,6 +7,9 @@
 # SHA256SUMS, pack a byte-reproducible .tar.gz, then the sibling .sha256 and .manifest.json. Intel's own
 # oneAPI runtime .so files (libsycl*, libdnnl*, libur_*) are never bundled: the host supplies oneAPI 2026.2
 # and scripts/b70/get-neo-26.44.sh supplies compute-runtime 26.44. Run --help for flags and env.
+# One run packs one variant: --variant names the tarball (default bmg, the unified B70/B65/B60 build) and
+# --pci-ids lists the GPU device ids the manifest targets (default e223,e222,e211). Every tarball left in
+# --out-dir is listed in <out-dir>/SHA256SUMS, so running it again for another variant adds to that list.
 # Exit: 0 ok, 1 build or verification failure (naming the file), 2 bad args or a dirty tree.
 set -euo pipefail
 umask 022                              # the packed tree never depends on the caller's umask
@@ -14,6 +17,7 @@ umask 022                              # the packed tree never depends on the ca
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 TAG=''
 OUT_DIR=dist; URL_BASE=''; BUILD_DIR=build
+VARIANT=bmg; PCI_IDS='e223,e222,e211'; PCI_LIST=(); PCI_CSV=; PCI_JSON='[]'
 SKIP_BUILD=0; ALLOW_DIRTY=0; SKIP_LDD=0; DRY_RUN=0
 GIT_COMMIT=unknown; GIT_DESCRIBE=unknown
 TARGET_ARCH=x86_64
@@ -32,20 +36,49 @@ die() { printf 'error: %s\n' "$1" >&2; exit "${2:-1}"; }
 usage() {
   cat <<'EOF'
 usage: scripts/b70/build-release.sh --tag <TAG> [--out-dir dist] [--url-base URL] [--build-dir build]
+                                   [--variant NAME] [--pci-ids CSV]
                                    [--skip-build] [--allow-dirty] [--skip-ldd] [--dry-run]
   --tag <TAG>      release tag, ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9]+)*$ (e.g. v0.2.0-bline.1)
   --out-dir DIR    .tar.gz / .tar.gz.sha256 / .tar.gz.manifest.json destination (default: dist)
   --url-base URL   download base for the manifest's tarball.url (default: GitHub releases page for TAG)
   --build-dir DIR  the cmake build dir holding the artifacts (default: build)
+  --variant NAME   the tarball's variant name, and the manifest's target.variant (default: bmg, the unified
+                   B70/B65/B60 build; e.g. b60 for an e211-only tarball, or b70-b65)
+  --pci-ids CSV    the GPU device ids the manifest targets, comma separated, 3-4 hex digits with an
+                   optional 0x (default: e223,e222,e211 = Arc Pro B70, B65 and B60, all Battlemage bmg)
   --skip-build     pack what is already in --build-dir instead of running the build
   --allow-dirty    proceed with a dirty git tree (git_describe then says so)
   --skip-ldd       skip the ldd check (TEST ONLY - never for a published release)
   --dry-run        run every check and print the plan; write nothing
+Output: one .tar.gz, its .sha256 and its .manifest.json, plus <out-dir>/SHA256SUMS listing every .tar.gz in
+the out dir (sha256sum format). Run it once per variant into the same --out-dir to pack them together.
 Exit: 0 ok, 1 build or verification failure, 2 bad args or a dirty tree.
 Env: SOURCE_DATE_EPOCH (default HEAD's commit time; no git -> now + a warning), NEO_DIR, ZE_LOADER_DIR and
 JOBS (all three passed to the build), BLINE_BUILD_SH (default scripts/b70/build.sh), BLINE_LDD_CMD
 (default ldd), BLINE_ICPX_CMD (default icpx).
+BLINE_GIT_DESCRIBE overrides the recorded git_describe (a local test build marks itself that way); the dirty-tree
+check still runs.
 EOF
+}
+
+# parse_pci_ids: PCI_IDS -> PCI_LIST (lower case, de-duplicated, order kept), PCI_CSV and PCI_JSON
+parse_pci_ids() {
+  local p raw=()
+  IFS=, read -r -a raw <<<"$PCI_IDS"
+  PCI_LIST=()
+  for p in "${raw[@]}"; do
+    p=${p// /}; p=${p,,}; p=${p#0x}
+    [ -n "$p" ] || { usage >&2; die "--pci-ids has an empty entry (got: '$PCI_IDS')" 2; }
+    [[ $p =~ ^[0-9a-f]{3,4}$ ]] || { usage >&2
+      die "--pci-ids entries must be 3 or 4 hex digits, an optional 0x is allowed (got: '$p' in '$PCI_IDS')" 2; }
+    case " ${PCI_LIST[*]} " in *" $p "*) continue ;; esac
+    PCI_LIST+=("$p")
+  done
+  [ "${#PCI_LIST[@]}" -gt 0 ] || { usage >&2; die "--pci-ids needs at least one device id (got: '$PCI_IDS')" 2; }
+  PCI_CSV=$(printf '%s,' "${PCI_LIST[@]}"); PCI_CSV=${PCI_CSV%,}
+  PCI_JSON=$(printf '%s\n' "${PCI_LIST[@]}" | python3 -c 'import json,sys
+ids = [x.strip() for x in sys.stdin if x.strip()]
+print(json.dumps(ids))')
 }
 
 parse_args() {
@@ -55,6 +88,8 @@ parse_args() {
       --out-dir)     [ $# -ge 2 ] || die "--out-dir needs a value" 2; OUT_DIR=$2; shift 2 ;;
       --url-base)    [ $# -ge 2 ] || die "--url-base needs a value" 2; URL_BASE=$2; shift 2 ;;
       --build-dir)   [ $# -ge 2 ] || die "--build-dir needs a value" 2; BUILD_DIR=$2; shift 2 ;;
+      --variant)     [ $# -ge 2 ] || die "--variant needs a value" 2; VARIANT=$2; shift 2 ;;
+      --pci-ids)     [ $# -ge 2 ] || die "--pci-ids needs a value" 2; PCI_IDS=$2; shift 2 ;;
       --skip-build)  SKIP_BUILD=1; shift ;;
       --allow-dirty) ALLOW_DIRTY=1; shift ;;
       --skip-ldd)    SKIP_LDD=1; shift ;;
@@ -64,12 +99,17 @@ parse_args() {
     esac
   done
   [ -z "$URL_BASE" ] || [[ $URL_BASE == https://* ]] || die "--url-base must start with https:// (got: '$URL_BASE')" 2
+  [[ $VARIANT =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || { usage >&2
+    die "--variant must be a plain name for a file name (got: '$VARIANT')" 2; }
+  parse_pci_ids
   [[ $TAG =~ $TAG_RE ]] || { usage >&2; die "--tag is required and must match $TAG_RE (got: '$TAG')" 2; }
 }
 
 check_git_clean() {
   if ! git -C "$REPO" rev-parse --verify HEAD >/dev/null 2>&1; then
-    warn "not a git checkout: recording git_commit=unknown"; return 0
+    warn "not a git checkout: recording git_commit=unknown"
+    if [ -n "${BLINE_GIT_DESCRIBE:-}" ]; then GIT_DESCRIBE=$BLINE_GIT_DESCRIBE; fi
+    return 0
   fi
   GIT_COMMIT=$(git -C "$REPO" rev-parse HEAD)
   if [ -n "$(git -C "$REPO" status --porcelain)" ]; then
@@ -77,7 +117,10 @@ check_git_clean() {
       die "dirty working tree: commit or stash first, or pass --allow-dirty" 2; }
     warn "dirty working tree accepted (--allow-dirty)"
   fi
-  GIT_DESCRIBE=$(git -C "$REPO" describe --tags --always --dirty 2>/dev/null || printf '%s\n' "$GIT_COMMIT")
+  # BLINE_GIT_DESCRIBE records a build that is not the published tag's own (a local test build, for instance): the
+  # tarball's inner manifest.json and the outer manifest then carry the same mark, so a pin made from one matches the other.
+  if [ -n "${BLINE_GIT_DESCRIBE:-}" ]; then GIT_DESCRIBE=$BLINE_GIT_DESCRIBE
+  else GIT_DESCRIBE=$(git -C "$REPO" describe --tags --always --dirty 2>/dev/null || printf '%s\n' "$GIT_COMMIT"); fi
 }
 
 resolve_source_date() {
@@ -198,7 +241,8 @@ manifest = {
     "built_utc": env("BUILT_UTC"),
     "source_date_epoch": int(env("SOURCE_DATE_EPOCH", "0")),
     "target": {"arch": env("TARGET_ARCH"), "os": "linux", "sycl_target": "spir64_gen",
-               "sycl_device": "bmg", "pci_ids": ["e223", "e222"]},
+               "sycl_device": "bmg", "variant": env("VARIANT", "bmg"),
+               "pci_ids": json.loads(os.environ.get("PCI_JSON") or "[]")},
     "requirements": {"os_id": "ubuntu", "os_version": "26.04", "kernel_min": "7.0", "glibc_min": "2.39",
                      "oneapi_runtime": "2026.2", "onednn_soname": "libdnnl.so.3",
                      "compute_runtime": "26.44.40734.8", "igc_version": "2.43.9",
@@ -221,6 +265,7 @@ write_inner_manifest() {
   build_files_tsv
   export PRODUCT CREDIT RELEASE_TAG=$TAG TARGET_ARCH ICPX_VERSION OCLOC_VERSION ZE_LOADER_BUILT
   export CMAKE_VERSION NINJA_VERSION GLIBC_BUILD DEPS_LOCK_SHA256 GIT_COMMIT GIT_DESCRIBE
+  export VARIANT PCI_JSON
   emit_manifest_json "$STAGE_ROOT/files.tsv" "$STAGE/manifest.json"
   ( cd "$STAGE" &&
     printf '%s\n' "${BINARIES[@]}" "$SHARED" LICENSE NOTICE manifest.json | LC_ALL=C sort |
@@ -239,7 +284,7 @@ check_tar_capability() {
 
 pack_reproducible_tar() {
   check_tar_capability
-  TARNAME=$PRODUCT-$TAG-linux-$TARGET_ARCH-bmg-neo${NEO_SERIES}.tar.gz
+  TARNAME=$PRODUCT-$TAG-linux-$TARGET_ARCH-$VARIANT-neo${NEO_SERIES}.tar.gz
   TARBALL=$OUT_DIR/$TARNAME
   mkdir -p "$OUT_DIR"
   tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
@@ -268,6 +313,22 @@ write_outer_manifest() {
   log "wrote $OUT_DIR/$TARNAME.sha256 and $OUT_DIR/$TARNAME.manifest.json"
 }
 
+# write_out_sha256sums: <out-dir>/SHA256SUMS, every .tar.gz in the out dir, sha256sum format, names sorted
+write_out_sha256sums() {
+  local name names=()
+  mapfile -t names < <( { for name in "$OUT_DIR"/*.tar.gz; do
+                           [ -e "$name" ] || continue
+                           printf '%s\n' "${name##*/}"
+                         done; } | LC_ALL=C sort )
+  : > "$OUT_DIR/SHA256SUMS.tmp"
+  for name in ${names[@]+"${names[@]}"}; do
+    printf '%s  %s\n' "$(sha256sum "$OUT_DIR/$name" | cut -d' ' -f1)" "$name" >> "$OUT_DIR/SHA256SUMS.tmp"
+  done
+  mv -f "$OUT_DIR/SHA256SUMS.tmp" "$OUT_DIR/SHA256SUMS"
+  chmod 0644 "$OUT_DIR/SHA256SUMS"
+  log "wrote $OUT_DIR/SHA256SUMS ($(grep -c . "$OUT_DIR/SHA256SUMS") tarball(s))"
+}
+
 main() {
   parse_args "$@"
   cd "$REPO"
@@ -288,8 +349,10 @@ main() {
     check_tar_capability
     log "dry-run: nothing built, nothing written. plan:"
     log "  tag=$TAG commit=$GIT_COMMIT built_utc=$BUILT_UTC source_date_epoch=$SOURCE_DATE_EPOCH"
-    log "  artifacts=$BUILD_DIR (${#BINARIES[@]} binaries + $SHARED + LICENSE + NOTICE) -> $OUT_DIR/$PRODUCT-$TAG-linux-$TARGET_ARCH-bmg-neo${NEO_SERIES}.tar.gz"
+    log "  target: variant=$VARIANT pci_ids=$PCI_CSV"
+    log "  artifacts=$BUILD_DIR (${#BINARIES[@]} binaries + $SHARED + LICENSE + NOTICE) -> $OUT_DIR/$PRODUCT-$TAG-linux-$TARGET_ARCH-$VARIANT-neo${NEO_SERIES}.tar.gz"
     log "  url=${URL_BASE:-https://github.com/nxtlvlyt/b-line/releases/download/$TAG}/<tarball>"
+    log "  also written: the .sha256, the .manifest.json and $OUT_DIR/SHA256SUMS (every tarball in the out dir)"
     return 0
   fi
   if [ "$SKIP_BUILD" != 1 ]; then
@@ -304,6 +367,7 @@ main() {
   pack_reproducible_tar
   verify_tar_members
   write_outer_manifest
+  write_out_sha256sums
 }
 
 main "$@"
