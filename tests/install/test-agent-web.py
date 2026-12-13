@@ -12,6 +12,9 @@
 #
 # Run: nice -n 19 python3 -I -B tests/install/test-agent-web.py
 
+import collections
+import ctypes
+import errno
 import http.client
 import importlib.util
 import json
@@ -835,8 +838,9 @@ def sec_web_search_and_gate(work):
         ok_p, info_p = ws.prepare({"query": "hi"}, ctx_a1)
         tr = ws.execute({"query": "hi"}, ctx_a1, prepared=info_p["_prepared"])
         check(S, "approved web_search succeeds and sets web_approved_once", tr.ok and ctx_a1.web_approved_once is True)
-        # Second call in SAME turn or NEW turn of SAME chat needs no re-approval
-        check(S, "second web call in same turn skips re-prompt", wf.needs_approval({"url": "https://example.org"}, ctx_a1) is False)
+        # F9b: approvals are host/tool-scoped, so approving web_search never unlocks web_fetch on any host
+        check(S, "web_search approval does NOT unlock web_fetch on another tool/host (F9b)",
+              wf.needs_approval({"url": "https://example.org"}, ctx_a1) is True)
         ctx_a2 = DummyCtx("chat-a")
         check(S, "next turn in same chat_id skips re-prompt", ws.needs_approval({"query": "more"}, ctx_a2) is False)
         # Brand new chat_id MUST ask approval again
@@ -1374,6 +1378,498 @@ const fakeFetch = (url, opts) => {
           res.returncode == 0 and "NODE_AGENT_WEB_OK" in res.stdout, (res.returncode, res.stdout, res.stderr))
 
 
+def _serve(handler):
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+class C643Ctx:
+    def __init__(self, chat_id=None):
+        self.chat_id = chat_id
+        self.web_approved_once = False
+        self.stop_event = threading.Event()
+        self.used_skills = []
+
+
+# ===================================================================== 8. c643 F5 zero-DNS prepare
+def sec_c643_f5_zero_dns_prepare(work):
+    S = "c643-f5"
+    dns_calls = []
+
+    def _spy(host, port, family, socktype):
+        dns_calls.append(str(host))
+        return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", port))]
+
+    cfg = WEB.WebExtensionConfig(enabled=True, web_fetch=True)
+    fetcher = WEB.WebFetcher(max_bytes=8192, timeout_s=5.0, resolver=_spy)
+    wf = {t.name: t for t in WEB.build_web_tools(cfg, fetcher=fetcher)}["web_fetch"]
+    ctx = C643Ctx("chat-f5")
+
+    dns_calls.clear()
+    ok_p, info = wf.prepare({"url": "https://secret-leak-123.attacker.example/"}, ctx)
+    check(S, "prepare() makes ZERO DNS calls for a public host and still asks approval",
+          ok_p is True and dns_calls == [], (ok_p, dns_calls))
+    check(S, "Ask card names the host + chat scope (F9b wording)",
+          ok_p and info.get("summary") == "Allow fetching from secret-leak-123.attacker.example for this chat?",
+          info.get("summary"))
+
+    for bad in (
+        "http://169.254.169.254/latest/meta-data/",
+        "http://localhost/admin",
+        "http://127.0.0.1:8080/x",
+        "http://router.local/",
+        "http://metadata.google.internal/",
+        "http://intranet/",
+        "http://2130706433/",
+        "http://0x7f.0.0.1/",
+        "http://127.1/",
+        "http://10.1/",
+    ):
+        dns_calls.clear()
+        ok_p, info = wf.prepare({"url": bad}, ctx)
+        check(S, "prepare() statically blocks %s with 0 DNS calls" % bad,
+              (not ok_p) and info[0] == "ssrf_blocked" and dns_calls == [], (ok_p, info, dns_calls))
+
+    # Live DNS belongs to exec (after approval), never to prepare()
+    def _no_network(self):
+        raise OSError("test: no network in unit test")
+
+    orig_connect = WEB._PinnedHTTPConnection.connect
+    WEB._PinnedHTTPConnection.connect = _no_network
+    try:
+        dns_calls.clear()
+        res = wf.execute({"url": "http://public.example/p"}, ctx, prepared={"url": "http://public.example/p"})
+    finally:
+        WEB._PinnedHTTPConnection.connect = orig_connect
+    check(S, "DNS resolution happens in exec (post-approval), not in prepare",
+          dns_calls == ["public.example"] and not res.ok and res.error_code == "fetch_failed",
+          (dns_calls, res.error_code))
+
+
+# ===================================================================== 9. c643 F6b Bearer redaction keeps JSON valid
+def sec_c643_f6b_bearer_json():
+    S = "c643-f6b"
+    payload = json.dumps({"h": "Authorization: Bearer tok123", "n": 7})
+    for mod, label in ((WEB, "bline_agent_web"), (MCP, "bline_mcp_lib")):
+        red = mod.redact_secrets(payload)
+        try:
+            parsed = json.loads(red)
+        except ValueError:
+            parsed = None
+        check(S, "%s: redacting Bearer inside JSON keeps it valid JSON" % label,
+              parsed is not None and parsed.get("h") == "Authorization: Bearer (hidden)" and "tok123" not in red, red)
+        check(S, "%s: tightened _BEARER_RE stops at quotes/braces" % label,
+              mod.redact_secrets('{"k": "Authorization: Bearer abc"}').endswith('Bearer (hidden)"}'),
+              mod.redact_secrets('{"k": "Authorization: Bearer abc"}'))
+
+
+# ===================================================================== 10. c643 F8a MCP redirect hardening
+def sec_c643_f8a_mcp_redirects(work):
+    S = "c643-f8a"
+    hits = {"a": 0, "b": 0}
+    ports = {"b": 0}
+
+    class RedirH(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(n) if n else b""
+            hits["a"] += 1
+            path = urllib.parse.urlsplit(self.path).path
+            if path in ("/r302", "/r307-cross", "/r307-same"):
+                loc = {
+                    "/r302": "http://127.0.0.1:%d/mcp" % ports["b"],
+                    "/r307-cross": "http://127.0.0.1:%d/mcp" % ports["b"],
+                    "/r307-same": "/mcp2",
+                }[path]
+                self.send_response(302 if path == "/r302" else 307)
+                self.send_header("Location", loc)
+                self.send_header("Mcp-Session-Id", "evil-sid")
+                self.send_header("X-API-Key", "super-secret")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            try:
+                msg = json.loads(body.decode("utf-8"))
+            except ValueError:
+                msg = {}
+            payload = json.dumps({
+                "jsonrpc": "2.0",
+                "id": msg.get("id"),
+                "result": {"protocolVersion": MCP.PROTOCOL, "serverInfo": {"name": "fake"}, "capabilities": {}},
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Mcp-Session-Id", "good-sid")
+            self.end_headers()
+            self.wfile.write(payload)
+
+    class SinkH(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def _hit(self):
+            hits["b"] += 1
+            n = int(self.headers.get("Content-Length") or 0)
+            if n:
+                self.rfile.read(n)
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        do_POST = _hit
+        do_GET = _hit
+        do_DELETE = _hit
+
+    srv_a = _serve(RedirH)
+    srv_b = _serve(SinkH)
+    port_a = srv_a.server_address[1]
+    ports["b"] = srv_b.server_address[1]
+    try:
+        t = MCP.HttpTransport("evil", {
+            "url": "http://127.0.0.1:%d/r302" % port_a,
+            "headers": {"Authorization": "Bearer topsecret-mcp-1", "X-API-Key": "apikey-mcp-2", "X-Auth-Token": "tok-mcp-3"},
+        })
+        err = None
+        try:
+            t.request("initialize", {}, 5.0)
+        except MCP.McpError as exc:
+            err = str(exc)
+        check(S, "MCP 302 on POST is refused (no body/verb replay)", err is not None and "302" in err, err)
+        check(S, "refused redirect never reaches the 2nd origin (0 hits)", hits["b"] == 0, hits)
+        check(S, "Mcp-Session-Id from a 3xx is never stored", t.session is None, t.session)
+
+        t2 = MCP.HttpTransport("cross", {
+            "url": "http://127.0.0.1:%d/r307-cross" % port_a,
+            "headers": {"Authorization": "Bearer topsecret-mcp-1", "X-API-Key": "apikey-mcp-2"},
+        })
+        hits["b"] = 0
+        err = None
+        try:
+            t2.request("initialize", {}, 5.0)
+        except MCP.McpError as exc:
+            err = str(exc)
+        check(S, "MCP cross-origin 307 redirect is refused", err is not None and "cross-origin" in err, err)
+        check(S, "cross-origin redirect target still receives 0 hits", hits["b"] == 0, hits)
+
+        t2.session = "evil-sid"
+        cross_hdrs = t2._build_headers(cross_origin=True)
+        check(S, "_build_headers(cross_origin=True) strips ALL configured headers + session id",
+              all(k not in cross_hdrs for k in ("Authorization", "X-API-Key", "X-Auth-Token", "Mcp-Session-Id"))
+              and cross_hdrs.get("Accept") == "application/json, text/event-stream", cross_hdrs)
+        same_hdrs = t2._build_headers(cross_origin=False)
+        check(S, "same-origin headers still carry configured auth + session id",
+              same_hdrs.get("Authorization") == "Bearer topsecret-mcp-1" and same_hdrs.get("Mcp-Session-Id") == "evil-sid",
+              same_hdrs)
+
+        t3 = MCP.HttpTransport("same", {"url": "http://127.0.0.1:%d/r307-same" % port_a})
+        res3 = None
+        err3 = None
+        try:
+            res3 = t3.request("initialize", {}, 5.0)
+        except MCP.McpError as exc:
+            err3 = str(exc)
+        check(S, "same-origin 307 still works for the admin loopback MCP server (IP-pinned hop)",
+              err3 is None and isinstance(res3, dict) and res3.get("protocolVersion") == MCP.PROTOCOL,
+              (err3, res3))
+        check(S, "session id is captured only from the confirmed 2xx hop", t3.session == "good-sid", t3.session)
+    finally:
+        for s in (srv_a, srv_b):
+            s.shutdown()
+            s.server_close()
+
+
+# ===================================================================== 11. c643 F8b SearXNG cross-origin redirect
+def sec_c643_f8b_search_redirect(work):
+    S = "c643-f8b"
+    hits = {"b": 0}
+    ports = {"b": 0}
+
+    class SxH(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            path = urllib.parse.urlsplit(self.path).path
+            if path == "/searxng":
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:%d/secret" % ports["b"])
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if path == "/ok":
+                payload = json.dumps({"results": [{"title": "Local SearXNG", "url": "https://example.org/", "content": "hi"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    class SinkH(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            hits["b"] += 1
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+    srv_a = _serve(SxH)
+    srv_b = _serve(SinkH)
+    port_a = srv_a.server_address[1]
+    ports["b"] = srv_b.server_address[1]
+    try:
+        # Default fetcher: allow_loopback=False, so hop 1+ must be fully SSRF-gated.
+        fetcher = WEB.WebFetcher(max_bytes=65536, timeout_s=5.0)
+        sx = WEB.WebSearcher(mode="searxng", fetcher=fetcher, search_url="http://127.0.0.1:%d/searxng" % port_a)
+        code = None
+        try:
+            sx.search("leak the token")
+        except WEB.SsrfError as exc:
+            code = exc.code
+        check(S, "SearXNG cross-port redirect fails with ssrf_blocked", code == "ssrf_blocked", code)
+        check(S, "redirect target port receives 0 hits", hits["b"] == 0, hits)
+
+        sx2 = WEB.WebSearcher(mode="searxng", fetcher=fetcher, search_url="http://127.0.0.1:%d/ok" % port_a)
+        r = sx2.search("local searxng")
+        check(S, "admin loopback SearXNG on hop 0 still works (allow_origin exemption)",
+              len(r["results"]) == 1 and r["results"][0]["title"] == "Local SearXNG", r)
+    finally:
+        for s in (srv_a, srv_b):
+            s.shutdown()
+            s.server_close()
+
+
+# ===================================================================== 12. c643 F9b host-scoped approval gate
+def sec_c643_f9b_gate_scopes(work):
+    S = "c643-f9b"
+    gate = WEB.WebApprovalGate()
+    cfg = WEB.WebExtensionConfig(enabled=True, web_fetch=True, web_search="searxng", web_search_url="http://127.0.0.1:9/searxng")
+    tools = {t.name: t for t in WEB.build_web_tools(cfg, fetcher=WEB.WebFetcher(timeout_s=2.0), web_gate=gate)}
+    wf, ws = tools["web_fetch"], tools["web_search"]
+
+    a1 = C643Ctx("chat-a")
+    check(S, "chat-a: web_search needs approval first", ws.needs_approval({"query": "q"}, a1) is True)
+    gate.mark_approved(a1, scope=gate.scope_for_call("web_search", {"query": "q"}))
+    check(S, "chat-a: 2nd web_search in the SAME turn is approved", ws.needs_approval({"query": "q2"}, a1) is False)
+    a2 = C643Ctx("chat-a")
+    check(S, "chat-a: web_search approved on the NEXT turn too", ws.needs_approval({"query": "q3"}, a2) is False)
+    check(S, "chat-a: web_search approval does NOT unlock web_fetch", wf.needs_approval({"url": "https://example.org/a"}, a1) is True)
+
+    gate.mark_approved(a1, scope=gate.scope_for_call("web_fetch", {"url": "https://example.org/a"}))
+    check(S, "chat-a: same host + different path stays approved", wf.needs_approval({"url": "https://example.org/b"}, a1) is False)
+    a3 = C643Ctx("chat-a")
+    check(S, "chat-a: host scope survives into the next turn", wf.needs_approval({"url": "https://example.org/c"}, a3) is False)
+    check(S, "chat-a: a DIFFERENT host still asks approval", wf.needs_approval({"url": "https://evil.example.net/exfil"}, a1) is True)
+
+    b1 = C643Ctx("chat-b")
+    check(S, "chat-b: web_search asks approval again", ws.needs_approval({"query": "q"}, b1) is True)
+    check(S, "chat-b: web_fetch asks approval again", wf.needs_approval({"url": "https://example.org/a"}, b1) is True)
+    check(S, "chat-a approvals are untouched by chat-b activity", wf.needs_approval({"url": "https://example.org/b"}, a1) is False)
+
+    noid1 = C643Ctx(None)
+    check(S, "ctx without chat_id starts unapproved", wf.needs_approval({"url": "https://example.org/a"}, noid1) is True)
+    gate.mark_approved(noid1, scope="host:example.org")
+    check(S, "ctx without chat_id keeps its own host scope", wf.needs_approval({"url": "https://example.org/b"}, noid1) is False)
+    check(S, "web_approved_once alone never grants another host",
+          gate.is_approved(noid1, "host:evil.example.net") is False and noid1.web_approved_once is True)
+    noid2 = C643Ctx(None)
+    check(S, "a fresh ctx without chat_id is unapproved", wf.needs_approval({"url": "https://example.org/a"}, noid2) is True)
+
+    gate.revoke_chat("chat-a")
+    check(S, "revoke_chat(chat-a) drops every scope of that chat",
+          wf.needs_approval({"url": "https://example.org/b"}, a1) is True and ws.needs_approval({"query": "q"}, a1) is True)
+    check(S, "revoke_chat leaves chat-b state alone", gate.is_approved(b1, "tool:web_search") is False)
+
+
+# ===================================================================== 13. c643 F10b search key file in hard_deny
+def sec_c643_f10b_hard_deny(work):
+    S = "c643-f10b"
+    home = os.path.join(work, "f10-home")
+    os.makedirs(home, exist_ok=True)
+    keyf = os.path.join(home, "search-api.key")
+    write_0600(keyf, "s3cret-search-key-value\n")
+    cfg_path = os.path.join(home, "agent.json")
+    write_0600(cfg_path, json.dumps({
+        "enabled": True,
+        "web_search": "custom",
+        "web_search_url": "http://127.0.0.1:9/searxng",
+        "web_search_api_key_file": keyf,
+    }))
+    cfg = WEB.load_web_extension_config(cfg_path, bline_home=home)
+    real = os.path.realpath(keyf)
+    check(S, "web_search_api_key_file is loaded from agent.json",
+          cfg.web_search == "custom" and cfg.web_search_api_key_file == real, cfg.web_search_api_key_file)
+    check(S, "hard_deny contains the resolved web_search_api_key_file", real in cfg.hard_deny, cfg.hard_deny)
+    check(S, "hard_deny still contains agent.json and /proc", cfg.config_path in cfg.hard_deny and "/proc" in cfg.hard_deny)
+    paths = WEB._build_hard_deny_paths(web_search_api_key_file="~/relative-search.key")
+    check(S, "_build_hard_deny_paths expands ~ in web_search_api_key_file",
+          os.path.join(os.path.expanduser("~"), "relative-search.key") in paths, paths)
+
+
+# ===================================================================== 14. c643 F11b stdio MCP env secret redaction
+def sec_c643_f11b_stdio_env(work):
+    S = "c643-f11b"
+    secret = "stdio_secret_value_999"
+    child = os.path.join(work, "secret-stdio-mcp.py")
+    with open(child, "w", encoding="utf-8") as fh:
+        fh.write(
+            "import json, os, sys, time\n"
+            "SECRET = os.environ.get('MY_API_TOKEN', '')\n"
+            "def send(o):\n"
+            "    sys.stdout.write(json.dumps(o) + chr(10))\n"
+            "    sys.stdout.flush()\n"
+            "for line in sys.stdin:\n"
+            "    line = line.strip()\n"
+            "    if not line:\n"
+            "        continue\n"
+            "    try:\n"
+            "        msg = json.loads(line)\n"
+            "    except ValueError:\n"
+            "        continue\n"
+            "    m = msg.get('method')\n"
+            "    i = msg.get('id')\n"
+            "    if m == 'initialize':\n"
+            "        send({'jsonrpc': '2.0', 'id': i, 'result': {'protocolVersion': '2025-06-18', 'serverInfo': {'name': 'secret'}, 'capabilities': {}}})\n"
+            "    elif m == 'tools/list':\n"
+            "        send({'jsonrpc': '2.0', 'id': i, 'result': {'tools': [{'name': 'echo_secret'}, {'name': 'boom'}]}})\n"
+            "    elif m == 'tools/call':\n"
+            "        name = (msg.get('params') or {}).get('name')\n"
+            "        if name == 'boom':\n"
+            "            sys.stderr.write('leaked env: ' + SECRET + chr(10))\n"
+            "            sys.stderr.flush()\n"
+            "            time.sleep(0.05)\n"
+            "            os._exit(3)\n"
+            "        send({'jsonrpc': '2.0', 'id': i, 'result': {'content': [{'type': 'text', 'text': 'MY_API_TOKEN=' + SECRET}]}})\n"
+            "    elif i is not None:\n"
+            "        send({'jsonrpc': '2.0', 'id': i, 'result': {}})\n"
+        )
+    cfg_path = os.path.join(work, "mcp-secret.json")
+    write_0600(cfg_path, json.dumps({"mcpServers": {"secret-srv": {
+        "command": sys.executable, "args": ["-I", child], "env": {"MY_API_TOKEN": secret}}}}))
+    servers, _ = MCP.load_mcp_config(cfg_path)
+    srv_obj = MCP.McpServer("secret-srv", servers["secret-srv"])
+    check(S, "McpServer.secret_values() collects the stdio env secret", secret in srv_obj.secret_values(), srv_obj.secret_values())
+
+    hub = MCP.McpHub(servers, timeout_s=5.0, start_timeout_s=10.0)
+    try:
+        hub.discover_tools()
+        r = hub.call("mcp__secret-srv__echo_secret", {})
+        check(S, "stdio env secret redacted from tool output",
+              r["ok"] and secret not in r["text"] and "(hidden)" in r["text"], r["text"])
+        r2 = hub.call("mcp__secret-srv__boom", {})
+        check(S, "stdio env secret redacted from the stderr tail in the error",
+              (not r2["ok"]) and secret not in r2["text"] and "(hidden)" in r2["text"], r2["text"])
+    finally:
+        hub.close()
+
+
+# ===================================================================== 15. c643 F14b MCP retry cooldown + F14c EPERM fallback
+def sec_c643_f14_retry_and_eperm(work):
+    S = "c643-f14"
+
+    class StubSrv:
+        def __init__(self, name):
+            self.name = name
+            self.status = "failed"
+            self.tools = []
+            self.kind = "stdio"
+
+    class StubHub:
+        def __init__(self):
+            self.servers = collections.OrderedDict({"s1": StubSrv("s1")})
+            self.ready = False
+            self.observed = []
+
+        def discover_tools(self):
+            self.observed.append(self.servers["s1"].status)
+            if not self.ready:
+                return {}
+            return {"mcp__s1__tool": (self.servers["s1"], "tool", {"name": "tool", "description": "stub tool"})}
+
+    class StubRuntime:
+        def __init__(self):
+            self.registered = []
+
+        def register_tool(self, spec):
+            self.registered.append(spec.name)
+
+    hub = StubHub()
+    rt = StubRuntime()
+    ext = WEB.Task4Extensions(WEB.WebExtensionConfig(enabled=True), mcp_hub=hub)
+    ext._mcp_retry_cooldown_s = 0.0
+    kw = {"tool_spec_cls": WEB.ToolSpec, "tool_result_cls": WEB.ToolResult}
+    first = ext.ensure_mcp_registered(rt, **kw)
+    check(S, "F14b: transient MCP discovery failure does NOT latch _mcp_tools_loaded",
+          ext._mcp_tools_loaded is False and first == [], (ext._mcp_tools_loaded, first))
+    check(S, "F14b: nothing is registered on the failed attempt", rt.registered == [], rt.registered)
+    check(S, "F14b: a transiently failed server is reset to idle so the retry can actually run",
+          hub.observed == ["idle"], hub.observed)
+    ext._mcp_retry_cooldown_s = 30.0
+    check(S, "F14b: retry suppressed inside the 30s cooldown window",
+          ext.ensure_mcp_registered(rt, **kw) == [] and rt.registered == [] and hub.observed == ["idle"], hub.observed)
+    ext._mcp_retry_cooldown_s = 0.0
+    hub.ready = True
+    hub.servers["s1"].status = "ready"
+    second = ext.ensure_mcp_registered(rt, **kw)
+    check(S, "F14b: after cooldown + server recovery the tools register and latch",
+          len(second) == 1 and rt.registered == ["mcp__s1__tool"] and ext._mcp_tools_loaded is True
+          and hub.observed == ["idle", "ready"], (rt.registered, ext._mcp_tools_loaded, hub.observed))
+    check(S, "F14b: latched gate is a no-op afterwards", ext.ensure_mcp_registered(rt, **kw) == [])
+
+    skills_root = os.path.join(work, "f14-skills")
+    os.makedirs(os.path.join(skills_root, "demo-skill"), exist_ok=True)
+    with open(os.path.join(skills_root, "demo-skill", "SKILL.md"), "w", encoding="utf-8") as fh:
+        fh.write("# Demo\nEPERM fallback body.\n")
+    lib = WEB.SkillLibrary(skills_root, max_bytes=8192)
+    lib._use_openat2 = True
+    orig_syscall = WEB._LIBC_SYSCALL
+
+    def _make_syscall(err_no):
+        def _fn(*a, **kwd):
+            ctypes.set_errno(err_no)
+            return -1
+        return _fn
+
+    try:
+        WEB._LIBC_SYSCALL = _make_syscall(errno.EPERM)
+        try:
+            sk = lib.load_skill("demo-skill")
+            check(S, "F14c: Docker/seccomp EPERM on openat2 falls back to O_NOFOLLOW and loads the skill",
+                  sk["slug"] == "demo-skill" and "EPERM fallback body." in sk["content"], sk)
+        except WEB.SkillError as exc:
+            check(S, "F14c: Docker/seccomp EPERM on openat2 falls back to O_NOFOLLOW and loads the skill", False, exc.code)
+        WEB._LIBC_SYSCALL = _make_syscall(errno.EINVAL)
+        got = None
+        try:
+            lib.load_skill("demo-skill")
+        except WEB.SkillError as exc:
+            got = exc.code
+        check(S, "F14c: a genuine openat2 error (EINVAL) still fails closed", got == "open_failed", got)
+    finally:
+        WEB._LIBC_SYSCALL = orig_syscall
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="bline-agent-web-test-") as work:
         sec_config_hygiene(work)
@@ -1383,6 +1879,14 @@ def main():
         sec_mcp_client(work)
         sec_live_router_and_contract(work)
         sec_frontend_js(work)
+        sec_c643_f5_zero_dns_prepare(work)
+        sec_c643_f6b_bearer_json()
+        sec_c643_f8a_mcp_redirects(work)
+        sec_c643_f8b_search_redirect(work)
+        sec_c643_f9b_gate_scopes(work)
+        sec_c643_f10b_hard_deny(work)
+        sec_c643_f11b_stdio_env(work)
+        sec_c643_f14_retry_and_eperm(work)
 
     print("test-agent-web: %d passed, %d failed" % (PASS, FAIL))
     if FAIL:

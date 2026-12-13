@@ -18,11 +18,14 @@
 
 import collections
 import http.client
+import importlib.util
+import ipaddress
 import json
 import os
 import re
 import shutil
 import signal
+import socket
 import ssl
 import stat
 import subprocess
@@ -48,8 +51,14 @@ FAILED_RETRY_COOLDOWN_S = 10.0
 
 _SCRUB_ENV_SUBSTRINGS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "AUTH")
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-_BEARER_RE = re.compile(r"(Authorization\s*:\s*Bearer\s+)(\S+)", re.IGNORECASE)
+# Token stop-set keeps quotes/braces/brackets out of the match so redacting inside JSON stays valid JSON.
+_BEARER_RE = re.compile(r"(Authorization\s*:\s*Bearer\s+)[^\s\"'`}\]]+", re.IGNORECASE)
 _CLEAN_RE = re.compile(r"[^A-Za-z0-9_-]")
+
+# Statically-known loopback names (never resolved through DNS).
+_LOOPBACK_HOST_NAMES = ("localhost", "ip6-localhost", "ip6-loopback")
+_AGENT_WEB_MOD = None
+_AGENT_WEB_TRIED = False
 
 
 class McpError(RuntimeError):
@@ -105,6 +114,98 @@ def _is_subpath(path, parent):
         return os.path.commonpath([path, parent]) == parent
     except ValueError:
         return False
+
+
+def _static_loopback_host(host):
+    """True when `host` is a statically-known loopback name or 127.0.0.0/8 / ::1 literal (ZERO DNS)."""
+    h = str(host or "").strip().strip(".").lower()
+    if h in _LOOPBACK_HOST_NAMES:
+        return True
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    if not h or "%" in h:
+        return False
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    return bool(ip.is_loopback)
+
+
+def _agent_web_gate():
+    """Lazily load the sibling bline_agent_web.py SSRF gate (import-time load would recurse)."""
+    global _AGENT_WEB_MOD, _AGENT_WEB_TRIED
+    if _AGENT_WEB_MOD is not None:
+        return _AGENT_WEB_MOD
+    if _AGENT_WEB_TRIED:
+        return None
+    _AGENT_WEB_TRIED = True
+    try:
+        existing = sys.modules.get("bline_agent_web")
+        if existing is not None and hasattr(existing, "resolve_allowed"):
+            _AGENT_WEB_MOD = existing
+            return _AGENT_WEB_MOD
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bline_agent_web.py")
+        if not os.path.isfile(path):
+            return None
+        spec = importlib.util.spec_from_file_location("bline_mcp_lib_agent_web", path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _AGENT_WEB_MOD = mod if hasattr(mod, "resolve_allowed") else None
+        return _AGENT_WEB_MOD
+    except Exception:
+        _AGENT_WEB_MOD = None
+        return None
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection pinned to an already-vetted sockaddr (defeats DNS rebinding on redirect hops)."""
+
+    def __init__(self, display_host, port, pinned_addrs, timeout):
+        super().__init__(display_host, port, timeout=timeout)
+        self._pinned_addrs = pinned_addrs
+
+    def connect(self):
+        last_err = None
+        for family, socktype, proto, sockaddr, _ in self._pinned_addrs:
+            sock = None
+            try:
+                sock = socket.socket(family, socktype, proto)
+                sock.settimeout(self.timeout)
+                sock.connect(sockaddr)
+                self.sock = sock
+                return
+            except OSError as exc:
+                last_err = exc
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+        raise last_err or OSError("could not connect to pinned address")
+
+
+class _PinnedHTTPSConnection(_PinnedHTTPConnection):
+    """HTTPSConnection pinned to an already-vetted sockaddr with TLS SNI/cert check on the real host."""
+
+    def __init__(self, display_host, port, pinned_addrs, timeout, ssl_context=None):
+        super().__init__(display_host, port, pinned_addrs, timeout)
+        self._display_host = display_host
+        self._ssl_context = ssl_context or ssl.create_default_context()
+
+    def connect(self):
+        super().connect()
+        try:
+            self.sock = self._ssl_context.wrap_socket(self.sock, server_hostname=self._display_host)
+        except Exception:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+            raise
 
 
 def _clean_ident(name):
@@ -550,22 +651,44 @@ class HttpTransport:
             "Accept": "application/json, text/event-stream",
             "User-Agent": "bline-mcp",
         }
+        if self.protocol:
+            h["MCP-Protocol-Version"] = self.protocol
+        if cross_origin:
+            # Defense in depth: NO configured header (auth, API key, cookie, custom) and NO session id
+            # ever leave the admin-configured origin, even if a redirect ever slips through.
+            return h
         for k, v in self.headers.items():
-            if cross_origin and k.lower() in ("authorization", "cookie", "proxy-authorization"):
-                continue
             h[k] = v
         if self.session:
             h["Mcp-Session-Id"] = self.session
-        if self.protocol:
-            h["MCP-Protocol-Version"] = self.protocol
         return h
 
-    def _open_conn(self, parts, timeout):
+    def _open_conn(self, parts, timeout, pinned=None):
         host = parts.hostname
+        if pinned:
+            if parts.scheme == "https":
+                ctx = ssl.create_default_context()
+                return _PinnedHTTPSConnection(host, parts.port or 443, pinned, timeout=timeout, ssl_context=ctx)
+            return _PinnedHTTPConnection(host, parts.port or 80, pinned, timeout=timeout)
         if parts.scheme == "https":
             ctx = ssl.create_default_context()
             return http.client.HTTPSConnection(host, parts.port or 443, timeout=timeout, context=ctx)
         return http.client.HTTPConnection(host, parts.port or 80, timeout=timeout)
+
+    def _vet_redirect_target(self, parts, allow_loopback):
+        """SSRF-check + IP-pin one redirect target through bline_agent_web.resolve_allowed (fail closed)."""
+        aw = _agent_web_gate()
+        host = (parts.hostname or "").lower()
+        scheme = (parts.scheme or "").lower()
+        port = parts.port or (443 if scheme == "https" else 80)
+        if aw is None:
+            raise McpError("MCP HTTP redirect refused (SSRF gate unavailable)")
+        try:
+            return aw.resolve_allowed(host, port, allow_loopback=allow_loopback)
+        except aw.SsrfError as exc:
+            raise McpError("MCP HTTP redirect blocked by SSRF gate (%s)" % exc.code)
+        except Exception as exc:
+            raise McpError("MCP HTTP redirect refused (%s)" % type(exc).__name__)
 
     def _abort_conn(self, conn):
         try:
@@ -636,6 +759,7 @@ class HttpTransport:
         orig = urllib.parse.urlsplit(self.url)
         orig_origin = (orig.scheme.lower(), (orig.hostname or "").lower(), orig.port or (443 if orig.scheme.lower() == "https" else 80))
         cur_url = self.url
+        pinned_addrs = None
         deadline = time.monotonic() + max(0.1, float(timeout))
 
         for hop in range(MAX_HTTP_REDIRECTS + 1):
@@ -649,14 +773,15 @@ class HttpTransport:
             if scheme not in ("http", "https") or not parts.hostname:
                 raise McpError("MCP server redirected to unsupported URL scheme")
             cur_origin = (scheme, parts.hostname.lower(), parts.port or (443 if scheme == "https" else 80))
-            hdrs = self._build_headers(cross_origin=(cur_origin != orig_origin))
+            cross_origin = cur_origin != orig_origin
+            hdrs = self._build_headers(cross_origin=cross_origin)
             if body_bytes is not None:
                 hdrs["Content-Length"] = str(len(body_bytes))
             req_path = parts.path or "/"
             if parts.query:
                 req_path += "?" + parts.query
 
-            conn = self._open_conn(parts, timeout=min(left, 15.0))
+            conn = self._open_conn(parts, timeout=min(left, 15.0), pinned=pinned_addrs)
             with self.lock:
                 self._active_conns.add(conn)
             try:
@@ -665,18 +790,40 @@ class HttpTransport:
                     conn.sock.settimeout(max(0.1, deadline - time.monotonic()))
                 conn.request(method, req_path, body=body_bytes, headers=hdrs)
                 resp = conn.getresponse()
-
-                sid = resp.getheader("Mcp-Session-Id")
-                if sid:
-                    self.session = sid
+                status = resp.status
 
                 if resp.status in (301, 302, 303, 307, 308):
                     loc = resp.getheader("Location") or ""
-                    resp.read(4096)
+                    try:
+                        resp.read(4096)
+                    except OSError:
+                        pass
                     if not loc or hop >= MAX_HTTP_REDIRECTS:
                         raise McpError("MCP HTTP redirect failed or exceeded limit")
+                    verb = (method or "POST").upper()
+                    if verb in ("POST", "PUT", "PATCH", "DELETE") and resp.status in (301, 302, 303):
+                        # 301/302/303 would make clients re-send this body with a different verb/URL.
+                        raise McpError("MCP HTTP refused %d redirect on %s (body/verb replay is unsafe)" % (resp.status, verb))
+                    if cross_origin:
+                        raise McpError("MCP HTTP refused cross-origin redirect (hop %d)" % hop)
+                    tgt = urllib.parse.urlsplit(urllib.parse.urljoin(cur_url, loc))
+                    tscheme = (tgt.scheme or "").lower()
+                    if tscheme not in ("http", "https") or not tgt.hostname:
+                        raise McpError("MCP server redirected to unsupported URL scheme")
+                    t_origin = (tscheme, tgt.hostname.lower(), tgt.port or (443 if tscheme == "https" else 80))
+                    if t_origin != orig_origin:
+                        raise McpError("MCP HTTP refused cross-origin redirect target")
+                    # Same-origin 307/308 only: still SSRF-gate + IP-pin, and only allow loopback when the
+                    # ADMIN-configured origin is itself a static loopback host (never via DNS).
+                    pinned_addrs = self._vet_redirect_target(tgt, allow_loopback=_static_loopback_host(orig_origin[1]))
                     cur_url = urllib.parse.urljoin(cur_url, loc)
                     continue
+
+                # Mcp-Session-Id is trusted ONLY from a confirmed non-3xx (2xx) response.
+                if 200 <= status < 300:
+                    sid = resp.getheader("Mcp-Session-Id")
+                    if sid:
+                        self.session = sid
 
                 if resp.status == 404 and self.session:
                     self.broken = McpError("MCP HTTP session expired")
@@ -812,17 +959,26 @@ class McpServer:
         self._ever_discovered = False
 
     def secret_values(self):
+        """Every configured secret of this server: HTTP auth headers AND stdio `env` secrets."""
+        out = []
         if isinstance(self.transport, HttpTransport):
-            return self.transport.secret_values()
-        if self.kind == "http":
-            out = []
+            out.extend(self.transport.secret_values())
+        elif self.kind == "http":
             for k, v in (self.cfg.get("headers") or {}).items():
                 if any(tok in k.upper() for tok in _SCRUB_ENV_SUBSTRINGS):
                     out.append(v)
                     if v.lower().startswith("bearer "):
                         out.append(v[7:].strip())
-            return tuple(out)
-        return ()
+        # stdio (and any other) server: explicit `env` values are echoed by the child and must be redacted.
+        for k, v in (self.cfg.get("env") or {}).items():
+            if not any(tok in str(k).upper() for tok in _SCRUB_ENV_SUBSTRINGS):
+                continue
+            if not isinstance(v, str) or len(v) < 4:
+                continue
+            out.append(v)
+            if v.lower().startswith("bearer "):
+                out.append(v[7:].strip())
+        return tuple(dict.fromkeys(x for x in out if isinstance(x, str) and x))
 
     def is_running(self):
         with self.lock:

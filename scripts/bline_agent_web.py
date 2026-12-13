@@ -77,9 +77,14 @@ _OPENAT2_RESOLVE = _RESOLVE_BENEATH | _RESOLVE_NO_SYMLINKS | _RESOLVE_NO_MAGICLI
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-_BEARER_RE = re.compile(r"(Authorization\s*:\s*Bearer\s+)(\S+)", re.IGNORECASE)
+# Token stop-set excludes quotes/braces/brackets so redacting inside JSON leaves valid JSON behind.
+_BEARER_RE = re.compile(r"(Authorization\s*:\s*Bearer\s+)[^\s\"'`}\]]+", re.IGNORECASE)
 _WS_COLLAPSE_RE = re.compile(r"[ \t]+")
 _NL_COLLAPSE_RE = re.compile(r"\n{3,}")
+
+# Statically-known local-only names / suffixes (checked with ZERO DNS in prepare()).
+_LOCAL_HOST_NAMES = ("localhost", "ip6-localhost", "ip6-loopback")
+_LOCAL_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa")
 
 _ALLOWED_TEXT_MIMES = (
     "application/json",
@@ -213,7 +218,7 @@ def _is_subpath(path, parent):
         return False
 
 
-def _build_hard_deny_paths(bline_home=None, key_file=None, config_path=None, mcp_config=None):
+def _build_hard_deny_paths(bline_home=None, key_file=None, config_path=None, mcp_config=None, web_search_api_key_file=None):
     raw = ["/proc", "/sys", "/dev"]
     home = os.path.expanduser("~")
     if home and home != "~":
@@ -231,11 +236,14 @@ def _build_hard_deny_paths(bline_home=None, key_file=None, config_path=None, mcp
         raw.append(mcp_config)
     elif bline_home:
         raw.append(os.path.join(bline_home, "mcp.json"))
+    if web_search_api_key_file:
+        raw.append(web_search_api_key_file)
     out = []
     seen = set()
     for p in raw:
         if not p or not isinstance(p, str):
             continue
+        p = os.path.expanduser(p)
         for cand in (os.path.abspath(os.path.normpath(p)), os.path.realpath(p)):
             if cand and cand != "/" and cand not in seen:
                 seen.add(cand)
@@ -501,7 +509,7 @@ def load_web_extension_config(config_path=None, bline_home=None, key_file=None):
     else:
         mcp_config = None
 
-    hard_deny = _build_hard_deny_paths(eff_home, key_file, eff_path, mcp_config)
+    hard_deny = _build_hard_deny_paths(eff_home, key_file, eff_path, mcp_config, search_key_file)
     return WebExtensionConfig(
         enabled=True,
         config_path=eff_path,
@@ -654,6 +662,78 @@ def domain_allowed(host, allowed_domains):
         elif h == d:
             return True
     return False
+
+
+def _parse_static_ipv4(text):
+    """Parse IPv4 in every shorthand form (1.2.3.4, 127.1, 0x7f.0.0.1, 0177.0.0.1, 2130706433) with ZERO DNS."""
+    s = str(text or "").strip()
+    if not s or not re.fullmatch(r"[0-9a-fA-FxX.]+", s):
+        return None
+    parts = s.split(".")
+    if not parts or len(parts) > 4 or any(p == "" for p in parts):
+        return None
+    vals = []
+    for p in parts:
+        try:
+            if p.lower().startswith("0x"):
+                v = int(p, 16)
+            elif len(p) > 1 and p[0] == "0":
+                v = int(p, 8)
+            else:
+                v = int(p, 10)
+        except ValueError:
+            return None
+        if v < 0 or v > 0xFFFFFFFF:
+            return None
+        vals.append(v)
+    if len(vals) == 1:
+        vals = [(vals[0] >> 24) & 0xFF, (vals[0] >> 16) & 0xFF, (vals[0] >> 8) & 0xFF, vals[0] & 0xFF]
+    else:
+        while len(vals) < 4:
+            vals.insert(-1, 0)
+    if any(v > 0xFF for v in vals):
+        return None
+    try:
+        return ipaddress.IPv4Address(bytes(vals))
+    except (ValueError, OSError):
+        return None
+
+
+def static_host_refusal(host, allow_loopback=False):
+    """Purely static SSRF pre-check (NO resolver, NO DNS). Returns (code, message) or None when allowed.
+
+    Refuses literal IPv4/IPv6 (all shorthand forms), the local-only names, local-only TLDs/suffixes, and
+    single-label hosts, so `http://169.254.169.254/` and `http://localhost/` fail before any Ask card.
+    """
+    h = str(host or "").strip().strip(".").lower()
+    if not h:
+        return ("ssrf_blocked", "refused an empty host")
+    if "%" in h:
+        return ("ssrf_blocked", "refused a scoped/zone-id host")
+    ip = None
+    if ":" in h:
+        bare = h[1:-1] if (h.startswith("[") and h.endswith("]")) else h
+        try:
+            ip = ipaddress.IPv6Address(bare)
+        except ValueError:
+            ip = None
+    else:
+        ip = _parse_static_ipv4(h)
+    if ip is not None:
+        ip_text = str(ip)
+        why, is_lb = address_refusal(ip_text)
+        if why and not (allow_loopback and is_lb):
+            return ("ssrf_blocked", "refused literal IP %s: %s" % (ip_text, why))
+        return None
+    if h in _LOCAL_HOST_NAMES:
+        if allow_loopback and h == "localhost":
+            return None
+        return ("ssrf_blocked", "refused local host name %r" % h)
+    if any(h.endswith(suf) for suf in _LOCAL_HOST_SUFFIXES):
+        return ("ssrf_blocked", "refused local-only domain %r" % h)
+    if "." not in h:
+        return ("ssrf_blocked", "refused single-label host %r (needs a fully-qualified name)" % h)
+    return None
 
 
 def split_and_validate_url(url, allowed_domains=()):
@@ -860,15 +940,26 @@ class WebFetcher:
         extra_headers=None,
         allowed_domains=None,
         enforce_ssrf=True,
+        allow_origin=None,
         max_bytes=None,
         timeout_s=None,
         cancel=None,
     ):
-        """Fetch raw HTTP(S) bytes safely. Returns dict {status, final_url, content_type, body, headers}."""
+        """Fetch raw HTTP(S) bytes safely. Returns dict {status, final_url, content_type, body, headers}.
+
+        `allow_origin` (an `(scheme, host, port)` tuple) exempts ONLY hop 0 on that exact admin-configured
+        origin from the loopback-blocking SSRF gate (local SearXNG). Every other hop — including ANY
+        cross-origin redirect — still runs the full `resolve_allowed()` gate with IP pinning.
+        """
         domains = self.allowed_domains if allowed_domains is None else tuple(allowed_domains)
         cap = self.max_bytes if max_bytes is None else int(max_bytes)
         tout = self.timeout_s if timeout_s is None else float(timeout_s)
         deadline = time.monotonic() + max(0.1, tout)
+        if allow_origin is not None:
+            try:
+                allow_origin = (str(allow_origin[0]).lower(), str(allow_origin[1]).lower(), int(allow_origin[2]))
+            except (TypeError, ValueError, IndexError):
+                allow_origin = None
 
         cur_url = url
         orig_origin = None
@@ -884,7 +975,9 @@ class WebFetcher:
             if orig_origin is None:
                 orig_origin = cur_origin
 
-            if enforce_ssrf:
+            # Hop 0 on the admin-configured origin may be loopback; every other hop is fully gated.
+            exempt_origin = allow_origin is not None and cur_origin == allow_origin
+            if enforce_ssrf and not exempt_origin:
                 pinned = resolve_allowed(
                     u["host"],
                     u["port"],
@@ -1287,8 +1380,21 @@ class WebSearcher:
             sep = "&" if "?" in self.search_url else "?"
             params = {"q": q, "format": "json"} if self.mode == "searxng" else {"q": q}
             url = self.search_url + sep + urllib.parse.urlencode(params)
-            # Admin-configured search_url may intentionally live on loopback (e.g. local SearXNG).
-            res = self.fetcher.fetch_raw(url, extra_headers=hdrs, allowed_domains=(), enforce_ssrf=False, cancel=cancel)
+            # The admin-configured search origin (which may intentionally be loopback SearXNG) is exempt
+            # on hop 0 ONLY; every redirect hop is re-checked by the full SSRF gate with IP pinning.
+            try:
+                u0 = split_and_validate_url(url, allowed_domains=())
+                allow_origin = (u0["scheme"], u0["host"], u0["port"])
+            except SsrfError:
+                allow_origin = None
+            res = self.fetcher.fetch_raw(
+                url,
+                extra_headers=hdrs,
+                allowed_domains=(),
+                enforce_ssrf=True,
+                allow_origin=allow_origin,
+                cancel=cancel,
+            )
             if res["status"] == 429:
                 self._trip_cooldown()
                 raise SsrfError("search_cooldown", "search endpoint returned HTTP 429; try again later")
@@ -1308,49 +1414,110 @@ class WebSearcher:
         return {"query": q, "mode": self.mode, "cached": False, "results": clean_results}
 
 
-# --- Once-Per-Chat Web Approval Gate (adapted from Strata strata-gate.mjs) -------------------------------
+# --- Host-Scoped Web Approval Gate (adapted from Strata strata-gate.mjs, hardened per host) -------------
 class WebApprovalGate:
-    """Requires explicit user approval on the first web call per chat/turn, then allows subsequent calls."""
+    """Approvals are scoped by `(chat_id, scope_key)` — never shared across hosts or across tools.
+
+    `scope_key` is `"host:<host>"` for `web_fetch` and `"tool:web_search"` for `web_search`, so approving
+    one host (or one tool) never grants web access to another host, another chat, or the other tool.
+    When `ctx.chat_id` is absent, approvals live in a per-context set (`ctx.web_approved_hosts`).
+    """
 
     def __init__(self, max_chats=MAX_APPROVED_CHATS):
         self.max_chats = max(16, int(max_chats))
         self._lock = threading.Lock()
-        self._approved_chats = collections.OrderedDict()
+        self._approved_chats = collections.OrderedDict()  # (chat_id, scope_key) -> monotonic ts
 
-    def is_approved(self, ctx):
+    @staticmethod
+    def scope_for_call(tool_name, args):
+        """Normalize one call into its approval scope key (`host:<host>` or `tool:<name>`)."""
+        name = str(tool_name or "").strip().lower()
+        args = args if isinstance(args, dict) else {}
+        if name == "web_search":
+            return "tool:web_search"
+        if name and name != "web_fetch" and "url" not in args:
+            return "tool:" + name
+        url = args.get("url")
+        host = ""
+        if isinstance(url, str) and url.strip():
+            try:
+                host = (split_and_validate_url(url.strip(), allowed_domains=())["host"] or "").lower()
+            except SsrfError:
+                host = ""
+            if not host:
+                try:
+                    host = (urllib.parse.urlsplit(url.strip()).hostname or "").lower()
+                except ValueError:
+                    host = ""
+        return "host:" + (host or "invalid")
+
+    @staticmethod
+    def _norm_scope(scope):
+        if not isinstance(scope, str) or not scope.strip():
+            return "tool:unknown"
+        return scope.strip().lower()
+
+    @staticmethod
+    def _ctx_scope_store(ctx):
+        """Per-context approved-scope set (used only when ctx has no chat_id)."""
+        store = getattr(ctx, "web_approved_hosts", None)
+        if not isinstance(store, set):
+            store = set()
+            try:
+                ctx.web_approved_hosts = store
+            except Exception:
+                return None
+        return store
+
+    def is_approved(self, ctx, scope=None):
+        """True only when THIS chat (or this ctx) already approved THIS exact scope key."""
         if ctx is None:
             return False
-        if getattr(ctx, "web_approved_once", False):
-            return True
+        scope = self._norm_scope(scope)
         chat_id = getattr(ctx, "chat_id", None)
         if isinstance(chat_id, str) and chat_id:
             with self._lock:
-                if chat_id in self._approved_chats:
-                    self._approved_chats.move_to_end(chat_id)
+                if (chat_id, scope) in self._approved_chats:
+                    self._approved_chats.move_to_end((chat_id, scope))
                     return True
-        return False
+            return False
+        store = self._ctx_scope_store(ctx)
+        return bool(store is not None and scope in store)
 
-    def needs_approval(self, args, ctx):
-        return not self.is_approved(ctx)
+    def needs_approval(self, args, ctx, scope=None):
+        if scope is None:
+            scope = self.scope_for_call("", args)
+        return not self.is_approved(ctx, scope)
 
-    def mark_approved(self, ctx):
+    def mark_approved(self, ctx, scope=None):
         if ctx is None:
             return
+        scope = self._norm_scope(scope)
         try:
-            ctx.web_approved_once = True
+            ctx.web_approved_once = True  # diagnostic indicator only; never grants another host/tool
         except Exception:
             pass
         chat_id = getattr(ctx, "chat_id", None)
         if isinstance(chat_id, str) and chat_id:
             with self._lock:
-                self._approved_chats[chat_id] = time.monotonic()
-                self._approved_chats.move_to_end(chat_id)
+                self._approved_chats[(chat_id, scope)] = time.monotonic()
+                self._approved_chats.move_to_end((chat_id, scope))
                 while len(self._approved_chats) > self.max_chats:
                     self._approved_chats.popitem(last=False)
+            return
+        store = self._ctx_scope_store(ctx)
+        if store is not None:
+            store.add(scope)
+
+    def approved_scopes(self, chat_id):
+        """Sorted scope keys approved for one chat (diagnostics / revoke)."""
+        with self._lock:
+            return sorted(k[1] for k in self._approved_chats if k[0] == chat_id)
 
     def revoke_chat(self, chat_id):
         with self._lock:
-            self._approved_chats.pop(chat_id, None)
+            for key in [k for k in self._approved_chats if k[0] == chat_id]:
+                self._approved_chats.pop(key, None)
 
 
 # --- Read-Only Jailed SKILL.md Loader --------------------------------------------------------------------
@@ -1481,7 +1648,8 @@ class SkillLibrary:
                 raise SkillError("not_found", "skill %r not found" % slug)
             if err in (errno.ENOTDIR, errno.EISDIR):
                 raise SkillError("not_regular", "skill %r is not a regular SKILL.md file" % slug)
-            if err != errno.ENOSYS:
+            # ENOSYS (no openat2) AND EPERM (Docker/seccomp blocked syscall) both fall back to O_NOFOLLOW.
+            if err not in (errno.ENOSYS, errno.EPERM):
                 raise SkillError("open_failed", "cannot open skill %r" % slug)
         # Step-by-step O_NOFOLLOW fallback
         sub_fd = None
@@ -1638,25 +1806,27 @@ def build_web_tools(
                 return False, ("invalid_args", "Error: 'url' must be a non-empty string")
             try:
                 u = split_and_validate_url(url, allowed_domains=config.web_allowed_domains)
-                resolve_allowed(
-                    u["host"],
-                    u["port"],
-                    resolver=eff_fetcher._resolver,
-                    allow_loopback=eff_fetcher._allow_loopback_for_test,
-                )
+                # ZERO DNS in prepare(): only static IP / local-name checks run before the Ask card.
+                # Live resolution + pinned-IP SSRF enforcement stays in exec -> fetch_text (post-approval).
+                refusal = static_host_refusal(u["host"], allow_loopback=eff_fetcher._allow_loopback_for_test)
+                if refusal is not None:
+                    raise SsrfError(refusal[0], refusal[1])
             except SsrfError as exc:
                 return False, (exc.code, "Error: %s" % exc.message)
+            scope = gate.scope_for_call("web_fetch", {"url": u["url"]})
             return True, {
                 "workspace": "web",
                 "path": u["host"],
-                "summary": "Allow web access for this chat? Fetch %s" % u["url"][:180],
-                "diff": "Web fetch target: %s\n(Approval grants web access for this chat; SSRF checks still run on every hop.)" % u["url"][:300],
-                "_prepared": {"url": u["url"]},
+                "summary": "Allow fetching from %s for this chat?" % u["host"],
+                "diff": "Web fetch target: %s\nAllow fetching from %s for this chat? Approval covers THIS host only in THIS chat (other hosts still ask; SSRF checks still run on every hop)." % (u["url"][:300], u["host"]),
+                "_prepared": {"url": u["url"], "scope": scope},
             }
 
         def exec_web_fetch(args, ctx, prepared=None):
-            gate.mark_approved(ctx)
-            url = prepared["url"] if (isinstance(prepared, dict) and "url" in prepared) else args.get("url")
+            prep = prepared if isinstance(prepared, dict) else {}
+            eff_url = prep.get("url") if prep.get("url") else args.get("url")
+            gate.mark_approved(ctx, scope=gate.scope_for_call("web_fetch", {"url": eff_url}))
+            url = eff_url
             cancel = getattr(ctx, "stop_event", None)
             try:
                 res = eff_fetcher.fetch_text(
@@ -1683,7 +1853,7 @@ def build_web_tools(
                 },
                 execute=exec_web_fetch,
                 read_only=True,
-                requires_approval=gate.needs_approval,
+                requires_approval=lambda a, c, _g=gate: _g.needs_approval(a, c, scope=_g.scope_for_call("web_fetch", a)),
                 prepare=prepare_web_fetch,
                 category="web",
             )
@@ -1726,7 +1896,7 @@ def build_web_tools(
             }
 
         def exec_web_search(args, ctx, prepared=None):
-            gate.mark_approved(ctx)
+            gate.mark_approved(ctx, scope=gate.scope_for_call("web_search", args))
             q = prepared["query"] if (isinstance(prepared, dict) and "query" in prepared) else args.get("query")
             max_r = prepared["max_results"] if (isinstance(prepared, dict) and "max_results" in prepared) else args.get("max_results")
             cancel = getattr(ctx, "stop_event", None)
@@ -1766,7 +1936,7 @@ def build_web_tools(
                 },
                 execute=exec_web_search,
                 read_only=True,
-                requires_approval=gate.needs_approval,
+                requires_approval=lambda a, c, _g=gate: _g.needs_approval(a, c, scope=_g.scope_for_call("web_search", a)),
                 prepare=prepare_web_search,
                 category="web",
             )
@@ -1850,24 +2020,47 @@ class Task4Extensions:
         self.mcp_hub = mcp_hub
         self.api_key = api_key
         self._mcp_tools_loaded = False
+        self._mcp_last_try = 0.0
+        self._mcp_retry_cooldown_s = 30.0
+        self._mcp_registered = set()
         self._lock = threading.Lock()
 
     def ensure_mcp_registered(self, runtime, tool_spec_cls=None, tool_result_cls=None):
-        """Lazily discover and register MCP tools on first Ask-mode use (zero procs/threads at startup)."""
+        """Lazily discover and register MCP tools on first Ask-mode use (zero procs/threads at startup).
+
+        `_mcp_tools_loaded` is latched ONLY when EVERY enabled server discovered cleanly. A transient
+        failure leaves it unlatched and retries after `_mcp_retry_cooldown_s` (default 30s), skipping
+        tools that are already registered.
+        """
         if self.mcp_hub is None:
             return []
         with self._lock:
             if self._mcp_tools_loaded:
                 return []
+            now = time.monotonic()
+            if self._mcp_last_try and (now - self._mcp_last_try) < float(self._mcp_retry_cooldown_s):
+                return []
+            self._mcp_last_try = now
             mcp_mod = load_mcp_lib()
             if mcp_mod is None:
                 return []
+            # We only get here once the cooldown elapsed, so put transiently-failed servers back to
+            # "idle"; otherwise McpHub.discover_tools() would skip them and the retry could never win.
+            for srv in list(self.mcp_hub.servers.values()):
+                if getattr(srv, "status", None) == "failed":
+                    srv.status = "idle"
             ts_cls = tool_spec_cls or getattr(sys.modules.get(type(runtime).__module__), "ToolSpec", ToolSpec)
             tr_cls = tool_result_cls or getattr(sys.modules.get(type(runtime).__module__), "ToolResult", ToolResult)
             specs = mcp_mod.build_mcp_tools(self.mcp_hub, ts_cls, tr_cls, api_key=self.api_key)
+            known = self._mcp_registered
             for sp in specs:
+                if sp.name in known:
+                    continue
+                known.add(sp.name)
                 runtime.register_tool(sp)
-            self._mcp_tools_loaded = True
+            servers = list(self.mcp_hub.servers.values())
+            if servers and all(getattr(s, "status", None) == "ready" for s in servers):
+                self._mcp_tools_loaded = True
             return specs
 
     def public_capabilities(self):
