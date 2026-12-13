@@ -246,6 +246,13 @@ details.reasoning .reason-body {
 .opts { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: 12.5px; color: var(--dim); }
 .opts select { width: auto; min-height: 32px; padding: 4px 8px; font-size: 13px; }
 .opts .chk { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; }
+.skills-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; color: var(--dim); }
+.skills-lbl { font-size: 11px; text-transform: uppercase; letter-spacing: .5px; color: var(--faint); font-family: var(--mono); }
+.skills-chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.skill-chip { min-height: 28px; padding: 2px 10px; font-size: 12px; border-radius: 999px; border: 1px solid var(--line); background: var(--chip); color: var(--dim); cursor: pointer; }
+.skill-chip[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+.used-skills { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.used-skill-pill { text-transform: none; letter-spacing: 0; color: var(--accent); border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
 .caret { display: inline-block; width: 7px; height: 15px; background: var(--accent); vertical-align: -2px; animation: blink 1s steps(2, start) infinite; }
 @keyframes blink { 50% { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .caret { animation: none; } }
@@ -481,6 +488,10 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
           </select>
           <span class="chk"><input type="checkbox" id="thinking-chk" checked> <label for="thinking-chk">Thinking</label></span>
         </div>
+        <div class="skills-bar" id="skills-bar" hidden>
+          <span class="skills-lbl">Skills</span>
+          <div class="skills-chips" id="skills-chips" role="group" aria-label="Read-only SKILL.md chips"></div>
+        </div>
         <div class="composer-row">
           <textarea id="prompt-input" rows="3" placeholder="Ask the local model&hellip;" aria-label="Prompt"></textarea>
           <button type="button" id="send-btn" class="primary">Send</button>
@@ -625,6 +636,7 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
   var END_HEALTH = "/health";
   var END_BENCH = "/ui/api/bench";
   var END_METRICS = "/ui/api/metrics";
+  var END_SKILLS = "/ui/api/skills";
   var BENCH_POLL_MS = 3000;    /* while a benchmark runs and the tab is visible */
   var POLL_MS = 2000;          /* §2.6: /ui/api/status polled every 2 s */
   var MAX_HISTORY = 40;        /* messages kept in the conversation sent to the model */
@@ -808,6 +820,7 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
         startPolling();
         checkStatusOnce();
         refreshModels();
+        fetchSkills();
         mxStart();
       });
     }).catch(function () {
@@ -837,6 +850,7 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     stopStream(true);
     stopPolling();
     resetMetrics();
+    resetSkills();
     wipeKey();
     state.authed = false;
     state.models = [];
@@ -1022,6 +1036,9 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
       turn.tools.appendChild(copyButton(function () { return turn.reasoning; }, "Copy thinking"));
     }
     turn.tools.appendChild(copyButton(function () { return turn.content; }, "Copy reply"));
+    if (turn.usedSkills && turn.usedSkills.length) {
+      attachUsedSkills(turn, turn.usedSkills);
+    }
   }
 
   function renderSystemMsg(text) {
@@ -1078,6 +1095,120 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
   }
 
   /* Map the UI controls onto the request fields. */
+  var skillState = { enabled: false, list: [], selected: {}, cache: {} };
+  var SKILL_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+  function renderSkillChips() {
+    var bar = $("skills-bar"), wrap = $("skills-chips");
+    if (!bar || !wrap) { return; }
+    clearNode(wrap);
+    if (!skillState.enabled || skillState.list.length === 0) {
+      setHidden(bar, true);
+      return;
+    }
+    var i;
+    for (i = 0; i < skillState.list.length; i += 1) {
+      (function (sk) {
+        var active = !!skillState.selected[sk.slug];
+        var btn = el("button", "skill-chip", sk.name || sk.slug);
+        btn.type = "button";
+        btn.setAttribute("aria-pressed", active ? "true" : "false");
+        btn.setAttribute("data-skill", sk.slug);
+        if (sk.description) { btn.title = sk.description; }
+        btn.addEventListener("click", function () { toggleSkillChip(sk.slug); });
+        wrap.appendChild(btn);
+      }(skillState.list[i]));
+    }
+    setHidden(bar, false);
+  }
+
+  function fetchSkillText(slug) {
+    if (!SKILL_SLUG_RE.test(slug)) { return Promise.resolve(null); }
+    if (skillState.cache[slug]) { return Promise.resolve(skillState.cache[slug]); }
+    return fetch(END_SKILLS + "/" + encodeURIComponent(slug), {
+      method: "GET",
+      headers: bearer(),
+      cache: "no-store"
+    }).then(function (resp) {
+      if (!resp.ok) { return null; }
+      return resp.json().then(function (obj) {
+        if (obj && typeof obj === "object" && typeof obj.content === "string") {
+          skillState.cache[slug] = obj;
+          return obj;
+        }
+        return null;
+      });
+    }).catch(function () { return null; });
+  }
+
+  function toggleSkillChip(slug) {
+    if (!skillState.enabled || !SKILL_SLUG_RE.test(slug)) { return; }
+    if (skillState.selected[slug]) {
+      delete skillState.selected[slug];
+    } else {
+      skillState.selected[slug] = true;
+      fetchSkillText(slug);
+    }
+    renderSkillChips();
+  }
+
+  function fetchSkills() {
+    fetch(END_SKILLS, { method: "GET", headers: bearer(), cache: "no-store" }).then(function (resp) {
+      if (!resp.ok) { resetSkills(); return null; }
+      return resp.json().then(function (data) {
+        skillState.enabled = !!(data && data.enabled === true);
+        skillState.list = (skillState.enabled && Array.isArray(data.skills)) ? data.skills : [];
+        renderSkillChips();
+      });
+    }).catch(function () { resetSkills(); });
+  }
+
+  function resetSkills() {
+    skillState.enabled = false;
+    skillState.list = [];
+    skillState.selected = {};
+    skillState.cache = {};
+    renderSkillChips();
+  }
+
+  function resolveActiveSkills() {
+    var picked = [];
+    var i, sk;
+    for (i = 0; i < skillState.list.length; i += 1) {
+      sk = skillState.list[i];
+      if (skillState.selected[sk.slug]) { picked.push(sk); }
+    }
+    if (picked.length === 0) { return Promise.resolve({ systemText: "", used: [] }); }
+    var jobs = [];
+    for (i = 0; i < picked.length; i += 1) { jobs.push(fetchSkillText(picked[i].slug)); }
+    return Promise.all(jobs).then(function (loaded) {
+      var blocks = [], used = [], j, item;
+      for (j = 0; j < loaded.length; j += 1) {
+        item = loaded[j];
+        if (!item || typeof item.content !== "string" || !item.content.trim()) { continue; }
+        blocks.push("### Skill: " + String(item.name || item.slug) + "\n\n" + item.content.trim());
+        used.push({ slug: item.slug, name: item.name || item.slug });
+      }
+      var sys = blocks.length
+        ? ("Active read-only B-Line skills (follow these instructions; zero code execution):\n\n" + blocks.join("\n\n---\n\n"))
+        : "";
+      return { systemText: sys, used: used };
+    });
+  }
+
+  function attachUsedSkills(turn, used) {
+    if (!turn || !turn.root || !Array.isArray(used) || used.length === 0) { return; }
+    var bar = el("div", "used-skills");
+    bar.setAttribute("aria-label", "Skills used in this reply");
+    var i;
+    for (i = 0; i < used.length; i += 1) {
+      var pill = el("span", "badge used-skill-pill", "Used skill: " + String(used[i].name || used[i].slug));
+      pill.setAttribute("data-skill", String(used[i].slug || ""));
+      bar.appendChild(pill);
+    }
+    turn.root.appendChild(bar);
+  }
+
   function buildChatBody(model, messages) {
     var body = {
       model: model,
@@ -1123,12 +1254,19 @@ details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
     state.inflight = ctrl;
     setBusy(true);
 
-    fetch(END_CHAT, {
-      method: "POST",
-      headers: bearer(),
-      body: JSON.stringify(buildChatBody(state.model, state.history.slice(-MAX_HISTORY))),
-      signal: ctrl.signal,
-      cache: "no-store"
+    resolveActiveSkills().then(function (skPack) {
+      var reqMsgs = state.history.slice(-MAX_HISTORY);
+      if (skPack && skPack.systemText) {
+        reqMsgs = [{ role: "system", content: skPack.systemText }].concat(reqMsgs);
+        turn.usedSkills = skPack.used;
+      }
+      return fetch(END_CHAT, {
+        method: "POST",
+        headers: bearer(),
+        body: JSON.stringify(buildChatBody(state.model, reqMsgs)),
+        signal: ctrl.signal,
+        cache: "no-store"
+      });
     }).then(function (resp) {
       if (!resp.ok) {
         return resp.text().then(function (t) {

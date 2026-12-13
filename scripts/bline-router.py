@@ -34,6 +34,9 @@
 # from histogram deltas) and the cards' power, busy %, clock, temperature and VRAM, one sample every 2 s; ?view=hour = the
 # last hour at 10 s (bline_ui_lib.MetricsHistory). Read-only; sampled only while it is read.
 # --no-ui turns the /ui routes off; without scripts/bline_ui_lib.py next to this script they do not exist.
+# GET /ui/assets/<name>.js (no key, fixed filename allow-list): split UI module assets.
+# GET /ui/api/skills and /ui/api/skills/<slug> (key needed): opt-in read-only SKILL.md catalog & loader
+# (bline_agent_web.py; OFF by default unless $BLINE_HOME/agent.json or --agent-config enables them; 403 when OFF).
 import argparse
 import hashlib
 import hmac
@@ -76,6 +79,28 @@ def load_ui_lib():
 
 
 UI = load_ui_lib()
+UI_ASSET_ALLOWLIST = ("theme.js", "app.js", "chat.js", "agent.js", "agent-web.js")
+
+
+def load_agent_web_lib():
+    """Load bline_agent_web.py from this script's own directory via importlib.util (works under `python3 -I`).
+    Never called under --no-ui, and skipped at startup when no agent.json exists."""
+    sys.dont_write_bytecode = True
+    path = os.path.join(HERE, "bline_agent_web.py")
+    if not os.path.isfile(path):
+        return None
+    spec = importlib.util.spec_from_file_location("bline_agent_web", path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _resolve_agent_paths(args):
+    bline_home = getattr(args, "bline_home", None) or os.environ.get("BLINE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share", "bline")
+    cfg_path = getattr(args, "agent_config", None) or os.path.join(bline_home, "agent.json")
+    return bline_home, cfg_path
 
 
 class Backend:
@@ -250,6 +275,24 @@ def make_handler(pool, key, args, tracker=None):
                                     idle_s=getattr(args, "metrics_idle", None) or UI.METRICS_IDLE_S,
                                     coarse_s=getattr(args, "metrics_coarse", None) or UI.COARSE_INTERVAL_S)
 
+    agent_web = None
+    agent_web_mod = None
+    if ui_on:
+        agent_home, agent_cfg_path = _resolve_agent_paths(args)
+        if agent_cfg_path and os.path.exists(agent_cfg_path):
+            agent_web_mod = load_agent_web_lib()
+            if agent_web_mod is not None:
+                wcfg = agent_web_mod.load_web_extension_config(
+                    config_path=agent_cfg_path,
+                    bline_home=agent_home,
+                    key_file=getattr(args, "key_file", None),
+                )
+                if wcfg.error:
+                    sys.stderr.write("bline-router: agent extensions disabled (%s)\n" % wcfg.error)
+                    sys.stderr.flush()
+                elif wcfg.enabled:
+                    agent_web = agent_web_mod.create_task4_extensions(wcfg, api_key=key)
+
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         # TCP_NODELAY towards the client: a stream is many small writes, and Nagle's algorithm held some of them back
@@ -352,6 +395,43 @@ def make_handler(pool, key, args, tracker=None):
             self._send(200, payload, extra=dict(UI.UI_SECURITY_HEADERS))
             return self._log(200, None, t0)
 
+        def _serve_ui_asset(self, name, t0):
+            # Static JS assets served strictly from UI_ASSET_ALLOWLIST next to --ui-path (zero traversal).
+            if name not in UI_ASSET_ALLOWLIST:
+                self._err(404, "not found", "NotFoundError")
+                return self._log(404, None, t0)
+            asset_path = os.path.join(os.path.dirname(os.path.abspath(args.ui_path)), name)
+            try:
+                raw = UI.load_ui_html(asset_path)
+            except OSError:
+                self._err(404, "UI asset not found", "NotFoundError")
+                return self._log(404, None, t0)
+            self._send(200, raw=raw, ctype="text/javascript; charset=utf-8", extra=dict(UI.UI_SECURITY_HEADERS))
+            return self._log(200, None, t0)
+
+        def _serve_skills(self, path, t0):
+            # Opt-in read-only SKILL.md catalog & loader. Bearer auth checked BEFORE anything else.
+            if not self._authorized():
+                self._err(401, "invalid or missing API key", "authentication_error", {"WWW-Authenticate": "Bearer"})
+                return self._log(401, None, t0)
+            hdrs = dict(UI.UI_SECURITY_HEADERS)
+            if agent_web is None or not agent_web.config.skills_enabled or agent_web.skills is None:
+                self._err(403, "skills are disabled; enable skills_enabled in agent.json", "agent_disabled", hdrs)
+                return self._log(403, None, t0)
+            if path in ("/ui/api/skills", "/ui/api/skills/"):
+                items = agent_web.skills.list_skills(api_key=key)
+                self._send(200, {"enabled": True, "skills": items}, extra=hdrs)
+                return self._log(200, None, t0)
+            raw_slug = urllib.parse.unquote(path[len("/ui/api/skills/"):])
+            try:
+                sk = agent_web.skills.load_skill(raw_slug, api_key=key)
+            except agent_web_mod.SkillError as exc:
+                st = 404 if exc.code in ("not_found", "skills_missing") else 400
+                self._err(st, exc.message, exc.code, hdrs)
+                return self._log(st, None, t0)
+            self._send(200, sk, extra=hdrs)
+            return self._log(200, None, t0)
+
         def do_GET(self): self._handle()
         def do_POST(self): self._handle()
         def do_HEAD(self): self._handle()
@@ -400,6 +480,10 @@ def make_handler(pool, key, args, tracker=None):
                     self._err(401, "invalid or missing API key", "authentication_error", {"WWW-Authenticate": "Bearer"})
                     return self._log(401, None, t0)
                 return self._serve_metrics(t0)
+            if path.startswith("/ui/assets/") and ui_on and self.command in ("GET", "HEAD"):
+                return self._serve_ui_asset(path[len("/ui/assets/"):], t0)
+            if (path == "/ui/api/skills" or path.startswith("/ui/api/skills/")) and ui_on and self.command in ("GET", "HEAD"):
+                return self._serve_skills(path, t0)
             if not path.startswith("/v1/") and path != "/router/status":
                 self._err(404, "not found", "NotFoundError")
                 return self._log(404, None, t0)
@@ -581,6 +665,8 @@ def main():
     ap.add_argument("--no-ui", action="store_true", help="do not serve /ui and its /ui/api routes (status, models, bench, metrics)")
     ap.add_argument("--bench-bin", default=None, help="the xenithium-bench binary the Benchmark tab runs (default <repo>/build/xenithium-bench)")
     ap.add_argument("--bench-runs", default=None, help="where its runs go (default $XEN_BENCH_RUNS, else ~/.xenithium/bench/runs)")
+    ap.add_argument("--bline-home", default=None, help="B-Line state folder (locates optional agent.json and skills/ directory)")
+    ap.add_argument("--agent-config", default=None, help="opt-in agent.json path (OFF by default when absent)")
     args = ap.parse_args()
     if args.key_file_display is None:
         args.key_file_display = args.key_file
