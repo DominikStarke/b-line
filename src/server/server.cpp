@@ -1690,7 +1690,7 @@ struct Server::Impl final : core::EventSink {
       text::ChatOptions opt;
       const Value* kw = r.get_object("chat_template_kwargs");
       Value alias_effort;  // shared with the offline token tool (server/chat_request.hpp)
-      const Value* et = chat_reasoning_options(r, kw, opt, alias_effort);
+      const Value* et = chat_reasoning_options(r, kw, opt, alias_effort, cfg.default_thinking);  // + --default-thinking
       opt.enable_thinking = text::flag_of(et);
       opt.preserve_thinking = text::flag_of(kw ? kw->get("preserve_thinking") : nullptr);
       opt.kwargs = kw;
@@ -1949,7 +1949,7 @@ struct Server::Impl final : core::EventSink {
     sp.reasoning_open = chat && thinking;
     // the request's reasoning-token budget (per-effort table; a request's own thinking_token_budget wins)
     if (chat && (cfg.thinking.on || (r.get("thinking_token_budget") && r.get("thinking_token_budget")->is_number())))
-      sp.thinking_budget = thinking_budget_for(cfg.thinking, r, !thinking);
+      sp.thinking_budget = thinking_budget_for(cfg.thinking, r, !thinking, default_effort_of(cfg.default_thinking));
     if (fast_on && !(r.get("thinking_token_budget") && r.get("thinking_token_budget")->is_number()))
       sp.thinking_budget = fast_preset_budget(sp.thinking_budget == -2 ? cfg.engine_thinking_budget : sp.thinking_budget, sp.thinking_budget);  // the fast preset: half the thinking budget (an own budget is kept)
     // the prefix cache's mark of a chat request = where its last message header (the generation
