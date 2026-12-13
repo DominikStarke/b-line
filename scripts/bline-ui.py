@@ -89,9 +89,12 @@ def main():
     ap.add_argument("--connect-timeout", type=float, default=5.0)
     ap.add_argument("--read-timeout", type=float, default=3600.0, help="seconds the copy may stay silent mid-answer")
     ap.add_argument("--client-timeout", type=float, default=120.0, help="seconds a silent client is dropped after")
-    ap.add_argument("--no-ui", action="store_true", help="do not serve /ui and its /ui/api routes (status, models, bench, metrics)")
+    ap.add_argument("--no-ui", action="store_true", help="do not serve /ui and its /ui/api routes (status, models, bench, metrics, chats, presets)")
     ap.add_argument("--bench-bin", default=None, help="the xenithium-bench binary the Benchmark tab runs (default <repo>/build/xenithium-bench)")
     ap.add_argument("--bench-runs", default=None, help="where its runs go (default $XEN_BENCH_RUNS, else ~/.xenithium/bench/runs)")
+    ap.add_argument("--bline-home", default=None, help="B-Line state folder for chats/ and presets.json (default $BLINE_HOME, else ~/.local/share/bline)")
+    ap.add_argument("--chat-storage", choices=("auto", "disk", "browser"), default="auto",
+                    help="chat persistence mode: auto (disk on loopback, browser-local on non-loopback), disk, or browser")
     args = ap.parse_args()
     host, _, port = args.listen.rpartition(":")
     if not port.isdigit() or not host or ":" in host:

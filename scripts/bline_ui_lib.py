@@ -34,12 +34,15 @@
 #                                only while someone reads it
 
 import collections
+import errno
 import http.client
 import importlib.util
+import ipaddress
 import json
 import math
 import os
 import re
+import stat
 import subprocess
 import sys
 import threading
@@ -55,7 +58,10 @@ __all__ = [
     "scrape_copy_metrics",
     "build_status_payload",
     "load_ui_html",
+    "load_ui_asset",
     "load_sibling",
+    "is_loopback_host",
+    "UI_ASSET_ALLOWLIST",
     "UI_SECURITY_HEADERS",
     "CSP",
     "WINDOW_S",
@@ -70,16 +76,19 @@ __all__ = [
     "hist_quantile",
 ]
 
-# --- section 2.4: GET /ui static shell headers (exact strings from the spec) ---
+# --- Split-asset CSP: no 'unsafe-inline' in script-src (all JS served via /ui/assets/<name>.js) ---
 CSP = (
-    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-    "connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'"
+    "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "connect-src 'self'; img-src 'self' data: blob:; frame-ancestors 'none'; "
+    "base-uri 'none'; form-action 'none'"
 )
 UI_SECURITY_HEADERS = {
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
     "Content-Security-Policy": CSP,
 }
+UI_ASSET_ALLOWLIST = ("theme.js", "app.js", "chat.js", "agent.js")
+MAX_UI_ASSET_BYTES = 4 * 1024 * 1024
 
 # 6 s sliding window (parent spec: "6 s sliding window of (monotonic_ts,
 # generation_tokens_total) per backend").
@@ -627,6 +636,54 @@ def load_ui_html(path):
     files; the serving route decides how to degrade (404)."""
     with open(path, "rb") as f:
         return f.read()
+
+
+def load_ui_asset(ui_path, name):
+    """Read one static JS asset from UI_ASSET_ALLOWLIST next to `ui_path`.
+    Uses O_DIRECTORY + O_NOFOLLOW + O_NONBLOCK + fstat(S_ISREG) so path traversal,
+    symlinks, and non-regular files can never escape the UI directory."""
+    if not isinstance(name, str) or name not in UI_ASSET_ALLOWLIST:
+        raise FileNotFoundError(errno.ENOENT, "UI asset not in allow-list", name)
+    ui_dir = os.path.dirname(os.path.abspath(ui_path))
+    dir_fd = os.open(ui_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_UI_ASSET_BYTES:
+            raise OSError(errno.EINVAL, "refusing non-regular or oversized UI asset")
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_UI_ASSET_BYTES:
+                raise OSError(errno.EFBIG, "UI asset exceeds size limit")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def is_loopback_host(host):
+    """True when `host` is a loopback bind address (127.0.0.1, localhost, ::1, 127/8)."""
+    if not isinstance(host, str):
+        return False
+    h = host.strip().lower()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    if not h:
+        return False
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
 
 
 def load_sibling(module_name):
