@@ -70,6 +70,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO_DIR = os.path.dirname(HERE)   # the repo root: the model picker CLI and its catalog live under <repo>/scripts
 
 
+def turn_limit_text(limit):
+    """A body cap as the client can read it: MiB from 1 MiB up, exact bytes below it. "%d MiB" % (limit // 1048576)
+    alone prints "0 MiB" for any cap under 1 MiB, which reads as "no limit at all"."""
+    return "%d MiB" % (limit // (1024 * 1024)) if limit >= 1024 * 1024 else "%d bytes" % limit
+
+
 def load_ui_lib():
     """bline_ui_lib.py from this script's own directory, via importlib.util: the rooting that works under
     `python3 -I`, where sys.path cannot find repo-local modules. None when it is not installed; every UI
@@ -823,8 +829,8 @@ def make_handler(pool, key, args, tracker=None):
                 max_turn = AGENT_TURN_MAX_BODY if MAX_BODY < 0 else min(AGENT_TURN_MAX_BODY, MAX_BODY)
                 if n <= 0 or n > max_turn:
                     st = 413 if n > max_turn else 400
-                    self._send(st, {"error": {"message": "agent turn body missing or exceeds %d MiB limit"
-                                                          % (max_turn // (1024 * 1024)),
+                    self._send(st, {"error": {"message": "agent turn body missing or exceeds %s limit"
+                                                          % turn_limit_text(max_turn),
                                               "type": "invalid_request_error", "code": st}}, extra=sec)
                     return self._log(st, None, t0)
                 raw = self.rfile.read(n)
@@ -1088,23 +1094,34 @@ def make_handler(pool, key, args, tracker=None):
                 sys.stderr.write("bline-router: shutdown: %s failed: %s\n" % (what, type(e).__name__))
                 sys.stderr.flush()
 
+        def _killpg_quiet(pgid, sig):
+            """Signal a whole process group. A group whose last member is already reaped is the outcome asked for,
+            not a failure: os.killpg then raises ProcessLookupError (ESRCH), and logging that on every clean stop
+            buries the one shutdown line that matters."""
+            try:
+                os.killpg(pgid, sig)
+            except ProcessLookupError:
+                pass
+
         def _stop_bench():
             if bench is None:
                 return
             pgid = None
             proc = getattr(bench, "proc", None)
             pid = getattr(proc, "pid", None)
-            if pid is not None:
+            if proc is not None and pid is not None and proc.poll() is None:
+                # a benchmark that already exited has no group left to signal; polling here is what keeps the
+                # SIGKILL below from meeting an empty group on every normal stop
                 try:
                     pgid = os.getpgid(pid)   # its own session leader, so its group is its pid
                 except OSError:
                     pgid = None
             if pgid is not None:
-                _step("bench group SIGTERM", lambda: os.killpg(pgid, signal.SIGTERM))
+                _killpg_quiet(pgid, signal.SIGTERM)
             _step("bench.stop", bench.stop)
             # anything the benchmark spawned in that session is gone with it (the leader is reaped by stop())
             if pgid is not None:
-                _step("bench group SIGKILL", lambda: os.killpg(pgid, signal.SIGKILL))
+                _killpg_quiet(pgid, signal.SIGKILL)
 
         _step("agent_web.close", agent_web.close if agent_web is not None else None)
         _step("bench", _stop_bench)

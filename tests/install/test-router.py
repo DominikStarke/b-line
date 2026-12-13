@@ -400,15 +400,19 @@ try:
                 "time.sleep(300)\n")
     os.chmod(bench_script, 0o755)
     UI_SCRIPT = os.path.join(HERE, "..", "..", "scripts", "bline-ui.py")
+    errfiles = []   # kept open: the child writes its teardown log here, the test reads it after the exit
     for tag, script in (("router", ROUTER), ("ui", UI_SCRIPT)):
         open(pidfile, "w").write("")
         runs = os.path.join(work, "runs-" + tag)
         os.makedirs(runs, exist_ok=True)
         bport, _ = backend(tag + "14")
         rp = free_port()
+        errf = os.path.join(work, "sigterm-%s.err" % tag)
+        errh = open(errf, "w")
+        errfiles.append(errh)
         p = spawn([sys.executable, "-I", script, "--listen", "127.0.0.1:%d" % rp, "--key-file", keyfile,
                    "--health-interval", "0.5", "--health-fails", "1", "--backend", "http://127.0.0.1:%d" % bport,
-                   "--bench-bin", bench_script, "--bench-runs", runs], stderr=subprocess.DEVNULL,
+                   "--bench-bin", bench_script, "--bench-runs", runs], stderr=errh,
                   env=dict(os.environ, BLINE_FAKE_BENCH_PIDS=pidfile))
         wait_port(rp)
         c = http.client.HTTPConnection("127.0.0.1", rp, timeout=10)
@@ -444,6 +448,96 @@ try:
                 os.kill(x, signal.SIGKILL)
             except OSError:
                 pass
+        # the teardown log of a clean stop: a benchmark that died on the SIGTERM is the desired outcome, so no
+        # ProcessLookupError and no "shutdown: bench ..." line may appear in stderr
+        err_txt = open(errf).read()
+        check("F14a %s: clean SIGTERM teardown logs no ProcessLookupError and no 'shutdown: bench' line" % tag,
+              "ProcessLookupError" not in err_txt and "shutdown: bench" not in err_txt, err_txt[-400:])
+
+    # --- c643 F18: a benchmark that is ONE process (no children of its own) leaves an empty process group the
+    # moment it exits on SIGTERM, and os.killpg on a group with no members raises ProcessLookupError. That used to
+    # be logged on every clean stop. The teardown must treat a dead group as success, not as an error. ----------
+    solo_script = os.path.join(work, "fake-bench-solo")
+    with open(solo_script, "w") as f:
+        f.write("#!/usr/bin/env python3\n"
+                "import os, time\n"
+                "with open(os.environ['BLINE_FAKE_BENCH_PIDS'], 'w') as fh:\n"
+                "    fh.write('%d\\n' % os.getpid())\n"
+                "time.sleep(300)\n")
+    os.chmod(solo_script, 0o755)
+    open(pidfile, "w").write("")
+    sbport, _ = backend("solo18")
+    srp = free_port()
+    serr = os.path.join(work, "sigterm-solo.err")
+    srh = open(serr, "w")
+    errfiles.append(srh)
+    sp = spawn([sys.executable, "-I", ROUTER, "--listen", "127.0.0.1:%d" % srp, "--key-file", keyfile,
+                "--health-interval", "0.5", "--health-fails", "1", "--backend", "http://127.0.0.1:%d" % sbport,
+                "--bench-bin", solo_script, "--bench-runs", os.path.join(work, "runs-solo")], stderr=srh,
+               env=dict(os.environ, BLINE_FAKE_BENCH_PIDS=pidfile))
+    wait_port(srp)
+    c = http.client.HTTPConnection("127.0.0.1", srp, timeout=10)
+    c.request("POST", "/ui/api/bench", body=json.dumps({"action": "start"}).encode(),
+              headers={"Authorization": "Bearer " + KEY, "Content-Type": "application/json"})
+    c.getresponse().read()
+    c.close()
+    end = time.time() + 5
+    solo = []
+    while time.time() < end:
+        txt = open(pidfile).read().split()
+        if len(txt) == 1:
+            solo = [int(txt[0])]
+            break
+        time.sleep(0.05)
+    check("F18: the one-process fake benchmark started in its own session",
+          len(solo) == 1 and pid_running(solo[0]), solo)
+    sp.send_signal(signal.SIGTERM)
+    try:
+        rc18 = sp.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        rc18 = "still running after 5 s"
+        sp.kill()
+        sp.wait()
+    check("F18: SIGTERM ends the server cleanly (exit 0) with a one-process benchmark", rc18 == 0, rc18)
+    err18 = open(serr).read()
+    check("F18: a clean stop of a one-process benchmark logs no ProcessLookupError and no 'shutdown: bench' line",
+          "ProcessLookupError" not in err18 and "shutdown: bench" not in err18, err18[-400:])
+
+    # --- c643 F18b: with XEN_ROUTER_MAX_BODY capped below 1 MiB the agent-turn 413 must name the limit in bytes:
+    # "%d MiB" % (max_turn // 1048576) prints "0 MiB" for any cap under 1 MiB. Over HTTP the generic body cap
+    # (n > MAX_BODY, refused before the route is reached) answers first, so the agent-turn wording is checked on
+    # the module's own formatter; the request below proves the sub-1 MiB cap is honoured end to end. -----------
+    bb18, _ = backend("b18b")
+    rb18 = free_port()
+    pb18 = spawn([sys.executable, "-I", ROUTER, "--listen", "127.0.0.1:%d" % rb18, "--key-file", keyfile,
+                  "--backend", "http://127.0.0.1:%d" % bb18] + agent_setup("f18b"),
+                 env=dict(os.environ, XEN_ROUTER_MAX_BODY=str(512 * 1024)))
+    wait_port(rb18)
+    sb = socket.create_connection(("127.0.0.1", rb18), timeout=10)
+    sb.settimeout(2.0)
+    # the cap is checked from Content-Length before the body is read, so the header alone is enough
+    sb.sendall(("POST /ui/api/agent/turn HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\n"
+                "Content-Type: application/json\r\nContent-Length: 600000\r\n\r\n" % KEY).encode())
+    buf18 = b""
+    try:
+        while len(buf18) < 8192:
+            more = sb.recv(4096)
+            if not more:
+                break
+            buf18 += more
+            if b"\r\n\r\n" in buf18 and len(buf18) > 200:
+                break
+    except OSError:
+        pass   # the server may close, or go quiet after the answer: what arrived is what the client saw
+    sb.close()
+    check("F18b: a 600000-byte agent turn under a 512 KiB cap is refused 413 and never says '0 MiB'",
+          buf18.startswith(b"HTTP/1.1 413") and b"0 MiB" not in buf18, buf18[:200])
+    check("F18b: the agent-turn cap reads '36 MiB' at 36 MiB and exact bytes under 1 MiB (never '0 MiB')",
+          mod.turn_limit_text(36 * 1024 * 1024) == "36 MiB"
+          and mod.turn_limit_text(1024 * 1024) == "1 MiB"
+          and mod.turn_limit_text(512 * 1024) == "524288 bytes"
+          and mod.turn_limit_text(1048575) == "1048575 bytes",
+          [mod.turn_limit_text(x) for x in (36 * 1024 * 1024, 1024 * 1024, 512 * 1024, 1048575)])
 
     # key file empty -> refuses to start
     open(os.path.join(work, "empty"), "w").write("\n")
