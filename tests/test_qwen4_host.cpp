@@ -32,6 +32,7 @@
 
 #include "xenithium/arch/qwen38/arch.hpp"
 #include "xenithium/arch/qwen38/experts.hpp"
+#include "xenithium/arch/qwen38/serve_policy.hpp"
 #include "xenithium/kernels/attention/qsa_ref.hpp"
 #include "xenithium/kernels/embed/ple_ref.hpp"
 #include "xenithium/kernels/pack.hpp"
@@ -466,6 +467,56 @@ void baked_w8() {
   const double gib = b.expert_bytes * static_cast<double>(b.experts_per_card) / (1ull << 30);
   expect(b.expert_bytes == 3158016.0 && b.experts_per_card == 5120 && gib > 15.0 && gib < 15.1 && b.kv_bytes_per_token == 4680.0,
          "w8: TP2 budget: 3,158,016 bytes per expert, 5,120 per card = " + std::to_string(gib) + " GiB; KV 4,680 B / token as int4");
+  // four cards: a quarter of the columns per card (795,648 bytes a blob); 2,560 per card = 7.53 GiB, every expert fits;
+  // KV as at TP2 (4,680 B / token per card)
+  expect(k::moe_w8_layout(c.hidden, c.moe_inter / 4).bytes == 795648, "w8: a TP4 card's blob = 795,648 bytes (a quarter of the columns)");
+  {
+    const auto tl = k::moe_w8_layout(c.hidden, c.moe_inter / 4);
+    expect(tl.bytes == 795648 && tl.gu_codes == 0 && tl.dn_codes == 524288 && tl.gu_scales == 786432 && tl.dn_scales == 787456,
+           "w8: TP4 per-card blob layout: gate|up 512 KiB, down 256 KiB, scales 1 KiB + 8 KiB");
+  }
+  p.cards = 4, p.context = 524288, p.seqs = 4;
+  const m::Budget b4 = arch->budget(ck, p);
+  const double gib4 = b4.expert_bytes * static_cast<double>(b4.experts_per_card) / (1ull << 30);
+  expect(b4.experts_per_card == 2560 && gib4 > 7.5 && gib4 < 7.6 && b4.hot_experts_fit == b4.experts_per_card && b4.kv_bytes_per_token == 4680.0,
+         "w8: TP4 budget: 3,158,016 bytes per expert, 2,560 per card = " + std::to_string(gib4) + " GiB (every expert fits); KV 4,680 B / token");
+  {  // serve policy: four cards accepted with 32-row steps (int4 still 64); --step-rows 64 refused; one card still refused
+    xenithium::serve::Options o;
+    o.tp = 4;
+    bool tp4_ok = true;
+    try {
+      q38::check_expert_forms(o, c);
+    } catch (const std::exception &) {
+      tp4_ok = false;
+    }
+    const bool sr_ok = q38::q38_step_rows(o, c.wfmt) == k::kStepRows32 && q38::q38_step_rows(o, q38::ExpertFormat::w4g128) == k::kStepRows64 &&
+                       q38::prefill_moe_of(o, c) == "w8a16";
+    o.step_rows = 64;
+    bool sr_refused = false;
+    try {
+      q38::check_expert_forms(o, c);
+    } catch (const xenithium::serve::OptionError &e) {
+      sr_refused = std::string(e.what()).find("--step-rows 64") != std::string::npos;
+    }
+    o.step_rows = 32;
+    bool sr32_ok = true;
+    try {
+      q38::check_expert_forms(o, c);
+    } catch (const std::exception &) {
+      sr32_ok = false;
+    }
+    o.step_rows = 0;
+    o.tp = 1;
+    bool tp1_refused = false;
+    try {
+      q38::check_expert_forms(o, c);
+    } catch (const xenithium::serve::OptionError &e) {
+      tp1_refused = std::string(e.what()).find("XEN_W8_ONE_CARD") != std::string::npos;
+    }
+    expect(tp4_ok && sr_ok && sr_refused && sr32_ok && tp1_refused,
+           "w8 TP4 policy: four cards accepted; default step rows 32 (int4 still 64); --step-rows 64 refused; --step-rows 32 accepted; one card "
+           "still refused; prefill form w8a16");
+  }
   p.cards = 1;
   const m::Budget b1 = arch->budget(ck, p);
   expect(b1.hot_experts_fit < b1.experts_per_card, "w8: one card does not hold every int8 expert at 1M context (" + std::to_string(b1.hot_experts_fit) + " of " +

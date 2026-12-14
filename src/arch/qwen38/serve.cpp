@@ -16,6 +16,7 @@
 #include "xenithium/arch/common/drafter_archs.hpp"
 #include "xenithium/arch/common/vision.hpp"
 #include "xenithium/arch/qwen38/model.hpp"
+#include "xenithium/arch/qwen38/serve_policy.hpp"
 #include "xenithium/arch/qwen38/step_model.hpp"
 #include "xenithium/arch/qwen38/step_vram.hpp"
 #include "xenithium/rt/fabric.hpp"
@@ -36,44 +37,7 @@ namespace {
 
 constexpr int kDenseOneDnnRows = 1024;  // rows per call from which the int8 trunk runs on oneDNN
 
-// The rows a decode step may carry when --step-rows is 0 (the model's default). Four cards keep the 64-row shape by
-// default: the budget follows the stream count (StepModelAdapter::step_rows_at: 16 rows below 6 streams, 32 from 6,
-// 64 from 9), so few streams keep their narrow steps. 128-row steps are opt-in via --step-rows 128 / XEN_STEP_ROWS=128
-// (four cards only; 16+ streams use 128 rows so speculative decoding stays active at 64 users and hits depth-7 at 16).
-// One and two cards keep 16 (their wider steps are opt-in up to 32).
-constexpr int kDefaultStepRows = kernels::kStepRows16, kDefaultStepRowsTp4 = kernels::kStepRows64;
-int step_rows_of(const serve::Options &o) { return o.step_rows_or(o.tp == 4 ? kDefaultStepRowsTp4 : kDefaultStepRows); }
-
-// The prefill experts' form when --prefill-moe is auto. Four cards take W4A8: their block kernels read int8 x and h on
-// s8 x s4 DPAS (prompt read +3.1..3.4 % over w4a16 at 32K-128K, KL to the reference 0.038 against w4a16's 0.047). Two
-// cards keep w4a16: their W4A8 blocks read the prompt at the same speed (the cold experts' reads set the pace there) and
-// change the numerics. One card's W4A8 is the older per-segment form, slower than the W4A16 blocks.
-// int8-row experts (Config::wfmt w8r1) have one form, W8A16: auto, w8a16 and w4a16 (bf16 activations) all name it.
-std::string_view prefill_moe_of(const serve::Options &o, const Config &c) {
-  if (c.wfmt == ExpertFormat::w8r1) return "w8a16";
-  if (o.prefill_moe != "auto") return o.prefill_moe;
-  return o.tp == 4 ? "w4a8" : "w4a16";
-}
-
-// The expert-form flags against the checkpoint's expert format: int8 rows (w8r1) run W8A16 only, on two cards (one card
-// holds 30.1 GiB of int8 experts in its 31.3 GiB: refused unless XEN_W8_ONE_CARD=1, which leaves most of them in host
-// RAM, read over PCIe every step); w8a16 asks for int8 experts. --decode-moe w4a16 (the default) names bf16 activations,
-// so it stands for W8A16 on an int8 checkpoint.
-void check_expert_forms(const serve::Options &o, const Config &c) {
-  if (c.wfmt != ExpertFormat::w8r1) {
-    if (o.decode_moe == "w8a16" || o.prefill_moe == "w8a16")
-      throw serve::OptionError("--decode-moe / --prefill-moe w8a16: this checkpoint's experts are int4 (w4g128); w8a16 needs the int8 bake (xenithium-bake rtn --bits 8, scripts/b70/bake.sh BITS=8)");
-    return;
-  }
-  if (o.decode_moe == "w4a8") throw serve::OptionError("--decode-moe w4a8: this checkpoint's experts are int8 rows (w8r1), which run W8A16 only (--decode-moe auto|w8a16|w4a16)");
-  if (o.prefill_moe == "w4a8" || o.prefill_moe == "w4a16-fast")
-    throw serve::OptionError("--prefill-moe " + o.prefill_moe + ": this checkpoint's experts are int8 rows (w8r1), which run W8A16 only (--prefill-moe auto|w8a16|w4a16)");
-  if (o.moe_cpu != "off") throw serve::OptionError("--moe-cpu " + o.moe_cpu + ": the CPU path reads int4 experts; with int8 experts (w8r1) every expert stays on the two cards (--moe-cpu off)");
-  if (o.tp == 4) throw serve::OptionError("int8 experts (w8r1) run on two cards (--tp 2)");
-  if (o.tp == 1 && !util::env_flag("XEN_W8_ONE_CARD"))
-    throw serve::OptionError("int8 experts (w8r1) need two 32 GB cards (--tp 2): on one card the experts alone take 30.1 GiB of its 31.3 GiB, so most of them "
-                             "would be read over PCIe every step. XEN_W8_ONE_CARD=1 tries it anyway (slow); the int4 bake fits one card");
-}
+// (q38_step_rows, prefill_moe_of and check_expert_forms live in serve_policy.hpp, host-testable.)
 
 // --vision 1 (serve::vision_plan): the tower's VRAM kept free through the reserve while the hot experts fill the cards;
 // the tower loads after the model.
@@ -86,7 +50,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   check_expert_forms(o, tc0);
   ModelOptions mo;
   mo.slots = o.slots;
-  const int sr = step_rows_of(o);
+  const int sr = q38_step_rows(o, tc0.wfmt);
   mo.step_rows_cap = sr > kernels::kStepRows64 ? kernels::kMaxRows : sr > kernels::kStepRows32 ? kernels::kStepRows64 : 0;  // 64 / 128-row steps (four cards)
   mo.context = o.context;
   mo.yarn_tiers = o.yarn_tiers == "on";  // YaRN per request past the trained positions
@@ -197,7 +161,7 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   oo.hot_rank.clear();  // the ranking does not move the counts
   const ModelOptions mo = model_options(oo, cfg);
   const auto c = Config::parse(cfg);
-  const int sr = step_rows_of(o);
+  const int sr = q38_step_rows(o, c.wfmt);
   double step128_extra_gib = 0.0;
   if (sr > kernels::kStepRows64) {
     StepVramSpec sv;
@@ -351,7 +315,7 @@ class Backend final : public serve::Backend {
                    kPfGraphRecordAt, kPfGraphsMax);
     adapter_ = std::make_unique<StepModelAdapter>(*model_);
     adapter_->set_depth(o_.mtp_depth);
-    adapter_->set_step_rows(step_rows_of(o_));  // --step-rows / XEN_STEP_ROWS, 0 = this setup's default
+    adapter_->set_step_rows(q38_step_rows(o_, m.config().wfmt));  // --step-rows / XEN_STEP_ROWS, 0 = this setup's default
     if (o_.rows32_from > 0) {  // --rows32-from
       if (adapter_->max_rows() < kernels::kStepRows32) throw serve::OptionError("--rows32-from needs 32-row steps (--step-rows 32 or 64)");
       adapter_->set_rows32_from(o_.rows32_from);
