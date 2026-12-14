@@ -99,6 +99,13 @@ exec python3 -I "$FAKE_BACKEND" --port "$PORT" --host "$HOST" --name "e2e-$PORT"
 BUILD_SH = """#!/usr/bin/env bash
 # fake build.sh: honours BUILD like the real one; writes a fake engine tagged FAKE_ENGINE_TAG and a
 # .engine-mode file ("crash" when the FAKE_NEW_CRASH marker exists). FAKE_BUILD_FAIL marker: exit 1.
+# Also logs layout env vars to FAKE_ENV_DUMP if set and prints Ninja-style progress lines.
+if [ -n "${FAKE_ENV_DUMP:-}" ]; then
+  printf 'NEO=%s|ZE=%s|ONEAPI=%s|DNNL=%s\\n' "${NEO_DIR:-}" "${ZE_LOADER_DIR:-}" "${XEN_ONEAPI:-}" "${XEN_DNNL_ROOT:-}" > "$FAKE_ENV_DUMP"
+fi
+echo "-- Configuring done"
+echo "[1/3] Building CXX object engine.o"
+echo "[3/3] Linking CXX executable xenithium-server"
 [ -n "${FAKE_BUILD_FAIL:-}" ] && [ -e "$FAKE_BUILD_FAIL" ] && { echo "fake compile error" >&2; exit 1; }
 mkdir -p "$BUILD"
 printf '%s' "${FAKE_ENGINE_TAG:-E1}" > "$BUILD/xenithium-server"
@@ -107,6 +114,7 @@ chmod +x "$BUILD/xenithium-server"
 mode=ok
 [ -n "${FAKE_NEW_CRASH:-}" ] && [ -e "$FAKE_NEW_CRASH" ] && mode=crash
 printf '%s' "$mode" > "$BUILD/.engine-mode"
+echo "100% tests passed, 0 tests failed out of 52"
 """
 
 LOCK_HOLDER = """
@@ -473,6 +481,20 @@ upd = sorted(d for d in dirs if d.startswith("update-"))
 check("prune_backups: the recorded success and the newest stay, the old ones go",
       rc == 0 and marker_after in dirs and marker_after == upd[-1]
       and all(n not in dirs for n in old) and len(dirs) <= 2)
+
+print("== e2e 15: custom NEO_DIR/ZE_LOADER_DIR/XEN_ONEAPI/XEN_DNNL_ROOT in layout + streamed build progress log")
+with open(os.path.join(ctx["home"], "layout"), "a") as fh:
+    fh.write("neo_dir=/custom/neo-26.44.40734.8\nze_loader=/custom/ze-1.34.0\nxen_oneapi=/custom/oneapi/2026.2\nxen_dnnl_root=/custom/dnnl\n")
+push_v2(ctx, preset_change=False, ver="v5")
+env_file = os.path.join(ctx["w"], "build-env.txt")
+rc, out = run_update(ctx, [], env_extra={"FAKE_ENGINE_TAG": "E9", "FAKE_ENV_DUMP": env_file})
+ulog = os.path.join(ctx["home"], "logs", "update-build.log")
+check("layout env propagation: build.sh received NEO_DIR, ZE_LOADER_DIR, XEN_ONEAPI and XEN_DNNL_ROOT",
+      rc == 0 and os.path.isfile(env_file)
+      and open(env_file).read().strip() == "NEO=/custom/neo-26.44.40734.8|ZE=/custom/ze-1.34.0|ONEAPI=/custom/oneapi/2026.2|DNNL=/custom/dnnl")
+check("build progress: streamed [build] target progress + full output teed to $BLINE_HOME/logs/update-build.log",
+      "[build] 1/3 targets" in out and "[build] 3/3 targets" in out
+      and os.path.isfile(ulog) and "[3/3] Linking CXX executable" in open(ulog).read())
 
 print()
 print("%d passed, %d failed" % (PASS, FAIL))

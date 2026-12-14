@@ -29,6 +29,12 @@ def check(name, cond):
         print("FAIL  %s" % name)
 
 
+# Fixed commit dates: the fake repositories do not depend on the second the test runs in (the same seed content and
+# message gives the same commit id in every fake repository, whatever the clock says).
+for _k in ("GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"):
+    os.environ[_k] = "2026-01-01T00:00:00+0000"
+
+
 def sh(*args, **kw):
     return subprocess.run(args, capture_output=True, text=True, **kw)
 
@@ -357,6 +363,53 @@ try:
 except LIB.UpdateError as e:
     check("stage_new_engine: no build.sh and no fetch script refuses plainly", "build.sh" in str(e))
 
+# stage_new_engine: layout env vars (NEO_DIR, ZE_LOADER_DIR, XEN_ONEAPI, XEN_DNNL_ROOT) + progress streaming + log tee
+erepo = os.path.join(WORK, "envstagerepo")
+os.makedirs(os.path.join(erepo, "scripts", "b70"))
+env_dump = os.path.join(WORK, "env-build.txt")
+fetch_dump = os.path.join(WORK, "env-fetch.txt")
+with open(os.path.join(erepo, "scripts", "bline-engine-fetch.py"), "w") as f:
+    f.write("#!/usr/bin/env python3\nimport json, os, sys\n"
+            "open(%r, 'w').write(json.dumps({'argv': sys.argv[1:], 'NEO_DIR': os.environ.get('NEO_DIR'), "
+            "'ZE_LOADER_DIR': os.environ.get('ZE_LOADER_DIR'), 'XEN_ONEAPI': os.environ.get('XEN_ONEAPI'), "
+            "'XEN_DNNL_ROOT': os.environ.get('XEN_DNNL_ROOT')}))\n"
+            "sys.exit(3)\n" % fetch_dump)
+os.chmod(os.path.join(erepo, "scripts", "bline-engine-fetch.py"), 0o755)
+with open(os.path.join(erepo, "scripts", "b70", "build.sh"), "w") as f:
+    f.write("#!/bin/sh\n"
+            "printf 'NEO=%%s|ZE=%%s|ONEAPI=%%s|DNNL=%%s\\n' \"$NEO_DIR\" \"$ZE_LOADER_DIR\" \"$XEN_ONEAPI\" \"$XEN_DNNL_ROOT\" > %r\n"
+            "echo '-- Configuring done'\n"
+            "echo '[1/4] Building CXX object a.o'\n"
+            "echo '[4/4] Linking CXX executable xenithium-server'\n"
+            "echo '100%% tests passed, 0 tests failed out of 52'\n"
+            "mkdir -p \"$BUILD\"; printf 'E-ENV' > \"$BUILD/xenithium-server\"; chmod +x \"$BUILD/xenithium-server\"\n" % env_dump)
+os.chmod(os.path.join(erepo, "scripts", "b70", "build.sh"), 0o755)
+ehome = os.path.join(WORK, "envhome")
+os.makedirs(ehome)
+fake_lay = {
+    "neo_dir": "/opt/custom-neo-26.44",
+    "ze_loader": "/opt/custom-ze-1.34",
+    "xen_oneapi": "/opt/custom-oneapi-2026.2",
+    "xen_dnnl_root": "/opt/custom-dnnl-3.13",
+}
+ebuf = _io.StringIO()
+with contextlib.redirect_stdout(ebuf):
+    staged_env = LIB.stage_new_engine(erepo, os.path.join(erepo, "scripts"), os.path.join(WORK, "envbuild"),
+                                      layout=fake_lay, bline_home=ehome)
+out_env = ebuf.getvalue()
+fdump = json.loads(open(fetch_dump).read())
+log_txt = open(os.path.join(ehome, "logs", "update-build.log")).read()
+check("stage_new_engine: forwards layout env vars to check-compat (--neo-dir + env)",
+      fdump["NEO_DIR"] == "/opt/custom-neo-26.44" and fdump["ZE_LOADER_DIR"] == "/opt/custom-ze-1.34"
+      and fdump["XEN_ONEAPI"] == "/opt/custom-oneapi-2026.2" and fdump["XEN_DNNL_ROOT"] == "/opt/custom-dnnl-3.13"
+      and "--neo-dir" in fdump["argv"] and "/opt/custom-neo-26.44" in fdump["argv"])
+check("stage_new_engine: forwards layout env vars to build.sh",
+      open(env_dump).read().strip() == "NEO=/opt/custom-neo-26.44|ZE=/opt/custom-ze-1.34|ONEAPI=/opt/custom-oneapi-2026.2|DNNL=/opt/custom-dnnl-3.13")
+check("stage_new_engine: tees build.sh output to $BLINE_HOME/logs/update-build.log and streams [build] progress",
+      "[1/4] Building CXX object a.o" in log_txt and "[4/4] Linking CXX executable" in log_txt
+      and "[build] 1/4 targets" in out_env and "[build] 4/4 targets" in out_env
+      and "100% tests passed" in out_env and os.path.isfile(os.path.join(staged_env, "xenithium-server")))
+
 # swap_build_dir without a running stack: the old dir is kept as build_dir.prev
 old_bd = os.path.join(WORK, "swapbd")
 os.makedirs(old_bd)
@@ -445,6 +498,104 @@ check("prune_backups: covers settings-* too (newest kept)",
       "settings-20260101T000002A" in os.listdir(bdir) and "settings-20260101T000003A" in os.listdir(bdir)
       and "settings-20260101T000001A" not in os.listdir(bdir))
 
+# N1 sibling: the smoke-test HTTP helpers must ignore HTTP_PROXY/http_proxy and never follow a 3xx,
+# so the Bearer key can never reach a proxy or a redirect target; IPv6 hosts are bracketed in URLs.
+import http.client, http.server, threading, urllib.request
+
+_trap_hits = []        # every request the trap "proxy" sees (path, lowercased header names)
+_target_hits = []      # every request the 302 redirect target sees
+
+
+class _TrapProxyHandler(http.server.BaseHTTPRequestHandler):
+    def _record(self):
+        _trap_hits.append((self.path, {k.lower() for k in self.headers}))
+        self.send_response(502)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    do_GET = do_CONNECT = _record
+
+    def log_message(self, *a):
+        pass
+
+
+class _RedirectTargetHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        _target_hits.append((self.path, {k.lower() for k in self.headers}))
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"ok")
+
+    def log_message(self, *a):
+        pass
+
+
+_redir_port = [0]
+
+
+class _RedirectorHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(302)
+        self.send_header("Location", "http://127.0.0.1:%d/steal" % _redir_port[0])
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *a):
+        pass
+
+
+_trap_srv = http.server.HTTPServer(("127.0.0.1", 0), _TrapProxyHandler)
+_target_srv = http.server.HTTPServer(("127.0.0.1", 0), _RedirectTargetHandler)
+_redir_port[0] = _target_srv.server_address[1]
+_redir_srv = http.server.HTTPServer(("127.0.0.1", 0), _RedirectorHandler)
+_srv_threads = [threading.Thread(target=s.serve_forever, daemon=True)
+                for s in (_trap_srv, _target_srv, _redir_srv)]
+for _t in _srv_threads:
+    _t.start()
+_PROXY_KEYS = ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY",
+               "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY")
+_saved_proxy_env = {k: os.environ.get(k) for k in _PROXY_KEYS}
+try:
+    for _k in ("http_proxy", "HTTP_PROXY"):
+        os.environ[_k] = "http://127.0.0.1:%d" % _trap_srv.server_address[1]
+    for _k in ("no_proxy", "NO_PROXY"):
+        os.environ.pop(_k, None)
+    # Drop any global opener a sibling test may have installed: urllib.request caches the opener it
+    # builds, so a no-proxy global would hide the env proxies and let bare urlopen() slip past the trap.
+    urllib.request.install_opener(None)
+    try:
+        LIB._http("GET", "http://127.0.0.1:1/v1/models",
+                  headers={"Authorization": "Bearer update-secret-probe"}, timeout=2)
+        _proxied = False
+    except (OSError, http.client.HTTPException):
+        _proxied = True                      # refused :1 directly == the proxy was NOT used
+    check("N1: _http ignores HTTP_PROXY (connect to :1 fails, trap proxy sees 0 requests)",
+          _proxied and len(_trap_hits) == 0)
+    check("N1: trap proxy saw 0 Authorization headers",
+          not any("authorization" in hs for _, hs in _trap_hits))
+    check("N1: _health_ok ignores HTTP_PROXY (False, trap proxy still sees 0 requests)",
+          LIB._health_ok("127.0.0.1", 1, timeout=2) is False and len(_trap_hits) == 0)
+    _code302, _ = LIB._http("GET", "http://127.0.0.1:%d/v1/models" % _redir_srv.server_address[1],
+                            headers={"Authorization": "Bearer update-secret-probe"}, timeout=2)
+    check("N1: _http reports the 302 itself instead of following it", _code302 == 302)
+finally:
+    for _k, _v in _saved_proxy_env.items():
+        if _v is None:
+            os.environ.pop(_k, None)
+        else:
+            os.environ[_k] = _v
+    urllib.request.install_opener(None)
+    for _s in (_trap_srv, _target_srv, _redir_srv):
+        _s.shutdown()
+        _s.server_close()
+    for _t in _srv_threads:
+        _t.join(5)
+check("N1: the 302 redirect target saw 0 requests (0 Authorization headers)", len(_target_hits) == 0)
+check("N1: _url_host brackets a bare IPv6 host and leaves IPv4 alone",
+      LIB._url_host("::1") == "[::1]" and LIB._url_host("127.0.0.1") == "127.0.0.1"
+      and LIB._url_host("[::1]") == "[::1]")
+
 # cmd_update: failures that are not UpdateError must still roll back; exit codes 3 and 4; non-TTY refusal
 import io as _io2, subprocess as _sp
 print("== section 4: cmd_update rollback gap, exit codes 3/4, non-TTY refusal")
@@ -532,6 +683,7 @@ check("cmd_update: rollback errors -> exit 4 with manual-recovery text",
 
 # 5. non-TTY without --yes: refused with exit 2, nothing changed
 cu_repo, cu_home, o = mk_update_env("notty")
+notty_v1 = head_of(cu_repo)  # this repository's own head before the refused update (not the first fake repo's)
 o.pop("yes")
 old_stdin = sys.stdin
 sys.stdin = _io2.StringIO("y\n")
@@ -544,7 +696,7 @@ finally:
     sys.stdin = old_stdin
 check("cmd_update: non-TTY without --yes refused with exit 2, tree unchanged",
       refused is not None and refused.code == LIB.EXIT_PREFLIGHT and "--yes" in str(refused)
-      and head_of(cu_repo) == v1sha)
+      and head_of(cu_repo) == notty_v1)
 
 # the thin CLI: --help works, update without a layout refuses with exit 2
 cli = os.path.join(REPO, "scripts", "bline-update.py")

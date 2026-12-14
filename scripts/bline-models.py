@@ -48,7 +48,7 @@ REPO_RE = re.compile(r"^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)?$")   # what scripts/d
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 BADGES = {"fits": "fits", "fits-slower": "fits (slower)", "needs-disk": "needs disk", "does-not-fit": "does not fit"}
 PREFIX = {"ok": "  ok    ", "warn": "  warn  ", "info": "        ", "plan": "  + ", "stop": "  STOP  "}
-GROUPS = (("bline_install_sh", "B-Line Qwen4 variants (scripts/install.sh builds and serves them)"),
+GROUPS = (("bline_install_sh", "B-Line installer models (scripts/install.sh builds and serves them)"),
           ("upstream_download", "Upstream Xenithium checkpoints (scripts/download-model.sh fetches them)"))
 
 
@@ -184,7 +184,7 @@ def card_summary(hw):
             counts[name], order = 1, order + [name]
         else:
             counts[name] += 1
-    return ", ".join("%d x %s" % (counts[n], n) for n in order) if order else "no Intel Arc Pro card"
+    return ", ".join("%d x %s" % (counts[n], n) for n in order) if order else "no supported Intel Arc card"
 
 
 def banner(hw):
@@ -215,8 +215,14 @@ def card_line(entry):
     span = ", ".join(str(s) for s in supported) if supported else "?"     # not a range: 1, 2 and 4 is not 1-4
     ram = entry.get("ram_gib_by_tp") or {}
     floor = ", ".join("%s GiB on %s card%s" % (v, k, "" if k == "1" else "s") for k, v in sorted(ram.items()))
-    line = "cards %s supported, %s recommended, %s GB min per card" % (
-        span, entry.get("cards_recommended", "?"), entry.get("min_vram_per_card_gib", "?"))
+    vram_map = entry.get("min_vram_per_card_gib_by_tp") or {}
+    distinct_vram = set(vram_map.values())
+    if len(distinct_vram) > 1:
+        vram_str = ", ".join("%s GB on %s card%s" % (v, k, "" if k == "1" else "s") for k, v in sorted(vram_map.items())) + " min VRAM"
+    else:
+        vram_str = "%s GB min per card" % entry.get("min_vram_per_card_gib", "?")
+    line = "cards %s supported, %s recommended, %s" % (
+        span, entry.get("cards_recommended", "?"), vram_str)
     return line + ("; RAM floor %s" % floor if floor else "")
 
 
@@ -456,7 +462,7 @@ def main(argv=None):
     p.add_argument("--models-dir", help="where the download and the built model go (passed on)")
     p.add_argument("--model-dir", action="append", default=[], help="a folder of model files already on disk (repeat; passed on)")
     p.add_argument("--no-serve", action="store_true", help="build but start nothing (passed on)")
-    p.add_argument("--downloader", choices=("hf", "native"), help="B-Line pre-baked models: hf (default) or native (scripts/bline-fetch.py: progress with ETA, resume, mirror fallback, sha256 per file)")
+    p.add_argument("--downloader", choices=("hf", "native"), help="B-Line installer models: native (default; scripts/bline-fetch.py: no pipx/hf needed, progress with ETA, resume, mirror fallback, checksum per file) or hf")
     p.add_argument("--import-dir", action="append", default=[], help="B-Line pre-baked models: a folder to search for model files you already have (repeat); only what is missing is downloaded")
     p.add_argument("--mirror", help="native downloader: use only this mirror (scripts/data/mirrors.json)")
     args = ap.parse_args(argv)

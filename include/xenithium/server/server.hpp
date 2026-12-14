@@ -109,6 +109,13 @@ struct Config {
   // A streaming response silent this long (a long prefill, a queue wait) gets an SSE comment line
   // (": keep-alive") so a client with a read timeout keeps waiting; 0 = never.
   int sse_keepalive_ms = 5000;
+  // WSL2 idle keep-alive (util/wsl.hpp, docs/wsl.md): after this many ms with no request running, waiting or being
+  // prepared, the server submits a request of its own to the engine (a fixed short prompt, greedy, 1 token, never seen
+  // by a client) and compares its answer with the first one; a different answer is logged as a loud warning (the card's
+  // memory came back wrong after Windows paged it out) and counted in /metrics. 0 = off (the default; the server's
+  // main sets --wsl-keepalive-s x 1000, 30 s in WSL2 mode).
+  int idle_touch_ms = 0;
+  bool wsl = false;  // WSL2 mode is on (the warnings name it and docs/wsl.md)
   std::string cors_origin = "*";  // Access-Control-Allow-Origin; empty = no CORS headers
   // non-empty = every /v1/* route needs "Authorization: Bearer <api_key>" (401 otherwise); /health, /ping, /version and
   // /metrics stay open, as in vLLM. Empty = no auth (the old behaviour).
@@ -125,6 +132,11 @@ struct Config {
   // Qwen4: "high" and an unset reasoning effort render as xhigh (text::ChatOptions::effort_raise).
   // --effort-raise 1 / XEN_EFFORT_RAISE=1.
   bool effort_raise = false;
+  // --default-thinking / XEN_DEFAULT_THINKING: what a chat request that does not ask gets. "" / on = the template's own
+  // default (Qwen4: thinking on, effort high); off = a request that sends neither enable_thinking nor a reasoning
+  // effort gets thinking off (as if it sent enable_thinking: false); low / high / xhigh = a request that sends no
+  // reasoning effort is rendered with that effort, and the thinking-budget table keys on it. A request's own field wins.
+  std::string default_thinking;
   // the default n-gram repetition stop of chat requests (off = none; a request's own repetition_detection wins; see
   // repetition.hpp). Production vLLM's B70_DEFAULT_REPETITION_DETECTION.
   RepetitionSpec repetition;
@@ -137,6 +149,8 @@ struct Config {
   // Requests allowed to wait for a slot (beyond the ones running); one more gets 429 with
   // Retry-After instead of queueing. 0 = unlimited. Needs an engine that reports its slots.
   int max_queue = 0;
+  // Maximum generated tokens per API request, including reasoning. 0 = disabled.
+  int max_output_tokens = 0;
   // Structured output: the logits row length the token masks cover (0 = the tokenizer's
   // ids) and the ids that may end a constrained document.
   int64_t vocab = 0;

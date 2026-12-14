@@ -25,10 +25,21 @@
 #
 # GET /health on the router: 200 when at least one copy is healthy, else 503 (no key needed).
 # GET /router/status (key needed): the copies' state as JSON.
+# GET / (no key, when UI is enabled): 302 redirect to /ui (with the UI security headers).
 # GET /ui and /ui/ (no key): the dashboard shell from --ui-path, with the UI security headers.
 # GET /ui/api/status (key needed): the section 2.4 status JSON, built by bline_ui_lib.py.
 # GET /ui/api/models (key needed): the model picker's hardware + fit JSON (bline_ui_lib.build_models_payload).
+# GET / POST /ui/api/bench (key needed): the Benchmark tab - start or stop xenithium-bench's quick suite against this
+# port, and its state, log tail and results (bline_ui_lib.BenchRunner; nothing but the quick suite can be started).
+# GET /ui/api/metrics (key needed): the Metrics tab - the last 10 minutes of the copies' /metrics (rates, latency percentiles
+# from histogram deltas) and the cards' power, busy %, clock, temperature and VRAM, one sample every 2 s; ?view=hour = the
+# last hour at 10 s (bline_ui_lib.MetricsHistory). Read-only; sampled only while it is read.
 # --no-ui turns the /ui routes off; without scripts/bline_ui_lib.py next to this script they do not exist.
+# GET /ui/assets/<name>.js (no key, fixed filename allow-list): split UI module assets.
+# GET /ui/api/agent/config, POST /ui/api/agent/{turn,approve,stop} (key needed): opt-in agent loop & workspace tools
+# (bline_agent_lib.py; OFF by default unless $BLINE_HOME/agent.json or --agent-config enables them; 403 when OFF).
+# GET /ui/api/skills and /ui/api/skills/<slug> (key needed): opt-in read-only SKILL.md catalog & loader
+# (bline_agent_web.py; OFF by default unless $BLINE_HOME/agent.json or --agent-config enables them; 403 when OFF).
 import argparse
 import hashlib
 import hmac
@@ -36,6 +47,7 @@ import http.client
 import importlib.util
 import json
 import os
+import signal
 import sys
 import threading
 import time
@@ -49,9 +61,19 @@ DROP_REQ = HOP | {"host", "content-length", "expect"}   # Expect: 100-continue w
 DROP_RESP = HOP | {"content-length", "date", "server"}  # send_response() writes its own Date and Server
 # XEN_ROUTER_MAX_BODY: the largest request body the router forwards, in bytes; -1 = no cap (an outer proxy may cap).
 MAX_BODY = int(os.environ.get("XEN_ROUTER_MAX_BODY", str(256 * 1024 * 1024)))
+# AGENT_TURN_MAX_BODY: the largest body /ui/api/agent/turn accepts, in bytes. The Web UI lets a chat carry 4 images
+# of up to 6 MiB each, which is ~32 MiB of base64 inside the JSON, so 4 MiB (the old cap) rejected uploads that
+# /v1/chat/completions accepts. The effective cap is this value, lowered by MAX_BODY when that is capped lower.
+AGENT_TURN_MAX_BODY = 36 * 1024 * 1024
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO_DIR = os.path.dirname(HERE)   # the repo root: the model picker CLI and its catalog live under <repo>/scripts
+
+
+def turn_limit_text(limit):
+    """A body cap as the client can read it: MiB from 1 MiB up, exact bytes below it. "%d MiB" % (limit // 1048576)
+    alone prints "0 MiB" for any cap under 1 MiB, which reads as "no limit at all"."""
+    return "%d MiB" % (limit // (1024 * 1024)) if limit >= 1024 * 1024 else "%d bytes" % limit
 
 
 def load_ui_lib():
@@ -71,6 +93,62 @@ def load_ui_lib():
 
 
 UI = load_ui_lib()
+
+
+def load_chat_store_lib():
+    """Load scripts/bline_chat_store.py from this script's own directory via importlib.util
+    (works under `python3 -I`). Never called when --no-ui is set."""
+    sys.dont_write_bytecode = True
+    path = os.path.join(HERE, "bline_chat_store.py")
+    if not os.path.isfile(path):
+        return None
+    spec = importlib.util.spec_from_file_location("bline_chat_store", path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def load_agent_lib():
+    """Load bline_agent_lib.py from this script's own directory via importlib.util (works under `python3 -I`).
+    Never called under --no-ui, and skipped at startup when no agent.json exists."""
+    sys.dont_write_bytecode = True
+    path = os.path.join(HERE, "bline_agent_lib.py")
+    if not os.path.isfile(path):
+        return None
+    spec = importlib.util.spec_from_file_location("bline_agent_lib", path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    # importlib.util alone does NOT add the module to sys.modules, and bline_agent_web's plug-in hook
+    # (attach_task4_extensions / ensure_mcp_registered) finds the runtime's own ToolSpec / ToolResult
+    # classes through sys.modules[type(runtime).__module__]. Registering it here keeps those hooks on
+    # THIS runtime's classes instead of bline_agent_web's own copies (which register_tool rejects).
+    sys.modules["bline_agent_lib"] = module
+    return module
+
+
+def _resolve_agent_paths(args):
+    bline_home = getattr(args, "bline_home", None) or os.environ.get("BLINE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share", "bline")
+    cfg_path = getattr(args, "agent_config", None) or os.path.join(bline_home, "agent.json")
+    return bline_home, cfg_path
+
+
+def load_agent_web_lib():
+    """Load bline_agent_web.py from this script's own directory via importlib.util (works under `python3 -I`).
+    Never called under --no-ui, and skipped at startup when no agent.json exists."""
+    sys.dont_write_bytecode = True
+    path = os.path.join(HERE, "bline_agent_web.py")
+    if not os.path.isfile(path):
+        return None
+    spec = importlib.util.spec_from_file_location("bline_agent_web", path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 class Backend:
@@ -209,8 +287,105 @@ def sticky_key(path, body):
     return hashlib.sha256("\x00".join(parts).encode("utf-8", "replace")).hexdigest()
 
 
+def bench_url(listen):
+    """The API base the Benchmark tab measures: this port itself (0.0.0.0 -> the loopback)."""
+    host, _, port = listen.rpartition(":")
+    return "http://%s:%s/v1" % ("127.0.0.1" if host in ("0.0.0.0", "") else host, port)
+
+
 def make_handler(pool, key, args, tracker=None):
     ui_on = UI is not None and not getattr(args, "no_ui", False)
+    bench = None
+    if ui_on and hasattr(UI, "BenchRunner"):
+        bench = UI.BenchRunner(getattr(args, "bench_bin", None) or os.path.join(REPO_DIR, "build", "xenithium-bench"),
+                               getattr(args, "bench_runs", None) or UI.default_bench_runs(),
+                               bench_url(getattr(args, "listen", None) or "127.0.0.1:8000"), key)
+    metrics = None
+    if ui_on and hasattr(UI, "MetricsHistory"):
+        def metrics_source():
+            # each up copy's /metrics (no key: the server serves it openly), the down ones as such, and this port's queue
+            copies = []
+            for b in pool.backends:
+                if not b.up:
+                    copies.append((b.name, False, None))
+                    continue
+                if hasattr(UI, "scrape_copy_full"):   # + the latency histograms and finish reasons
+                    ok, m, hists, fin = UI.scrape_copy_full(b.host, b.port, timeout=1.0)
+                    copies.append((b.name, True, m if ok else None, hists, fin))
+                    continue
+                ok, m = UI.scrape_copy_metrics(b.host, b.port, timeout=1.0)
+                copies.append((b.name, True, m if ok else None))
+            return copies, pool.waiting
+
+        metrics = UI.MetricsHistory(metrics_source, sysfs_root=getattr(args, "sysfs", "/sys"),
+                                    proc_root=getattr(args, "procfs", "/proc"),
+                                    interval_s=getattr(args, "metrics_interval", None) or UI.METRICS_INTERVAL_S,
+                                    idle_s=getattr(args, "metrics_idle", None) or UI.METRICS_IDLE_S,
+                                    coarse_s=getattr(args, "metrics_coarse", None) or UI.COARSE_INTERVAL_S)
+
+    chat_store_mod = None
+    chat_store = None
+    chat_storage_mode = "browser"
+    if ui_on:
+        chat_store_mod = load_chat_store_lib()
+        listen_host = (getattr(args, "listen", None) or "127.0.0.1:8000").rpartition(":")[0]
+        storage_req = getattr(args, "chat_storage", None) or "auto"
+        if storage_req == "disk":
+            chat_storage_mode = "disk"
+        elif storage_req == "browser":
+            chat_storage_mode = "browser"
+        else:
+            chat_storage_mode = "disk" if UI.is_loopback_host(listen_host) else "browser"
+        if chat_store_mod is not None and chat_storage_mode == "disk":
+            chat_store = chat_store_mod.ChatStore(getattr(args, "bline_home", None), api_key=key)
+
+    agent = None
+    if ui_on:
+        agent_home, agent_cfg_path = _resolve_agent_paths(args)
+        if agent_cfg_path and os.path.exists(agent_cfg_path):
+            agent_mod = load_agent_lib()
+            if agent_mod is not None:
+                acfg = agent_mod.load_agent_config(
+                    config_path=agent_cfg_path,
+                    bline_home=agent_home,
+                    key_file=getattr(args, "key_file", None),
+                )
+                if acfg.error:
+                    sys.stderr.write("bline-router: agent disabled (%s)\n" % acfg.error)
+                    sys.stderr.flush()
+                elif acfg.enabled:
+                    ka = getattr(args, "agent_keepalive", None)
+                    agent = agent_mod.AgentRuntime(
+                        acfg,
+                        chat_url=bench_url(getattr(args, "listen", None) or "127.0.0.1:8000") + "/chat/completions",
+                        api_key=key,
+                        keepalive_s=ka if ka is not None else agent_mod.KEEPALIVE_INTERVAL_S,
+                        connect_timeout=args.connect_timeout,
+                        read_timeout=args.read_timeout,
+                    )
+
+    agent_web = None
+    agent_web_mod = None
+    if ui_on:
+        agent_home, agent_cfg_path = _resolve_agent_paths(args)
+        if agent_cfg_path and os.path.exists(agent_cfg_path):
+            agent_web_mod = load_agent_web_lib()
+            if agent_web_mod is not None:
+                wcfg = agent_web_mod.load_web_extension_config(
+                    config_path=agent_cfg_path,
+                    bline_home=agent_home,
+                    key_file=getattr(args, "key_file", None),
+                )
+                if wcfg.error:
+                    sys.stderr.write("bline-router: agent extensions disabled (%s)\n" % wcfg.error)
+                    sys.stderr.flush()
+                elif wcfg.enabled:
+                    if agent is not None:
+                        # Task 3 runtime present: plug web_fetch / web_search / load_skill into it.
+                        # MCP stays lazy (0 child processes, 0 threads) until an Ask turn asks for it.
+                        agent_web = agent_web_mod.attach_task4_extensions(agent, config=wcfg)
+                    else:
+                        agent_web = agent_web_mod.create_task4_extensions(wcfg, api_key=key)
 
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -282,8 +457,443 @@ def make_handler(pool, key, args, tracker=None):
             self._send(200, payload, extra=dict(UI.UI_SECURITY_HEADERS))
             return self._log(200, None, t0)
 
+        def _serve_bench(self, t0, n):
+            # GET: state + log tail + the latest results. POST {"action": "start" | "stop"}: the only two things the page
+            # may do. The body is read only here, after the key check, and capped small.
+            if self.command == "POST":
+                if n <= 0 or n > 4096:
+                    self._err(400, "send {\"action\": \"start\"} or {\"action\": \"stop\"}", "invalid_request_error")
+                    return self._log(400, None, t0)
+                raw = self.rfile.read(n)
+                try:
+                    action = json.loads(raw.decode("utf-8")).get("action")
+                except (ValueError, AttributeError, UnicodeDecodeError):
+                    action = None
+                if action == "start":
+                    st, payload = bench.start()
+                elif action == "stop":
+                    st, payload = bench.stop()
+                else:
+                    self._err(400, "send {\"action\": \"start\"} or {\"action\": \"stop\"}", "invalid_request_error")
+                    return self._log(400, None, t0)
+                self._send(st, payload, extra=dict(UI.UI_SECURITY_HEADERS))
+                return self._log(st, None, t0)
+            self._send(200, bench.status(), extra=dict(UI.UI_SECURITY_HEADERS))
+            return self._log(200, None, t0)
+
+        def _serve_metrics(self, t0):
+            # Read-only. ?since=<n> (the page's newest sample) gives only the newer samples; nothing else of the query is
+            # read. Reading is what keeps the sampler running: it stops by itself when nobody has read for a while.
+            q = self.path.partition("?")[2]
+            payload = metrics.read(UI.parse_since(q), view=UI.parse_view(q))
+            self._send(200, payload, extra=dict(UI.UI_SECURITY_HEADERS))
+            return self._log(200, None, t0)
+
+        def _serve_ui_asset(self, name, t0):
+            # Static JS assets served only from UI.UI_ASSET_ALLOWLIST next to --ui-path (O_NOFOLLOW, zero traversal).
+            try:
+                raw = UI.load_ui_asset(args.ui_path, name)
+            except OSError:
+                self._err(404, "not found", "NotFoundError")
+                return self._log(404, None, t0)
+            self._send(200, raw=raw, ctype="text/javascript; charset=utf-8", extra=dict(UI.UI_SECURITY_HEADERS))
+            return self._log(200, None, t0)
+
+        def _send_store_error(self, exc, t0):
+            sec = dict(UI.UI_SECURITY_HEADERS)
+            body = {"error": {"message": exc.message, "type": exc.error_type, "code": exc.status}}
+            for k, v in exc.extra.items():
+                body[k] = v
+            self._send(exc.status, body, extra=sec)
+            return self._log(exc.status, None, t0)
+
+        def _read_json_body(self, n, max_bytes, keep_close, t0):
+            sec = dict(UI.UI_SECURITY_HEADERS)
+            if n > max_bytes:
+                self._send(413, {"error": {"message": "request body exceeds size limit", "type": "invalid_request_error", "code": 413}}, extra=sec)
+                self._log(413, None, t0)
+                return None, False
+            if n <= 0:
+                self._send(400, {"error": {"message": "JSON object body required", "type": "invalid_request_error", "code": 400}}, extra=sec)
+                self._log(400, None, t0)
+                return None, False
+            raw = self.rfile.read(n)
+            if len(raw) != n:
+                self.close_connection = True
+                self._log("client-gone", None, t0)
+                return None, False
+            self.close_connection = keep_close
+            try:
+                obj = json.loads(raw.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                self._send(400, {"error": {"message": "invalid JSON body", "type": "invalid_request_error", "code": 400}}, extra=sec)
+                self._log(400, None, t0)
+                return None, False
+            if not isinstance(obj, dict):
+                self._send(400, {"error": {"message": "JSON object expected", "type": "invalid_request_error", "code": 400}}, extra=sec)
+                self._log(400, None, t0)
+                return None, False
+            return obj, True
+
+        def _serve_chats(self, path, t0, n, keep_close):
+            # Auth is always checked before any body is read or any path/file is touched.
+            if not self._authorized():
+                self._err(401, "invalid or missing API key", "authentication_error", {"WWW-Authenticate": "Bearer"})
+                return self._log(401, None, t0)
+            sec = dict(UI.UI_SECURITY_HEADERS)
+            if path == "/ui/api/chats":
+                if self.command in ("GET", "HEAD"):
+                    if chat_store is None:
+                        self._send(200, {
+                            "schema_version": chat_store_mod.SCHEMA_VERSION,
+                            "storage": "browser",
+                            "chats": [],
+                            "reason": "non-loopback bind defaults to browser-local storage so users do not share chats",
+                        }, extra=sec)
+                        return self._log(200, None, t0)
+                    qs = urllib.parse.parse_qs(self.path.partition("?")[2], keep_blank_values=False)
+                    q = qs.get("q", [None])[0]
+                    try:
+                        chats = chat_store.list_chats(query=q)
+                    except chat_store_mod.StoreError as e:
+                        return self._send_store_error(e, t0)
+                    except OSError as e:
+                        sys.stderr.write("bline-router: /ui/api/chats failed: %s\n" % type(e).__name__)
+                        self._err(500, "chat store read failed", "server_error", extra=sec)
+                        return self._log(500, None, t0)
+                    self._send(200, {
+                        "schema_version": chat_store_mod.SCHEMA_VERSION,
+                        "storage": "disk",
+                        "chats": chats,
+                    }, extra=sec)
+                    return self._log(200, None, t0)
+                if self.command == "POST":
+                    if chat_store is None:
+                        self._err(403, "server-side chat storage is disabled on this bind (chats are kept in your browser)",
+                                  "storage_disabled", extra=sec)
+                        return self._log(403, None, t0)
+                    obj, ok = self._read_json_body(n, chat_store_mod.MAX_CHAT_BODY_BYTES, keep_close, t0)
+                    if not ok:
+                        return
+                    try:
+                        created = chat_store.create_chat(obj)
+                    except chat_store_mod.StoreError as e:
+                        return self._send_store_error(e, t0)
+                    except OSError as e:
+                        sys.stderr.write("bline-router: POST /ui/api/chats failed: %s\n" % type(e).__name__)
+                        self._err(500, "chat store write failed", "server_error", extra=sec)
+                        return self._log(500, None, t0)
+                    self._send(201, created, extra=sec)
+                    return self._log(201, None, t0)
+                if self.command == "DELETE":
+                    if chat_store is None:
+                        self._err(403, "server-side chat storage is disabled on this bind (chats are kept in your browser)",
+                                  "storage_disabled", extra=sec)
+                        return self._log(403, None, t0)
+                    try:
+                        res = chat_store.clear_chats()
+                    except chat_store_mod.StoreError as e:
+                        return self._send_store_error(e, t0)
+                    except OSError as e:
+                        sys.stderr.write("bline-router: DELETE /ui/api/chats failed: %s\n" % type(e).__name__)
+                        self._err(500, "chat store clear failed", "server_error", extra=sec)
+                        return self._log(500, None, t0)
+                    self._send(200, res, extra=sec)
+                    return self._log(200, None, t0)
+                sec["Allow"] = "GET, HEAD, POST, DELETE"
+                self._err(405, "method not allowed", "invalid_request_error", extra=sec)
+                return self._log(405, None, t0)
+
+            # /ui/api/chats/<id>
+            raw_id = path[len("/ui/api/chats/"):]
+            if "/" in raw_id or "%" in raw_id or not chat_store_mod.is_valid_id(raw_id):
+                self._err(400, "invalid chat id", "invalid_request_error", extra=sec)
+                return self._log(400, None, t0)
+            if chat_store is None:
+                self._err(403, "server-side chat storage is disabled on this bind (chats are kept in your browser)",
+                          "storage_disabled", extra=sec)
+                return self._log(403, None, t0)
+            if self.command in ("GET", "HEAD"):
+                try:
+                    doc = chat_store.get_chat(raw_id)
+                except chat_store_mod.StoreError as e:
+                    return self._send_store_error(e, t0)
+                except OSError as e:
+                    sys.stderr.write("bline-router: GET /ui/api/chats/<id> failed: %s\n" % type(e).__name__)
+                    self._err(500, "chat store read failed", "server_error", extra=sec)
+                    return self._log(500, None, t0)
+                self._send(200, doc, extra=sec)
+                return self._log(200, None, t0)
+            if self.command == "PUT":
+                obj, ok = self._read_json_body(n, chat_store_mod.MAX_CHAT_BODY_BYTES, keep_close, t0)
+                if not ok:
+                    return
+                try:
+                    saved = chat_store.put_chat(raw_id, obj)
+                except chat_store_mod.StoreError as e:
+                    return self._send_store_error(e, t0)
+                except OSError as e:
+                    sys.stderr.write("bline-router: PUT /ui/api/chats/<id> failed: %s\n" % type(e).__name__)
+                    self._err(500, "chat store write failed", "server_error", extra=sec)
+                    return self._log(500, None, t0)
+                self._send(200, saved, extra=sec)
+                return self._log(200, None, t0)
+            if self.command == "DELETE":
+                try:
+                    res = chat_store.delete_chat(raw_id)
+                except chat_store_mod.StoreError as e:
+                    return self._send_store_error(e, t0)
+                except OSError as e:
+                    sys.stderr.write("bline-router: DELETE /ui/api/chats/<id> failed: %s\n" % type(e).__name__)
+                    self._err(500, "chat store delete failed", "server_error", extra=sec)
+                    return self._log(500, None, t0)
+                self._send(200, res, extra=sec)
+                return self._log(200, None, t0)
+            sec["Allow"] = "GET, HEAD, PUT, DELETE"
+            self._err(405, "method not allowed", "invalid_request_error", extra=sec)
+            return self._log(405, None, t0)
+
+        def _serve_presets(self, t0, n, keep_close):
+            if not self._authorized():
+                self._err(401, "invalid or missing API key", "authentication_error", {"WWW-Authenticate": "Bearer"})
+                return self._log(401, None, t0)
+            sec = dict(UI.UI_SECURITY_HEADERS)
+            if self.command in ("GET", "HEAD"):
+                if chat_store is None:
+                    self._send(200, {
+                        "schema_version": chat_store_mod.SCHEMA_VERSION,
+                        "storage": "browser",
+                        "rev": 0,
+                        "builtins": [dict(p) for p in chat_store_mod.BUILTIN_PRESETS],
+                        "presets": [],
+                    }, extra=sec)
+                    return self._log(200, None, t0)
+                try:
+                    payload = chat_store.get_presets()
+                except chat_store_mod.StoreError as e:
+                    return self._send_store_error(e, t0)
+                except OSError as e:
+                    sys.stderr.write("bline-router: GET /ui/api/presets failed: %s\n" % type(e).__name__)
+                    self._err(500, "presets read failed", "server_error", extra=sec)
+                    return self._log(500, None, t0)
+                self._send(200, payload, extra=sec)
+                return self._log(200, None, t0)
+            if self.command == "PUT":
+                if chat_store is None:
+                    self._err(403, "server-side preset storage is disabled on this bind (presets are kept in your browser)",
+                              "storage_disabled", extra=sec)
+                    return self._log(403, None, t0)
+                obj, ok = self._read_json_body(n, chat_store_mod.MAX_PRESETS_BODY_BYTES, keep_close, t0)
+                if not ok:
+                    return
+                try:
+                    payload = chat_store.put_presets(obj)
+                except chat_store_mod.StoreError as e:
+                    return self._send_store_error(e, t0)
+                except OSError as e:
+                    sys.stderr.write("bline-router: PUT /ui/api/presets failed: %s\n" % type(e).__name__)
+                    self._err(500, "presets write failed", "server_error", extra=sec)
+                    return self._log(500, None, t0)
+                self._send(200, payload, extra=sec)
+                return self._log(200, None, t0)
+            sec["Allow"] = "GET, HEAD, PUT"
+            self._err(405, "method not allowed", "invalid_request_error", extra=sec)
+            return self._log(405, None, t0)
+
+        def _serve_media(self, path, t0, n, keep_close):
+            # Auth is always checked BEFORE reading any upload bytes or touching disk.
+            if not self._authorized():
+                self._err(401, "invalid or missing API key", "authentication_error", {"WWW-Authenticate": "Bearer"})
+                return self._log(401, None, t0)
+            sec = dict(UI.UI_SECURITY_HEADERS)
+            if path == "/ui/api/media":
+                if self.command != "POST":
+                    sec["Allow"] = "POST"
+                    self._err(405, "method not allowed", "invalid_request_error", extra=sec)
+                    return self._log(405, None, t0)
+                if chat_store is None:
+                    self._err(403, "server-side media storage is disabled on this bind (media stays in your browser)",
+                              "storage_disabled", extra=sec)
+                    return self._log(403, None, t0)
+                if n <= 0:
+                    self._err(400, "image body required", "invalid_request_error", extra=sec)
+                    return self._log(400, None, t0)
+                if n > chat_store_mod.MAX_MEDIA_BYTES:
+                    self._err(413, "image exceeds maximum size (6 MiB)", "invalid_request_error", extra=sec)
+                    return self._log(413, None, t0)
+                ctype = self.headers.get("Content-Type", "")
+                ct_base = ctype.split(";", 1)[0].strip().lower()
+                if ct_base in chat_store_mod._DISALLOWED_UPLOAD_MIMES:
+                    self._err(415, "only PNG, JPEG, and WebP images are supported", "unsupported_media_type", extra=sec)
+                    return self._log(415, None, t0)
+                raw = self.rfile.read(n)
+                if len(raw) != n:
+                    self.close_connection = True
+                    return self._log("client-gone", None, t0)
+                self.close_connection = keep_close
+                raw_name = self.headers.get("X-Filename", "")
+                if raw_name:
+                    try:
+                        raw_name = urllib.parse.unquote(raw_name)
+                    except Exception:
+                        raw_name = ""
+                try:
+                    meta = chat_store.put_media(raw, claimed_mime=ctype, name=raw_name)
+                except chat_store_mod.StoreError as e:
+                    return self._send_store_error(e, t0)
+                except OSError as e:
+                    sys.stderr.write("bline-router: POST /ui/api/media failed: %s\n" % type(e).__name__)
+                    self._err(500, "media store write failed", "server_error", extra=sec)
+                    return self._log(500, None, t0)
+                st_code = 200 if meta.get("deduplicated") else 201
+                self._send(st_code, meta, extra=sec)
+                return self._log(st_code, None, t0)
+
+            # GET/HEAD /ui/api/media/<sha256>.<ext>
+            if self.command not in ("GET", "HEAD"):
+                sec["Allow"] = "GET, HEAD"
+                self._err(405, "method not allowed", "invalid_request_error", extra=sec)
+                return self._log(405, None, t0)
+            raw_name = path[len("/ui/api/media/"):]
+            if "/" in raw_name or "\\" in raw_name or "%" in raw_name or not chat_store_mod.is_valid_media_filename(raw_name):
+                self._err(400, "invalid media filename", "invalid_request_error", extra=sec)
+                return self._log(400, None, t0)
+            if chat_store is None:
+                self._err(403, "server-side media storage is disabled on this bind (media stays in your browser)",
+                          "storage_disabled", extra=sec)
+                return self._log(403, None, t0)
+            try:
+                data, mime = chat_store.get_media(raw_name)
+            except chat_store_mod.StoreError as e:
+                return self._send_store_error(e, t0)
+            except OSError as e:
+                sys.stderr.write("bline-router: GET /ui/api/media/<name> failed: %s\n" % type(e).__name__)
+                self._err(500, "media store read failed", "server_error", extra=sec)
+                return self._log(500, None, t0)
+            extra_hdrs = UI.media_security_headers(raw_name) if hasattr(UI, "media_security_headers") else sec
+            self._send(200, raw=data, ctype=mime, extra=extra_hdrs)
+            return self._log(200, None, t0)
+
+        def _serve_agent(self, path, t0, n):
+            # All /ui/api/agent/* routes check Bearer _authorized() BEFORE reading any body.
+            # Default OFF: when agent is None, every /ui/api/agent/* route refuses with 403.
+            if not self._authorized():
+                self._err(401, "invalid or missing API key", "authentication_error", {"WWW-Authenticate": "Bearer"})
+                return self._log(401, None, t0)
+            sec = dict(UI.UI_SECURITY_HEADERS)
+            if agent is None:
+                self._send(403, {"error": {"message": "agent tools are disabled; configure agent.json to enable",
+                                           "type": "agent_disabled", "code": 403}}, extra=sec)
+                return self._log(403, None, t0)
+            if path == "/ui/api/agent/config":
+                if self.command not in ("GET", "HEAD"):
+                    sec["Allow"] = "GET, HEAD"
+                    self._send(405, {"error": {"message": "agent config is read-only", "type": "invalid_request_error", "code": 405}}, extra=sec)
+                    return self._log(405, None, t0)
+                cfg = agent.public_config()
+                if agent_web is not None:
+                    tools = cfg.get("tools")
+                    if isinstance(tools, dict):
+                        tools.update(agent_web.public_capabilities())
+                        tools["run_code"] = False
+                        cfg["tools"] = tools
+                self._send(200, cfg, extra=sec)
+                return self._log(200, None, t0)
+            if self.command != "POST":
+                sec["Allow"] = "POST"
+                self._send(405, {"error": {"message": "use POST", "type": "invalid_request_error", "code": 405}}, extra=sec)
+                return self._log(405, None, t0)
+            if path in ("/ui/api/agent/approve", "/ui/api/agent/stop"):
+                if n <= 0 or n > 4096:
+                    self._send(400, {"error": {"message": "invalid or oversized control payload", "type": "invalid_request_error", "code": 400}}, extra=sec)
+                    return self._log(400, None, t0)
+                raw = self.rfile.read(n)
+                if len(raw) != n:
+                    self.close_connection = True
+                    return self._log("client-gone", None, t0)
+                try:
+                    body_obj = json.loads(raw.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    self._send(400, {"error": {"message": "invalid JSON body", "type": "invalid_request_error", "code": 400}}, extra=sec)
+                    return self._log(400, None, t0)
+                if not isinstance(body_obj, dict):
+                    self._send(400, {"error": {"message": "JSON object expected", "type": "invalid_request_error", "code": 400}}, extra=sec)
+                    return self._log(400, None, t0)
+                if path == "/ui/api/agent/approve":
+                    st, payload = agent.decide_approval(body_obj.get("approval_id"), body_obj.get("decision"))
+                else:
+                    st, payload = agent.stop_turn(body_obj.get("turn_id"))
+                self._send(st, payload, extra=sec)
+                return self._log(st, None, t0)
+            if path == "/ui/api/agent/turn":
+                max_turn = AGENT_TURN_MAX_BODY if MAX_BODY < 0 else min(AGENT_TURN_MAX_BODY, MAX_BODY)
+                if n <= 0 or n > max_turn:
+                    st = 413 if n > max_turn else 400
+                    self._send(st, {"error": {"message": "agent turn body missing or exceeds %s limit"
+                                                          % turn_limit_text(max_turn),
+                                              "type": "invalid_request_error", "code": st}}, extra=sec)
+                    return self._log(st, None, t0)
+                raw = self.rfile.read(n)
+                if len(raw) != n:
+                    self.close_connection = True
+                    return self._log("client-gone", None, t0)
+                try:
+                    body_obj = json.loads(raw.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    self._send(400, {"error": {"message": "invalid JSON body", "type": "invalid_request_error", "code": 400}}, extra=sec)
+                    return self._log(400, None, t0)
+                started = [False]
+
+                def emit_raw(chunk):
+                    if not started[0]:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                        self.send_header("Connection", "close")
+                        for k, v in sec.items():
+                            self.send_header(k, v)
+                        self.end_headers()
+                        self.close_connection = True
+                        started[0] = True
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+
+                if agent_web is not None and isinstance(body_obj, dict) and body_obj.get("mode") == "ask":
+                    agent_web.ensure_mcp_registered(agent)   # lazy: first Ask turn only, zero procs before it
+                st, err_obj = agent.run_turn(body_obj, emit_raw)
+                if not started[0]:
+                    self._send(st, err_obj, extra=sec)
+                    return self._log(st, None, t0)
+                return self._log(200, "agent", t0)
+            self._err(404, "not found", "NotFoundError")
+            return self._log(404, None, t0)
+
+        def _serve_skills(self, path, t0):
+            # Opt-in read-only SKILL.md catalog & loader. Bearer auth checked BEFORE anything else.
+            if not self._authorized():
+                self._err(401, "invalid or missing API key", "authentication_error", {"WWW-Authenticate": "Bearer"})
+                return self._log(401, None, t0)
+            hdrs = dict(UI.UI_SECURITY_HEADERS)
+            if agent_web is None or not agent_web.config.skills_enabled or agent_web.skills is None:
+                self._err(403, "skills are disabled; enable skills_enabled in agent.json", "agent_disabled", hdrs)
+                return self._log(403, None, t0)
+            if path in ("/ui/api/skills", "/ui/api/skills/"):
+                items = agent_web.skills.list_skills(api_key=key)
+                self._send(200, {"enabled": True, "skills": items}, extra=hdrs)
+                return self._log(200, None, t0)
+            raw_slug = urllib.parse.unquote(path[len("/ui/api/skills/"):])
+            try:
+                sk = agent_web.skills.load_skill(raw_slug, api_key=key)
+            except agent_web_mod.SkillError as exc:
+                st = 404 if exc.code in ("not_found", "skills_missing") else 400
+                self._err(st, exc.message, exc.code, hdrs)
+                return self._log(st, None, t0)
+            self._send(200, sk, extra=hdrs)
+            return self._log(200, None, t0)
+
         def do_GET(self): self._handle()
         def do_POST(self): self._handle()
+        def do_PUT(self): self._handle()
+        def do_DELETE(self): self._handle()
         def do_HEAD(self): self._handle()
         def do_OPTIONS(self): self._handle()
 
@@ -311,7 +921,17 @@ def make_handler(pool, key, args, tracker=None):
                 self._send(200 if up else 503, {"status": "ok" if up else "no healthy copy"})
                 return self._log(200 if up else 503, None, t0)
             if self.command == "OPTIONS" and not path.startswith("/v1/"):
-                return self._send(204, raw=b"", extra={"Allow": "GET, POST, HEAD, OPTIONS"})
+                allow = ("GET, POST, PUT, DELETE, HEAD, OPTIONS"
+                         if (path == "/ui/api/chats" or path.startswith("/ui/api/chats/") or path == "/ui/api/presets")
+                         else "GET, POST, HEAD, OPTIONS")
+                return self._send(204, raw=b"", extra={"Allow": allow})
+            if path == "/" and ui_on and self.command in ("GET", "HEAD"):
+                hdrs = dict(UI.UI_SECURITY_HEADERS)
+                hdrs["Location"] = "/ui"
+                self._send(302, raw=b"", ctype="text/plain; charset=utf-8", extra=hdrs)
+                return self._log(302, None, t0)
+            if path.startswith("/ui/assets/") and ui_on and self.command in ("GET", "HEAD"):
+                return self._serve_ui_asset(path[len("/ui/assets/"):], t0)
             if path in ("/ui", "/ui/", "/ui/api/status", "/ui/api/models") and ui_on and self.command in ("GET", "HEAD"):
                 if path == "/ui/api/status" or path == "/ui/api/models":
                     if not self._authorized():   # both JSON payloads stay behind the key (status names the
@@ -320,6 +940,26 @@ def make_handler(pool, key, args, tracker=None):
                         return self._log(401, None, t0)
                     return (self._serve_status if path == "/ui/api/status" else self._serve_models)(t0)
                 return self._serve_ui(t0)        # before the key check: the shell itself holds no secrets
+            if (path == "/ui/api/chats" or path.startswith("/ui/api/chats/")) and ui_on and chat_store_mod is not None:
+                return self._serve_chats(path, t0, n, keep_close)
+            if (path == "/ui/api/media" or path.startswith("/ui/api/media/")) and ui_on and chat_store_mod is not None:
+                return self._serve_media(path, t0, n, keep_close)
+            if path == "/ui/api/presets" and ui_on and chat_store_mod is not None:
+                return self._serve_presets(t0, n, keep_close)
+            if path in ("/ui/api/agent/config", "/ui/api/agent/turn", "/ui/api/agent/approve", "/ui/api/agent/stop") and ui_on:
+                return self._serve_agent(path, t0, n)
+            if (path == "/ui/api/skills" or path.startswith("/ui/api/skills/")) and ui_on and self.command in ("GET", "HEAD"):
+                return self._serve_skills(path, t0)
+            if path == "/ui/api/bench" and bench is not None and self.command in ("GET", "HEAD", "POST"):
+                if not self._authorized():
+                    self._err(401, "invalid or missing API key", "authentication_error", {"WWW-Authenticate": "Bearer"})
+                    return self._log(401, None, t0)
+                return self._serve_bench(t0, n)
+            if path == "/ui/api/metrics" and metrics is not None and self.command in ("GET", "HEAD"):
+                if not self._authorized():   # checked before anything is read or sampled
+                    self._err(401, "invalid or missing API key", "authentication_error", {"WWW-Authenticate": "Bearer"})
+                    return self._log(401, None, t0)
+                return self._serve_metrics(t0)
             if not path.startswith("/v1/") and path != "/router/status":
                 self._err(404, "not found", "NotFoundError")
                 return self._log(404, None, t0)
@@ -439,6 +1079,60 @@ def make_handler(pool, key, args, tracker=None):
                 if not released:
                     pool.release(b, served=ok)
 
+    def shutdown_resources():
+        """Tear down everything this handler started, so a SIGTERM (bline-ctl.sh stop) leaves no orphan behind:
+        a running agent turn and its grep worker children (agent.close), the MCP stdio children
+        (agent_web.close), a running benchmark (BenchRunner.stop, then its whole process
+        group - the child is started with start_new_session=True, so terminating it alone can leave its own
+        children running) and the metrics sampler thread (metrics.stop). Every step has its own try/except: one
+        failure never stops the others from being cleaned up. Called from main()'s finally:."""
+        def _step(what, fn):
+            if fn is None:
+                return
+            try:
+                fn()
+            except Exception as e:   # the type only: the message could carry a path or a key fragment
+                sys.stderr.write("bline-router: shutdown: %s failed: %s\n" % (what, type(e).__name__))
+                sys.stderr.flush()
+
+        def _killpg_quiet(pgid, sig):
+            """Signal a whole process group. A group whose last member is already reaped is the outcome asked for,
+            not a failure: os.killpg then raises ProcessLookupError (ESRCH), and logging that on every clean stop
+            buries the one shutdown line that matters."""
+            try:
+                os.killpg(pgid, sig)
+            except ProcessLookupError:
+                pass
+
+        def _stop_bench():
+            if bench is None:
+                return
+            pgid = None
+            proc = getattr(bench, "proc", None)
+            pid = getattr(proc, "pid", None)
+            if proc is not None and pid is not None and proc.poll() is None:
+                # a benchmark that already exited has no group left to signal; polling here is what keeps the
+                # SIGKILL below from meeting an empty group on every normal stop
+                try:
+                    pgid = os.getpgid(pid)   # its own session leader, so its group is its pid
+                except OSError:
+                    pgid = None
+            if pgid is not None:
+                _killpg_quiet(pgid, signal.SIGTERM)
+            _step("bench.stop", bench.stop)
+            # anything the benchmark spawned in that session is gone with it (the leader is reaped by stop())
+            if pgid is not None:
+                _killpg_quiet(pgid, signal.SIGKILL)
+
+        # N2: the agent's grep worker is a child of THIS process and its turn runs on a daemon handler
+        # thread that never reaches its own finally:, so close() has to run before anything else that
+        # could outlive it (agent_web.close, the benchmark group, the metrics thread).
+        _step("agent.close", agent.close if agent is not None else None)
+        _step("agent_web.close", agent_web.close if agent_web is not None else None)
+        _step("bench", _stop_bench)
+        _step("metrics.stop", metrics.stop if metrics is not None else None)
+
+    H.shutdown_resources = staticmethod(shutdown_resources)
     return H
 
 
@@ -490,7 +1184,22 @@ def main():
                     help="key file path shown by /ui/api/status (the path only, never its content); default --key-file")
     ap.add_argument("--api-base", default=None, help="API base URL shown by /ui/api/status; default http://<listen>/v1")
     ap.add_argument("--sysfs", default="/sys", help="sysfs root to read GPU hwmon from (empty string disables)")
-    ap.add_argument("--no-ui", action="store_true", help="do not serve /ui, /ui/api/status and /ui/api/models")
+    ap.add_argument("--procfs", default="/proc",
+                    help="proc root the Metrics tab reads the cards' VRAM use from (DRM fdinfo; empty string disables)")
+    ap.add_argument("--metrics-interval", type=float, default=None,
+                    help="seconds between the Metrics tab's samples (default 2; 0.2-60)")
+    ap.add_argument("--metrics-idle", type=float, default=None,
+                    help="seconds after the last read of /ui/api/metrics before its sampling stops (default 30; 1-3600)")
+    ap.add_argument("--metrics-coarse", type=float, default=None,
+                    help="seconds per reading of the Metrics tab's last-hour view (default 10; never below --metrics-interval)")
+    ap.add_argument("--no-ui", action="store_true", help="do not serve /ui and its /ui/api routes (status, models, bench, metrics, chats, media, presets)")
+    ap.add_argument("--bench-bin", default=None, help="the xenithium-bench binary the Benchmark tab runs (default <repo>/build/xenithium-bench)")
+    ap.add_argument("--bench-runs", default=None, help="where its runs go (default $XEN_BENCH_RUNS, else ~/.xenithium/bench/runs)")
+    ap.add_argument("--bline-home", default=None, help="B-Line state folder for chats/, presets.json and the optional agent.json (default $BLINE_HOME, else ~/.local/share/bline)")
+    ap.add_argument("--chat-storage", choices=("auto", "disk", "browser"), default="auto",
+                    help="chat persistence mode: auto (disk on loopback, browser-local on non-loopback), disk, or browser")
+    ap.add_argument("--agent-config", default=None, help="opt-in agent.json path (OFF by default when absent)")
+    ap.add_argument("--agent-keepalive", type=float, default=None, help=argparse.SUPPRESS)
     args = ap.parse_args()
     if args.key_file_display is None:
         args.key_file_display = args.key_file
@@ -521,7 +1230,8 @@ def main():
     threading.Thread(target=health_loop, args=(pool, args.health_interval, stop, tracker), daemon=True).start()
     ThreadingHTTPServer.daemon_threads = True
     ThreadingHTTPServer.request_queue_size = 256
-    srv = ThreadingHTTPServer((host, int(port)), make_handler(pool, key, args, tracker))
+    handler_cls = make_handler(pool, key, args, tracker)
+    srv = ThreadingHTTPServer((host, int(port)), handler_cls)
     if MAX_BODY < 0:
         sys.stderr.write("bline-router: WARNING: XEN_ROUTER_MAX_BODY=-1 forwards request bodies with no size cap: "
                          "a large upload is read into router memory in full (the key is checked first, but any "
@@ -530,12 +1240,36 @@ def main():
     sys.stderr.write("bline-router: listening on %s, %d copies, key %s\n"
                      % (args.listen, len(pool.backends), "on" if key else "OFF"))
     sys.stderr.flush()
+    # SIGTERM (bline-ctl.sh stop) and SIGINT end serve_forever() cleanly and tear the children down. shutdown()
+    # must not run on the thread inside serve_forever() (it waits for that very loop), so one daemon thread does
+    # it; the Event makes a second signal a no-op instead of a second thread.
+    asked = threading.Event()
+
+    def _ask_shutdown(signum=None, frame=None):
+        if asked.is_set():
+            return
+        asked.set()
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(_sig, _ask_shutdown)
+        except (ValueError, OSError):
+            pass   # not the main thread, or the signal is unavailable: the KeyboardInterrupt path still works
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         stop.set()
+        shutdown = getattr(handler_cls, "shutdown_resources", None)
+        if shutdown is not None:
+            try:
+                shutdown()
+            except Exception as e:
+                sys.stderr.write("bline-router: shutdown_resources failed: %s\n" % type(e).__name__)
+                sys.stderr.flush()
+        srv.server_close()
 
 
 if __name__ == "__main__":

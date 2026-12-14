@@ -20,6 +20,9 @@
 //   2. a soak with a shared pool small enough to preempt: multi-turn conversations over a common system prefix on 4 slots,
 //      3 Tier-2 records; every answer equals the reference, no request is cached past its prompt, the model never
 //      refuses a call (Stats::kv_state_retries 0), and preemptions + Tier-2 reloads both happen.
+//   3. index.bin is written on the flusher thread (c564), and a restarted engine finds it.
+//   4. an index write that fails is counted in the stats while every request is still answered.
+//   5. a slow disk at shutdown: the final index is written however long it takes (not abandoned after 8 s).
 // No GPU, no checkpoint, no network.
 // Copyright 2026 nxtlvltech. Added for an unofficial Qwen4-35B-A3B / Arc Pro B70 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 #include <unistd.h>
@@ -31,13 +34,16 @@
 #include <cstdlib>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "xenithium/core/batch_engine.hpp"
+#include "xenithium/model/kv_spill.hpp"
 #include "xenithium/util/kv_capacity_error.hpp"
 
 namespace core = xenithium::core;
@@ -504,12 +510,126 @@ bool test_soak(int attempt) {
   return covered;
 }
 
+// 3. index.bin is written by the flusher thread, never fsynced on the scheduler thread, and what the engine saved is
+// what a restarted engine finds (the shutdown flush included): c564 (PR #17's fsync after every Tier-2 save held every
+// user 1-9 s when the disk was busy).
+void test_index_offthread() {
+  TmpDir dir;
+  const uint64_t foreign0 = xenithium::model::KvSpillIndex::foreign_fsyncs().load();
+  uint64_t tag = 0;
+  uint64_t saves = 0;
+  {
+    SpillModel fm(2, 4096, 0);
+    tag = fm.spill_model_tag();
+    core::BatchEngine e(fm, cfg(dir.path, 3));
+    Collect sink;
+    e.start(&sink);
+    for (int i = 0; i < 6; ++i) run_one(e, sink, 10 + static_cast<uint64_t>(i), prompt_of(100, static_cast<int32_t>(i + 1), 21 + i), 10);
+    saves = e.stats().spill_saves;
+    expect(saves >= 3, "index: Tier-2 saved records (" + std::to_string(saves) + ")");
+    expect(xenithium::model::KvSpillIndex::foreign_fsyncs().load() == foreign0, "index: no index fsync on the scheduler thread while serving");
+  }  // the destructor's shutdown flush: the final index is written on this thread, after the scheduler stopped
+  expect(xenithium::model::KvSpillIndex::foreign_fsyncs().load() == foreign0 + 1,
+         "index: the only index fsync outside the flusher thread is the final write at shutdown (the scheduler has stopped)");
+  xenithium::model::KvSpillIndex back;
+  expect(back.load_index_status(dir.path + "/index.bin", tag) == xenithium::model::KvSpillIndex::LoadResult::kOk && back.size() >= 1 && back.size() <= 3,
+         "index: after shutdown index.bin loads (" + std::to_string(back.size()) + " records)");
+  // a restarted engine restores them
+  {
+    SpillModel fm2(2, 4096, 0);
+    core::BatchEngine e2(fm2, cfg(dir.path, 3));
+    Collect sink2;
+    e2.start(&sink2);
+    run_one(e2, sink2, 99, prompt_of(100, 50, 77), 5);  // wait for the engine to be up
+    expect(xenithium::model::KvSpillIndex::foreign_fsyncs().load() == foreign0 + 1, "index: restart: no index fsync on the scheduler thread");
+  }
+}
+
+// 5. A slow disk at shutdown: the final index (with the slots the shutdown flush just wrote) is written however long it
+// takes, not abandoned after a few seconds (c564 gave it 8 s and then left the older index on disk, so the flushed
+// conversations were not found after a restart).
+void test_index_slow_shutdown() {
+  TmpDir dir;
+  using Idx = xenithium::model::KvSpillIndex;
+  uint64_t tag = 0;
+  size_t serving = 0;
+  double shutdown_s = 0;
+  {
+    SpillModel fm(2, 4096, 0);
+    tag = fm.spill_model_tag();
+    auto e = std::make_unique<core::BatchEngine>(fm, cfg(dir.path, 16));
+    Collect sink;
+    e->start(&sink);
+    for (int i = 0; i < 4; ++i)
+      run_one(*e, sink, 60 + static_cast<uint64_t>(i), prompt_of(100, static_cast<int32_t>(i + 1), 41 + static_cast<uint32_t>(i)), 10);
+    const uint64_t saves = e->stats().spill_saves;
+    for (int i = 0; i < 200; ++i) {  // the flusher has written what was saved while serving
+      Idx now;
+      if (now.load_index(dir.path + "/index.bin", tag) && now.size() == saves) {
+        serving = now.size();
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    expect(saves >= 2 && serving == saves, "slow shutdown: index.bin holds the " + std::to_string(serving) + " records saved while serving");
+    Idx::test_pause_before_rename_ms().store(8500);  // every index write from here on takes 8.5 s
+    const auto t0 = std::chrono::steady_clock::now();
+    e.reset();  // stop, the slot flush, the final index
+    shutdown_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  }
+  Idx::test_pause_before_rename_ms().store(0);
+  Idx back;
+  const bool loaded = back.load_index_status(dir.path + "/index.bin", tag) == Idx::LoadResult::kOk;
+  expect(loaded && back.size() > serving && shutdown_s >= 8.5,
+         "slow shutdown: the final index took " + std::to_string(shutdown_s) + " s and is on disk with the flushed slots (" +
+             std::to_string(back.size()) + " records, " + std::to_string(serving) + " before the stop)");
+  {  // a restarted engine comes up over it
+    SpillModel fm2(2, 4096, 0);
+    core::BatchEngine e2(fm2, cfg(dir.path, 16));
+    Collect sink2;
+    e2.start(&sink2);
+    run_one(e2, sink2, 98, prompt_of(100, 60, 88), 5);
+  }
+}
+
+// 4. An index write that fails is counted (Stats::spill_index_write_failures, /metrics
+// kv_spill_index_write_failures_total) while the engine keeps answering; the names of the index's tmp files are taken
+// by folders, so every write fails (EISDIR, also as root), the final one at shutdown included.
+void test_index_write_failure() {
+  TmpDir dir;
+  const std::string blocker = dir.path + "/index.bin.tmp." + std::to_string(static_cast<long>(::getpid()));
+  std::filesystem::create_directory(blocker);
+  std::filesystem::create_directory(blocker + ".final");  // the final write at shutdown uses its own tmp name
+  uint64_t fails = 0, saves = 0;
+  {
+    SpillModel fm(2, 4096, 0);
+    core::BatchEngine e(fm, cfg(dir.path, 3));
+    Collect sink;
+    e.start(&sink);
+    bool answered = true;
+    for (int i = 0; i < 6; ++i) {
+      const std::vector<int32_t> p = prompt_of(100, static_cast<int32_t>(i + 1), 31 + static_cast<uint32_t>(i));
+      answered = answered && run_one(e, sink, 40 + static_cast<uint64_t>(i), p, 10).toks == reference(p, 10);
+    }
+    expect(answered, "index write failure: every request is answered as the reference while the index cannot be written");
+    for (int i = 0; i < 200 && e.stats().spill_index_write_failures == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    fails = e.stats().spill_index_write_failures;
+    saves = e.stats().spill_saves;
+  }
+  expect(saves >= 3 && fails >= 1, "index write failure: counted in the engine's stats (" + std::to_string(fails) + " failed writes, " +
+                                       std::to_string(saves) + " saves)");
+  expect(!std::filesystem::exists(dir.path + "/index.bin"), "index write failure: no index.bin was written");
+}
+
 }  // namespace
 
 int main() {
   try {
     test_shift(false);
     test_shift(true);
+    test_index_offthread();
+    test_index_write_failure();
+    test_index_slow_shutdown();
     bool covered = false;
     for (int attempt = 0; attempt < 3 && !covered; ++attempt) covered = test_soak(attempt);
     expect(covered, "soak: preemptions, Tier-2 reloads and the RAM prefix cache all happened in one run (up to 3 runs)");

@@ -3,7 +3,8 @@
 # Copyright 2026 nxtlvltech. B-Line, built on Niluthon's Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 #
 # bline-ui.py - the single-copy B-Line UI and proxy: one browser port for the dashboard (/ui), the
-# status JSON (/ui/api/status, mode "single"), the model picker JSON (/ui/api/models), /health, and the
+# status JSON (/ui/api/status, mode "single"), the model picker JSON (/ui/api/models), the Benchmark tab's
+# /ui/api/bench (xenithium-bench's quick suite against this port), the Metrics tab's /ui/api/metrics, /health, and the
 # OpenAI passthrough /v1/* (streaming SSE byte-for-byte) to the one copy given by --backend. Python 3
 # standard library only. /ui/api/models is served by the shared bline-router.py handler this file
 # reuses, behind the same Bearer _authorized() check as /ui/api/status.
@@ -22,6 +23,7 @@
 import argparse
 import importlib.util
 import os
+import signal
 import sys
 import threading
 from http.server import ThreadingHTTPServer
@@ -68,6 +70,14 @@ def main():
     ap.add_argument("--key-file", help="file with the API key (one line); required when --listen is not the loopback")
     ap.add_argument("--api-base", default=None, help="API base URL shown by /ui/api/status; default http://<listen>/v1")
     ap.add_argument("--sysfs", default="/sys", help="sysfs root to read GPU hwmon from (empty string disables)")
+    ap.add_argument("--procfs", default="/proc",
+                    help="proc root the Metrics tab reads the cards' VRAM use from (DRM fdinfo; empty string disables)")
+    ap.add_argument("--metrics-interval", type=float, default=None,
+                    help="seconds between the Metrics tab's samples (default 2; 0.2-60)")
+    ap.add_argument("--metrics-idle", type=float, default=None,
+                    help="seconds after the last read of /ui/api/metrics before its sampling stops (default 30; 1-3600)")
+    ap.add_argument("--metrics-coarse", type=float, default=None,
+                    help="seconds per reading of the Metrics tab's last-hour view (default 10; never below --metrics-interval)")
     ap.add_argument("--ui-path", default=os.path.join(HERE, "ui", "index.html"),
                     help="the dashboard shell served on /ui (default: the repo's scripts/ui/index.html)")
     ap.add_argument("--key-file-display", default=None,
@@ -80,7 +90,14 @@ def main():
     ap.add_argument("--connect-timeout", type=float, default=5.0)
     ap.add_argument("--read-timeout", type=float, default=3600.0, help="seconds the copy may stay silent mid-answer")
     ap.add_argument("--client-timeout", type=float, default=120.0, help="seconds a silent client is dropped after")
-    ap.add_argument("--no-ui", action="store_true", help="do not serve /ui, /ui/api/status and /ui/api/models")
+    ap.add_argument("--no-ui", action="store_true", help="do not serve /ui and its /ui/api routes (status, models, bench, metrics, chats, presets)")
+    ap.add_argument("--bench-bin", default=None, help="the xenithium-bench binary the Benchmark tab runs (default <repo>/build/xenithium-bench)")
+    ap.add_argument("--bench-runs", default=None, help="where its runs go (default $XEN_BENCH_RUNS, else ~/.xenithium/bench/runs)")
+    ap.add_argument("--bline-home", default=None, help="B-Line state folder for chats/, presets.json, the optional agent.json and skills/ (default $BLINE_HOME, else ~/.local/share/bline)")
+    ap.add_argument("--chat-storage", choices=("auto", "disk", "browser"), default="auto",
+                    help="chat persistence mode: auto (disk on loopback, browser-local on non-loopback), disk, or browser")
+    ap.add_argument("--agent-config", default=None, help="opt-in agent.json path (OFF by default when absent)")
+    ap.add_argument("--agent-keepalive", type=float, default=None, help=argparse.SUPPRESS)
     args = ap.parse_args()
     host, _, port = args.listen.rpartition(":")
     if not port.isdigit() or not host or ":" in host:
@@ -112,16 +129,41 @@ def main():
     threading.Thread(target=ROUTER.health_loop, args=(pool, args.health_interval, stop, tracker), daemon=True).start()
     ThreadingHTTPServer.daemon_threads = True
     ThreadingHTTPServer.request_queue_size = 256
-    srv = ThreadingHTTPServer((host, int(port)), ROUTER.make_handler(pool, key, args, tracker))
+    handler_cls = ROUTER.make_handler(pool, key, args, tracker)
+    srv = ThreadingHTTPServer((host, int(port)), handler_cls)
     sys.stderr.write("bline-ui: listening on http://%s:%s -> %s (ui %s)\n"
                      % (host, port, pool.backends[0].url, "off" if args.no_ui else "/ui"))
     sys.stderr.flush()
+    # SIGTERM (bline-ctl.sh stop / compose down) and SIGINT end serve_forever() cleanly and tear the shared
+    # handler's children down (MCP stdio servers, a running benchmark and its process group, the metrics
+    # sampler). shutdown() must not run on the thread inside serve_forever(), so one daemon thread does it and
+    # the Event keeps a second signal from starting a second one.
+    asked = threading.Event()
+
+    def _ask_shutdown(signum=None, frame=None):
+        if asked.is_set():
+            return
+        asked.set()
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(_sig, _ask_shutdown)
+        except (ValueError, OSError):
+            pass   # not the main thread, or the signal is unavailable: the KeyboardInterrupt path still works
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         stop.set()
+        shutdown = getattr(handler_cls, "shutdown_resources", None)
+        if shutdown is not None:
+            try:
+                shutdown()
+            except Exception as e:
+                sys.stderr.write("bline-ui: shutdown_resources failed: %s\n" % type(e).__name__)
+                sys.stderr.flush()
         srv.server_close()
 
 

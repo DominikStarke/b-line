@@ -5,7 +5,7 @@
 # bline_update_lib.py - the transactional update engine behind "scripts/bline-ctl.sh update"
 # (docs/install.md, "Updating B-Line"). Imported by scripts/bline-update.py; standard library only.
 # The API key is read from the key file into memory only and never printed, logged or snapshotted.
-import fcntl, fnmatch, hashlib, json, os, re, shutil, subprocess, sys, tarfile, time, urllib.error, urllib.request
+import collections, fcntl, fnmatch, hashlib, http.client, json, os, re, shutil, subprocess, sys, tarfile, time, urllib.error, urllib.request
 
 EXIT_OK, EXIT_FAILED, EXIT_PREFLIGHT, EXIT_UNHEALTHY, EXIT_ROLLBACK_ERROR = 0, 1, 2, 3, 4
 GIB = 1024 ** 3
@@ -470,8 +470,12 @@ def rollback(snap, bline_home, health_timeout=60, restart=None):
             host = lay.get("copy_host") or lay.get("host") or "127.0.0.1"
             host = "127.0.0.1" if host in ("0.0.0.0", "localhost", "") else host
             targets = [(host, c[2]) for c in lay["copies"]]
+            front_h = lay.get("host", "127.0.0.1")
+            front_h = "127.0.0.1" if front_h in ("0.0.0.0", "localhost", "") else front_h
             if lay.get("router_port"):
-                targets.append((lay.get("host", "127.0.0.1"), lay["router_port"]))
+                targets.append((front_h, lay["router_port"]))
+            elif lay.get("ui_port") and lay.get("ui_port") == lay.get("port"):
+                targets.append((front_h, lay["ui_port"]))
             deadline = time.time() + health_timeout
             up = False
             while time.time() < deadline:
@@ -483,40 +487,157 @@ def rollback(snap, bline_home, health_timeout=60, restart=None):
     return res
 
 
+def _url_host(host):
+    """An IPv6 host needs [brackets] inside a URL, or "http://::1:8123/health" is not a parseable URL."""
+    host = host or ""
+    return "[%s]" % host if (":" in host and not host.startswith("[")) else host
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse every 3xx instead of following it: a redirect target is never this B-Line, and following one
+    would carry the Authorization header to whatever server the redirect names."""
+
+    def _refuse(self, req, fp, code, msg, headers):
+        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+
+    http_error_301 = http_error_302 = http_error_303 = http_error_307 = http_error_308 = _refuse
+
+
+# No proxy (HTTP_PROXY/http_proxy/HTTPS_PROXY/https_proxy are ignored) and no redirects: the smoke
+# test's Bearer key must never reach a proxy or a redirect target (same pattern as bline-doctor.py).
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+
+
 def _health_ok(host, port, timeout=3):
     try:
-        with urllib.request.urlopen("http://%s:%s/health" % (host, port), timeout=timeout) as r:
+        with _NO_PROXY_OPENER.open("http://%s:%s/health" % (_url_host(host), port), timeout=timeout) as r:
             return r.status == 200
-    except (OSError, urllib.error.URLError):
+    except (OSError, urllib.error.URLError, http.client.HTTPException):
         return False
 
 
 # ---- part 3: engine staging, swap, smoke test, prune, the cmd_update orchestrator ---------------------------------
 def _http(method, url, headers=None, body=None, timeout=30):
-    """(status, body-bytes); an HTTP error status is returned as its code, a connection failure raises OSError."""
+    """(status, body-bytes); an HTTP error status is returned as its code, a connection failure raises OSError.
+    Goes through _NO_PROXY_OPENER: HTTP_PROXY is ignored and a 3xx is reported, never followed."""
     req = urllib.request.Request(url, data=body, method=method, headers=headers or {"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _NO_PROXY_OPENER.open(req, timeout=timeout) as r:
             return r.status, r.read()
     except urllib.error.HTTPError as e:
-        return e.code, e.read()
+        try:
+            err_body = e.read()
+        except (OSError, http.client.HTTPException):
+            err_body = b""
+        try:
+            e.close()
+        except Exception:
+            pass
+        return e.code, err_body
 
 
-def stage_new_engine(repo, scripts_dir, build_dir, build_from_source=False):
+LAYOUT_ENV_MAP = (
+    ("neo_dir", "NEO_DIR"),
+    ("ze_loader", "ZE_LOADER_DIR"),
+    ("xen_oneapi", "XEN_ONEAPI"),
+    ("xen_dnnl_root", "XEN_DNNL_ROOT"),
+)
+NINJA_PROGRESS_RE = re.compile(r"^\s*\[(\d+)/(\d+)\]\s*(.*)")
+
+
+def _layout_env(layout=None, base=None):
+    """Build a child environment carrying layout's NEO_DIR / ZE_LOADER_DIR / XEN_ONEAPI / XEN_DNNL_ROOT."""
+    env = dict(os.environ if base is None else base)
+    if isinstance(layout, dict):
+        for key, var in LAYOUT_ENV_MAP:
+            val = str(layout.get(key) or "").strip()
+            if val:
+                env[var] = val
+    return env
+
+
+def _run_build_streaming(cmd, cwd, env, log_path=None):
+    """Run build.sh while teeing every line to log_path and emitting periodic progress lines."""
+    tail = collections.deque(maxlen=40)
+    log_fh = None
+    if log_path:
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        log_fh = open(log_path, "w", encoding="utf-8", errors="replace")
+    try:
+        try:
+            step_secs = float(os.environ.get("BLINE_BUILD_PROGRESS_SECS") or "5")
+        except ValueError:
+            step_secs = 5.0
+        heartbeat_secs = max(step_secs, 30.0) if "BLINE_BUILD_PROGRESS_SECS" not in os.environ else step_secs
+        t0 = time.monotonic()
+        last_emit = t0
+        last_pct = -10
+        seen_ninja = False
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, errors="replace", bufsize=1)
+        try:
+            assert proc.stdout is not None
+            for raw in proc.stdout:
+                if log_fh is not None:
+                    log_fh.write(raw)
+                    log_fh.flush()
+                line = raw.strip()
+                if not line:
+                    continue
+                tail.append(line)
+                now = time.monotonic()
+                m = NINJA_PROGRESS_RE.match(line)
+                if m:
+                    done, total = int(m.group(1)), int(m.group(2))
+                    pct = (100 * done // total) if total > 0 else 0
+                    desc = m.group(3).strip()
+                    if len(desc) > 60:
+                        desc = desc[:57] + "..."
+                    if not seen_ninja or done >= total or pct - last_pct >= 10 or (now - last_emit) >= step_secs:
+                        suffix = (": " + desc) if desc else ""
+                        emit("info", "[build] %d/%d targets (%d%%)%s" % (done, total, pct, suffix))
+                        seen_ninja = True
+                        last_emit = now
+                        last_pct = pct
+                elif "-- Configuring done" in line or "-- Generating done" in line or "tests passed" in line or "tests failed" in line:
+                    emit("info", "[build] %s" % line[:120])
+                    last_emit = now
+                elif (now - last_emit) >= heartbeat_secs:
+                    emit("info", "[build] still building (%ds): %s" % (int(now - t0), line[:80]))
+                    last_emit = now
+        finally:
+            rc = proc.wait()
+        return rc, list(tail)
+    finally:
+        if log_fh is not None:
+            log_fh.close()
+
+
+def stage_new_engine(repo, scripts_dir, build_dir, build_from_source=False, layout=None, bline_home=None):
     """Stage the new engine into build_dir.new BEFORE anything running is stopped: bline-engine-fetch.py
-    (item 1) when it is installed and compatible, else a source build with BUILD=build_dir.new. On any
+    (item 1) when it is installed and compatible, else a source build with BUILD=build_dir.new. Layout's
+    NEO_DIR, ZE_LOADER_DIR, XEN_ONEAPI and XEN_DNNL_ROOT are forwarded to both check-compat and build.sh,
+    and build.sh output is teed to $BLINE_HOME/logs/update-build.log with periodic progress lines. On any
     failure the staged dir is removed and UpdateError is raised; running servers are never touched."""
     staged = build_dir + ".new"
     if os.path.isdir(staged):
         shutil.rmtree(staged)
+    child_env = _layout_env(layout)
+    if bline_home:
+        child_env["BLINE_HOME"] = bline_home
     fetch = os.path.join(repo, "scripts", "bline-engine-fetch.py")
     staged_ok = False
     if not build_from_source and os.path.isfile(fetch):
         try:
-            rc = subprocess.run([sys.executable, "-I", fetch, "check-compat"], capture_output=True).returncode
+            cc_cmd = [sys.executable, "-I", fetch, "check-compat", "--repo", repo]
+            if child_env.get("NEO_DIR"):
+                cc_cmd += ["--neo-dir", child_env["NEO_DIR"]]
+            rc = subprocess.run(cc_cmd, env=child_env, capture_output=True).returncode
             if rc == 0:
-                rc = subprocess.run([sys.executable, "-I", fetch, "fetch", "--dest-build", staged],
-                                    capture_output=True, text=True).returncode
+                f_cmd = [sys.executable, "-I", fetch, "fetch", "--dest-build", staged]
+                if bline_home:
+                    f_cmd += ["--cache-dir", os.path.join(bline_home, "cache")]
+                rc = subprocess.run(f_cmd, env=child_env, capture_output=True, text=True).returncode
                 staged_ok = rc == 0 and os.path.isdir(staged) and snapshot_engine_files(staged)
             if not staged_ok:
                 emit("info", "the prebuilt engine is not usable here; building from source instead")
@@ -528,12 +649,15 @@ def stage_new_engine(repo, scripts_dir, build_dir, build_from_source=False):
             shutil.rmtree(staged, ignore_errors=True)
             raise UpdateError("no way to obtain the new engine: %s/b70/build.sh is missing and "
                               "bline-engine-fetch.py is not installed" % scripts_dir, EXIT_FAILED)
-        env = dict(os.environ, BUILD=staged)
-        p = subprocess.run([build, "--test"], cwd=repo, env=env, capture_output=True, text=True)
-        if p.returncode != 0:
+        env = dict(child_env, BUILD=staged)
+        log_path = os.path.join(bline_home, "logs", "update-build.log") if bline_home else None
+        emit("info", "building the new engine from source (log: %s)" % log_path if log_path else "building the new engine from source")
+        rc, tail = _run_build_streaming([build, "--test"], repo, env, log_path=log_path)
+        if rc != 0:
             shutil.rmtree(staged, ignore_errors=True)
-            raise UpdateError("building the new engine failed (the running servers were not touched): %s"
-                              % (p.stderr or p.stdout).strip().splitlines()[-1:], EXIT_FAILED)
+            log_note = ("; full log: " + log_path) if log_path else ""
+            raise UpdateError("building the new engine failed (the running servers were not touched%s): %s"
+                              % (log_note, tail[-1:] if tail else []), EXIT_FAILED)
         if not snapshot_engine_files(staged):
             shutil.rmtree(staged, ignore_errors=True)
             raise UpdateError("the build produced no engine files in %s (the running servers were not touched)"
@@ -588,8 +712,10 @@ def run_smoke_test(lay, bline_home, timeout_s=None):
     copy_host = lay.get("copy_host") or front
     copy_host = "127.0.0.1" if copy_host in ("0.0.0.0", "localhost", "") else copy_host
     router = lay.get("router_port")
-    base = "http://%s:%s" % (front if router else copy_host, router or copies[0][2])
-    targets = [(copy_host, c[2]) for c in copies] + ([(front, router)] if router else [])
+    ui_front = lay.get("ui_port") if (not router and lay.get("ui_port") and lay.get("ui_port") == lay.get("port")) else None
+    front_port = router or ui_front
+    base = "http://%s:%s" % (_url_host(front if front_port else copy_host), front_port or copies[0][2])
+    targets = [(copy_host, c[2]) for c in copies] + ([(front, front_port)] if front_port else [])
     pending, deadline = list(targets), time.time() + timeout_s
     while pending and time.time() < deadline:
         pending = [t for t in pending if not _health_ok(t[0], t[1])]
@@ -625,7 +751,7 @@ def run_smoke_test(lay, bline_home, timeout_s=None):
             raise UpdateError("a request without the key got HTTP %s (expected 401)" % code, EXIT_FAILED)
     except UpdateError:
         raise
-    except (OSError, ValueError, KeyError, IndexError) as e:
+    except (OSError, http.client.HTTPException, ValueError, KeyError, IndexError) as e:
         raise UpdateError("the smoke test could not complete: %s" % e, EXIT_FAILED)
     emit("ok", "smoke test: the model answered (%d chars); no key -> refused (401)" % len(str(answer)))
 
@@ -764,7 +890,8 @@ def cmd_update(opts):
             applied = True
             if opts.get("no_restart"):
                 # 6a. --no-restart: stage + swap the binaries, leave the running servers alone
-                staged = stage_new_engine(repo, scripts_dir, build_dir, opts.get("build_from_source"))
+                staged = stage_new_engine(repo, scripts_dir, build_dir, opts.get("build_from_source"),
+                                          layout=lay, bline_home=bhome)
                 if os.path.isdir(build_dir + ".prev"):
                     shutil.rmtree(build_dir + ".prev")
                 if os.path.isdir(build_dir):
@@ -776,7 +903,8 @@ def cmd_update(opts):
                 _finish_success(bhome, snap, keep)
                 return EXIT_OK
             # 6. stage the new engine before stopping anything
-            staged = stage_new_engine(repo, scripts_dir, build_dir, opts.get("build_from_source"))
+            staged = stage_new_engine(repo, scripts_dir, build_dir, opts.get("build_from_source"),
+                                      layout=lay, bline_home=bhome)
             # 7. swap: stop -> rename -> start
             swapping = True                    # from here the stack may be stopped
             swap_build_dir(repo, build_dir, staged, bhome, running)

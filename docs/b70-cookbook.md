@@ -103,7 +103,7 @@ and names `ONEAPI_LIB`.
 **Ubuntu 24.04 hosts.** Intel's oneAPI 2026.2 apt packages require `glibc 2.43` (Ubuntu 26.04; Ubuntu 24.04 ships
 `glibc 2.39`). On Ubuntu 24.04 with a Linux 7.0+ kernel (`xe` driver), use the **Docker image** (`docker/Dockerfile`,
 `compose.yaml`, or `scripts/docker.sh`), which runs Ubuntu 26.04 and oneAPI 2026.2 inside the container over the host's
-kernel and `/dev/dri` (see [README: Run with Docker Compose](../README.md#run-with-docker-compose)). Testers have also
+kernel and `/dev/dri` (see [README: Deployment & Execution (Docker)](../README.md#-deployment--execution)). Testers have also
 run natively on Ubuntu 24.04.5 with kernel 7.0 (see [README Replications](../README.md#replications)), but that native
 24.04 path is **reported working only — exact oneAPI install details are unknown and not verified by us**.
 
@@ -129,8 +129,7 @@ cd ~/qwen4-port && scripts/b70/build.sh --test
 
 This is Xenithium's normal build (icpx, Release, Ninja, ahead-of-time code for Battlemage) with one change: a small
 `ocloc` wrapper goes first on `PATH`, so the device code is compiled by the 26.44 compiler. `--test` runs the CPU-only
-gates (`ctest -L host`). Expected: all pass except `thinking-budget-host` (fails 4 checks, the same as on the base
-before the port) and sometimes `launch-host` on a fresh tree ("MoE ranking none yet").
+gates (`ctest -L host`). Expected: all host gates pass.
 
 ### 4. Weights
 
@@ -155,16 +154,13 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision cb9d9b21871526620506c9a6fb
 
 The drafter's page lists Apache-2.0 (checked 8 Dec 2026; none on 4 Dec); read [drafting.md](drafting.md) before you share it.
 
-**Optional, for agent and tool work (B-Line rc9 or later):** our retrain of RadixArk's drafter,
-[nxtlvltech/DBlaze-FT-Qwen4-35B-A3B](https://huggingface.co/nxtlvltech/DBlaze-FT-Qwen4-35B-A3B) (Apache-2.0; same size,
-same `config.json`; faster on agent conversations and tool calls, flat on chat, code and maths; results and credits in
-[drafting.md](drafting.md#dblaze-ft-a-drafter-tuned-for-agent-and-tool-work-optional)):
+**Optional, for agent and tool work:** our retrain of RadixArk's Apache-2.0 base drafter, `nxtlvltech/DBlaze-FT-Qwen4-35B-A3B`, trained on answers from the Qwen team's Qwen4-35B-A3B models to NVIDIA's public datasets (Nemotron-Agentic-v1 and Nemotron-Post-Training-Dataset-v2, CC BY 4.0) and measured on BottleCap's ThinkingCap checkpoint as well as stock Qwen4 and Swift (same size, same `config.json`; faster on agent transcripts and tool calls, neutral on chat, code and maths; results in [drafting.md](drafting.md#dblaze-ft-a-drafter-tuned-for-agent-and-tool-work-optional)):
 
 ```bash
 hf download nxtlvltech/DBlaze-FT-Qwen4-35B-A3B --revision e51eddfdceab82247fa024e14487ce8f47d159cf \
   --local-dir ~/models-src/DBlaze-FT-Qwen4-35B-A3B
 (cd ~/models-src/DBlaze-FT-Qwen4-35B-A3B && sha256sum -c SHA256SUMS)
-# then use DRAFTER=~/models-src/DBlaze-FT-Qwen4-35B-A3B in step 6 (--drafter-feat-tap 1 is required; serve-1card.sh and serve-2card.sh pass it in B-Line rc9 or later)
+# then use DRAFTER=~/models-src/DBlaze-FT-Qwen4-35B-A3B in step 6 (--drafter-feat-tap 1 is required; the serve scripts pass it)
 ```
 
 For answer quality (reasoning effort `xhigh`, thinking budget), see [qwen4-best-answers.md](qwen4-best-answers.md).
@@ -254,6 +250,7 @@ What the settings are:
 | `--step-rows 32` | | 8-16 users each verify 2-3 drafts per step instead of about 1 |
 | `--decode-wire bf16` | | 2 cards: decode partial sums cross between the cards as bf16 (half the bytes) |
 | `XEN_EFFORT_RAISE` | 1 | 1 = `high` and an unset reasoning effort think at `xhigh`; 0 = the official template |
+| `XEN_DEFAULT_THINKING` | on | off = a chat request that sends neither `enable_thinking` nor a reasoning effort answers without thinking; low / high / xhigh = a request with no effort thinks at that effort; a request's own field wins |
 | `XEN_THINKING_BUDGET` | 8192 | the reasoning block is closed after this many tokens so the model answers; a request's own `thinking_token_budget` wins; 0 = no cap |
 | `XEN_PF_*`, `XEN_PREFILL_CHUNK`, `XEN_RESERVE` | 2 cards: see [6a](#6a-prompt-read-switches-two-cards) | the prompt-read switches (`serve-2card.sh` only) |
 
@@ -366,6 +363,15 @@ echo performance > /sys/module/pcie_aspm/parameters/policy
 We did not measure these two settings on their own, so we cannot say how much each one adds, or what they cost in
 power. Check the sysfs paths on your system first: the layout differs between kernel and driver versions (ours:
 kernel 7.3.7, xe driver).
+
+### 6c. More than 16 users on one or two cards (opt-in, off by default)
+
+More total throughput with many users, slower per user above 16 streams, because drafting turns off. One and two cards stop at
+16 slots; `XEN_SLOTS_WIDE=1` lets them run 17 to 32. Measured on Arc Pro B70 32 GB, Qwen4 with the DFlash2 drafter, 12 Dec 2026:
+2 cards 1,178 tok/s in all at 16 users and 1,248 at 32 (+5.9 %), each user 80 then 42 tok/s; 1 card 810 and 850 (+4.9 %), each user
+56 then 28 tok/s. Each extra slot takes about 0.10 GiB of VRAM per card on one card and 0.05 on two (the KV pool and the hot experts
+get that much less). Turn it on with `XEN_SLOTS_WIDE=1 XEN_SLOTS=32 XEN_STEP_ROWS=32`; off by removing `XEN_SLOTS_WIDE`. Details and
+limits: [server-env.md](server-env.md#opt-in-17-to-32-slots-on-one-or-two-cards-xen_slots_wide).
 
 ### 7. Bench
 
@@ -530,31 +536,29 @@ repository. In this image, "16 users at once" counts every row the same way: tot
 
 ### Drafter comparison: RadixArk vs DBlaze-FT (our own measurement)
 
-Not a community result. 2 x Arc Pro B70, B-Line rc8 plus the Tier-2 reload fix (in B-Line rc9), ThinkingCap
-(BottleCap AI) int4, same cards, run order RadixArk, DBlaze-FT, an earlier version of it, RadixArk again (works on
-B-Line rc9 or later). Method: one server per drafter, same flags (`--drafter-feat-tap 1`), the same recorded requests
-replayed, decode tok/s from the server's own per-request log, reply text compared with RadixArk's. All 112 greedy and
-fixed-seed replies were identical byte for byte. RadixArk's figure is the mean of its two runs, which differed by up to
-2 %, so changes under about 2 % are noise.
+**Credit:** RadixArk (`Qwen4-35B-A3B-Dflash2` base drafter, Apache-2.0), NVIDIA public datasets (Nemotron-Agentic-v1 and Nemotron-Post-Training-Dataset-v2, CC BY 4.0), BottleCap (ThinkingCap checkpoint), and the Qwen team (Qwen4-35B-A3B).
+
+Not a community result. 2 x Arc Pro B70, B-Line rc8 plus the spill fix, BottleCap's ThinkingCap int4, same cards, run order RadixArk,
+DBlaze-FT, an earlier version of it, RadixArk again. Method: one server per drafter, same flags (`--drafter-feat-tap 1`),
+the same recorded requests replayed, decode tok/s from the server's own per-request log, reply text compared with
+RadixArk's. All 112 greedy and fixed-seed replies were identical. RadixArk's figure is the mean of its two runs, which
+differed by up to 2 %, so changes under about 2 % are noise.
 
 | One user, decode tok/s | RadixArk | DBlaze-FT | Change |
 |---|---:|---:|---:|
 | agent conversations with tools (thinking on) | 314.5 | 360.7 | +14.7 % |
-| - of which tool-calling conversations | 335 | 392 | +17.0 % |
-| - of which customer-service agent conversations | 310 | 354 | +14.2 % |
+| - of which tool calling | 335 | 392 | +17.0 % |
 | short replies, thinking off, greedy | 576.6 | 611.9 | +6.1 % |
 | mixed prompts, thinking on, greedy | 426.1 | 442.7 | +3.9 % |
 | code and maths, thinking off, greedy | 501.2 | 508.1 | +1.4 % |
-| chat / code / maths / prose, thinking on | 435 / 370 / 472 / 267 | 437 / 367 / 474 / 267 | -0.2 % overall (flat) |
-| `xenithium-bench`, T 1.0, thinking on / thinking off | 180.6 / 426.2 | 180.3 / 429.9 | -0.2 % / +0.9 % (flat) |
+| chat / code / maths / prose, thinking on | 435 / 370 / 472 / 267 | 437 / 367 / 474 / 267 | flat |
+| `xenithium-bench`, T 1.0, thinking on / thinking off | 180.6 / 426.2 | 180.3 / 429.9 | flat |
 
-Re-measured on B-Line rc9 (`a7e4885`) with the method of the speed charts above (mostly thinking-off chat, code, maths
-and stories), on 2 cards and 1 card: 1-user and T 0.6 rows read -0.9 % to +3.3 % against RadixArk's, within noise. A
-2-card, 16-user benchmark row first read -3.3 % while another test shared the CPU cores; alone it reads 1,075 tok/s with
-DBlaze-FT and 1,078 with RadixArk's (-0.25 %, 113.8 vs 113.4 tok/s per user, +0.3 %). On stock Qwen4 and Swift (2 cards)
-agent work gains +11.3 % and +8.2 % (Swift 16 users together: 1,051 vs 1,048 tok/s, +0.3 %). Other engines load it as-is
-but need the same feature tap for this speed-up. Full tables and credits:
-[drafting.md](drafting.md#dblaze-ft-a-drafter-tuned-for-agent-and-tool-work-optional).
+Re-measured on rc9 with the method of the speed charts above (mostly thinking-off chat, code, maths and stories), on 2
+cards and 1 card: -0.9 % to +3.3 % against RadixArk's, within noise. A 2-card, 16-user row first read -3.3 % while
+another test shared the CPU cores; alone it reads 1,075 tok/s with DBlaze-FT and 1,078 with RadixArk's. On stock Qwen4 and Swift (2
+cards) agent work gains +11.3 % and +8.2 %. Other engines load it as-is but need the same feature tap for this speed-up.
+Full tables: [drafting.md](drafting.md#dblaze-ft-a-drafter-tuned-for-agent-and-tool-work-optional).
 
 ### Community results
 
@@ -678,7 +682,25 @@ A tester's own numbers from nxtlvlyt/b-line [issue #6](https://github.com/nxtlvl
 Power during decode about 119 W, about 1.7 tok/J.
 
 - **Speed is the same on the three builds:** decode, concurrency and prefill agree within the run-to-run spread (build A alone spans 248 to 261 tok/s between launches). The tester's earlier 261 vs about 310 tok/s comparison came from their own non-streaming script and is withdrawn; `xenithium-bench` shows no gap.
-- **One consistent difference, the cold TTFT of the 32K deep-decode step:** A reads 8.94 s on all four launches, B and C read 9.67 to 11.34 s. The plain 32K prefill TTFT in the same runs is the same everywhere (about 8.54 s). The B and C logs show `Tier-2 save of slot N (4096 / 7936 tokens) held the scheduler 1380-2295 ms` with the spill folder on a consumer NVMe drive. The tester has not confirmed the cause with a spill-off run. On our side the Qwen4 launch path did not turn the background spill writer on (only the Qwen3.8 one did); a fix that turns it on is queued.
+- **One consistent difference, the cold TTFT of the 32K deep-decode step:** A reads 8.94 s on all four launches, B and C read 9.67 to 11.34 s. The plain 32K prefill TTFT in the same runs is the same everywhere (about 8.54 s). The B and C logs show `Tier-2 save of slot N (4096 / 7936 tokens) held the scheduler 1380-2295 ms` with the spill folder on a consumer NVMe drive. The rc9 runs below, with spill off, show no such gap, which fits that cause. On our side the Qwen4 launch path did not turn the background spill writer on (only the Qwen3.8 one did) until rc8, which turns it on whenever spill is on.
+
+**rc9 against `326ce187`, spill off** (12 Dec 2026; their label for these rows: **"1× B60, Gen3 x8, DDR3 host, pre-d22d73d8 checkpoint, spill off"**). The tester moved this B60 server from `326ce187` to rc9 (`a7e4885`) and runs it in production.
+
+- **Build:** the Docker route as before: the engine compiled inside the `deps` stage image with `scripts/b70/build.sh --test` (rc9's `deps` stage is the same as `326ce187`'s: Ubuntu 26.04, oneAPI 2026.2), nothing installed on the host. Host tests 48 of 49: the `bench` failure was the test's own assumption that the login name is the home folder's name, fixed in rc10 (CHANGES).
+- **Bench:** the same method and labels as the table above (rc2's `xenithium-bench` binary, `--suite quick --thinking off`, seed 1, loopback, a fresh launch for every run, clocks and ASPM at defaults), window A C C A. Both builds in the same image with the same five preset keys plus `XEN_THINKING_BUDGET=8192 XEN_EFFORT_RAISE=1 XEN_MTP_DEPTH=0`. KV spill off for both.
+
+| tok/s unless noted; label: 1× B60, Gen3 x8, DDR3 host, pre-d22d73d8 checkpoint, spill off | decode, benchmark mix | agentic mix | C=1 total | C=4 total | C=8 total | prefill 32K | 32K deep-decode, cold TTFT |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| A5 326ce187 | 251 | 238 | 202 | 335 | 331 | 3,674 | 8.94 s |
+| C1 rc9 | 253 | 244 | 203 | 344 | 339 | 3,666 | 8.96 s |
+| C2 rc9 | 251 | 239 | 208 | 329 | 331 | 3,671 | 8.95 s |
+| A6 326ce187 | 258 | 241 | 205 | 338 | 333 | 3,674 | 8.94 s |
+
+- Hot experts 9182 on `326ce187`, 9172 on rc9; 0 failed requests in all four runs.
+- **Speed:** rc9 is within `326ce187`'s own launch-to-launch spread.
+- **32K cold TTFT:** with spill off, rc9 reads the same as `326ce187` (8.95-8.96 s against 8.94 s). The 0.7 to 2.4 s gap on rc2 and rc7.1 above was with spill on. The tester has not run rc8's background writer with spill on, so whether it closes the gap is not measured.
+- **After the switch:** `json_object` 20/20; tool calling, 20 cases: 20/20 with `reasoning_effort: "low"` (what their clients send), 17/20 with thinking off (the same as `326ce187` with thinking off).
+- Moving straight from a commit older than rc2: rc2's loopback default ([#9](https://github.com/nxtlvlyt/b-line/issues/9)) refuses a `0.0.0.0` bind without a key (exit 2), as documented. Their port is behind an authenticating proxy, so they set `XEN_ALLOW_INSECURE_BIND=1`.
 
 #### 2 x Arc Pro B70, Qwen3.8-Flash-Next on rc3 and rc7 (issue #16)
 
@@ -768,24 +790,16 @@ Quality and stability:
 
 ## Credit and licence
 
-B-Line is our modified fork of Niluthon's Xenithium (Apache-2.0). DFlash2 drafter by RadixArk (Apache-2.0); the optional
-DBlaze-FT drafter is our retrain of it (Apache-2.0) on Qwen4 models' answers to NVIDIA's public prompts
-(Nemotron-Agentic-v1 and Nemotron-Post-Training-Dataset-v2, CC BY 4.0). ThinkingCap by BottleCap AI (Apache-2.0). Qwen4
-by Alibaba Cloud's Qwen team (Apache-2.0).
+Xenithium is Niluthon's engine (Apache-2.0); B-Line is our modified fork with Qwen4 support and patches on it. DFlash2 base drafter by RadixArk (Apache-2.0); the optional DBlaze-FT drafter is our retrain of RadixArk's drafter on NVIDIA's public datasets (Nemotron-Agentic-v1 and Nemotron-Post-Training-Dataset-v2, CC BY 4.0), measured on BottleCap's ThinkingCap checkpoint as well as stock Qwen4 and Swift.
+Qwen4-35B-A3B by the Qwen team.
 
 - **Engine:** Apache-2.0, Copyright 2026 Niluthon. The port's `NOTICE` keeps Niluthon's notices and states what we
   changed; `CHANGES.md` lists the changes.
-- **Qwen4-35B-A3B:** by Alibaba Cloud's Qwen team, Apache-2.0 (its model card). The 4-bit bake is a modified copy: if you share it, keep the
+- **Qwen4-35B-A3B:** by Qwen, Apache-2.0 (its model card). The 4-bit bake is a modified copy: if you share it, keep the
   model's `LICENSE` (the bake copies it) and say that it was quantized.
 - **Qwen4-35B-A3B-Dflash2:** by RadixArk, <https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2>. Its repository
   lists Apache-2.0 on its model page as of 8 Dec 2026 (it published none on 4 Dec). We do not re-host its weights or
   config; the cookbook gives the download with a pinned revision. Keep its licence with any copy you share. Details: [drafting.md](drafting.md).
-- **DBlaze-FT-Qwen4-35B-A3B (optional):** our retrain of RadixArk's DFlash2 drafter (Apache-2.0),
-  <https://huggingface.co/nxtlvltech/DBlaze-FT-Qwen4-35B-A3B>. Prompts from NVIDIA's Nemotron-Agentic-v1 and
-  Nemotron-Post-Training-Dataset-v2 (CC BY 4.0); target ThinkingCap by BottleCap AI (Apache-2.0) and Qwen4-35B-A3B by
-  Alibaba Cloud's Qwen team (Apache-2.0); trained with SpecForge (sgl-project, MIT). Apache-2.0 `LICENSE` and `NOTICE`
-  are on the Hugging Face page; none of the upstream authors has reviewed or endorsed it. Weights are on Hugging Face,
-  not in this repository. Details: [drafting.md](drafting.md#dblaze-ft-a-drafter-tuned-for-agent-and-tool-work-optional).
 - **DDTree** (the draft-tree idea): Liran Ringel and Yaniv Romano, arXiv:2604.12989; the engine's own implementation,
   credited in `NOTICE`.
 - **This cookbook, `scripts/b70/` and `proof/`:** Apache-2.0, Copyright 2026 nxtlvltech (the repository's `LICENSE`).

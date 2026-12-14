@@ -22,10 +22,21 @@ import os
 import shutil
 
 CREDIT = "B-Line, built on Niluthon's Xenithium"
-CARD_TABLE = {"e223": ("Arc Pro B70", 32), "e222": ("Arc Pro B65", 32), "e211": ("Arc Pro B60", 24)}
+CARD_TABLE = {
+    "e223": ("Arc Pro B70", 32),
+    "e222": ("Arc Pro B65", 32),
+    "e211": ("Arc Pro B60", 24),
+    "e212": ("Arc Pro B50", 16),
+    "e20b": ("Arc B580", 12),
+    "e20c": ("Arc B570", 10),
+}
+SMALL_CARD_PCIS = frozenset(("e212", "e20b", "e20c"))
+LOW_RAM_BELOW_GIB = 40          # install.sh LOW_RAM_BELOW_GIB=40
+LOW_RAM_FLOOR_GIB = 11          # install.sh LOW_RAM_COPY_GIB (3) + RAM_MARGIN_GIB (8)
 INTEL_VENDOR = "0x8086"
 DISPLAY_CLASS = "0x03"          # class 0x03xxxx: display controllers
-__all__ = ["CREDIT", "CARD_TABLE", "detect_hardware", "detect_installed_models", "model_state", "evaluate_fit"]
+__all__ = ["CREDIT", "CARD_TABLE", "SMALL_CARD_PCIS", "LOW_RAM_BELOW_GIB", "LOW_RAM_FLOOR_GIB",
+           "detect_hardware", "detect_installed_models", "model_state", "evaluate_fit"]
 
 
 def _env(name, default=None):
@@ -216,7 +227,7 @@ def _card_vram(card):
 
 def _describe_cards(cards):
     if not cards:
-        return "found no Intel Arc Pro card"
+        return "found no supported Intel Arc card"
     best = max(cards, key=_card_vram)
     vram = _card_vram(best)
     name = str(best.get("model", "card")).replace("Arc Pro ", "")   # "found 1 x 24 GB B60"
@@ -251,49 +262,95 @@ def evaluate_fit(entry, hw, installed):
     """The 7-step fit matrix of TASK.md section 5.4, pure - one catalog entry, one machine.
     Returns {"status": "fits"|"fits-slower"|"needs-disk"|"does-not-fit", "recommended_tp":
     int|None, "max_copies": int, "reasons": [...], "notes": [...]}.
-    1 eligible cards = card_vram_gib >= min_vram_per_card_gib;  2 fewer eligible than
-    min(cards_supported) -> does-not-fit;  3 tp = cards_recommended when <= eligible, else the
-    largest supported;  4 ram_available_gib < ram_gib_by_tp[tp] -> does-not-fit (+ the 1-card
-    8-bit hint);  5 not installed and disk_free_gib < disk_need_gib -> needs-disk;  6 tp <
-    cards_recommended -> fits-slower (+ the measured speed);  7 otherwise fits."""
+    1 per-TP eligible cards = card_vram_gib >= min_vram_per_card_gib_by_tp[tp];  2 no supported TP
+    has enough eligible cards -> does-not-fit;  3 tp = cards_recommended when viable, else the
+    largest viable supported TP;  4 ram_available_gib < ram_need (honoring install.sh --low-ram
+    auto on <40 GiB hosts for Qwen4 -> 11 GiB floor) -> does-not-fit (+ hints);  5 not installed
+    and disk_free_gib < disk_need_gib -> needs-disk;  6 tp < cards_recommended -> fits-slower
+    (+ the measured speed);  7 otherwise fits."""
     if not isinstance(entry, dict) or not isinstance(hw, dict):
         raise TypeError("evaluate_fit needs the catalog entry dict and the detect_hardware() dict")
-    min_vram = int(entry.get("min_vram_per_card_gib", 0) or 0)
+    base_vram = int(entry.get("min_vram_per_card_gib", 0) or 0)
+    vram_by_tp = entry.get("min_vram_per_card_gib_by_tp") or {}
     cards = hw.get("cards") or []
-    eligible = [card for card in cards if _card_vram(card) >= min_vram]
     supported = sorted({int(tp) for tp in (entry.get("cards_supported") or [1]) if int(tp) > 0})
+    if not supported:
+        supported = [1]
     recommended = entry.get("cards_recommended")
     recommended = int(recommended) if isinstance(recommended, (int, float)) and recommended else None
 
-    need_cards = supported[0] if supported else 1                        # step 2
-    if len(eligible) < need_cards:
-        return _fit("does-not-fit", None, 0,
-                    ["needs at least %d x %d GB card (%s)" % (need_cards, min_vram, _describe_cards(cards))],
-                    [])
-    candidates = [tp for tp in supported if tp <= len(eligible)]         # step 3 (never empty:
-    tp = recommended if recommended in candidates else max(candidates)   # step 2 passed, so 1<=n
+    def need_vram_for(tp_val):
+        v = vram_by_tp.get(str(tp_val))
+        return int(v) if isinstance(v, (int, float)) and v > 0 else base_vram
 
-    ram_by_tp = entry.get("ram_gib_by_tp") or {}                         # step 4
+    eligible_by_tp = {
+        tp_val: [card for card in cards if _card_vram(card) >= need_vram_for(tp_val)]
+        for tp_val in supported
+    }
+    candidates = [tp_val for tp_val in supported if len(eligible_by_tp[tp_val]) >= tp_val]
+    if not candidates:
+        reqs = []
+        seen_vram = set()
+        for tp_val in supported:
+            nv = need_vram_for(tp_val)
+            if nv not in seen_vram:
+                seen_vram.add(nv)
+                reqs.append((tp_val, nv))
+        if len(reqs) == 1:
+            need_c, need_v = reqs[0]
+            req_str = "%d x %d GB card%s" % (need_c, need_v, "" if need_c == 1 else "s")
+        else:
+            req_str = " or ".join("%d x %d GB card%s" % (tc, tv, "" if tc == 1 else "s") for tc, tv in reqs)
+        notes = []
+        if (entry.get("id") in ("qwen4-35b-a3b-int4", "qwen4-35b-a3b-bf16")
+                and any(str(c.get("pci", "")).lower() in SMALL_CARD_PCIS for c in cards)):
+            notes.append("experimental 10-16 GB support on 1 card: scripts/install.sh --small-cards (docs/SMALLCARD.md)")
+        return _fit("does-not-fit", None, 0,
+                    ["needs at least %s (%s)" % (req_str, _describe_cards(cards))],
+                    notes)
+
+    tp = recommended if recommended in candidates else max(candidates)
+    eligible = eligible_by_tp[tp]
+
+    ram_by_tp = entry.get("ram_gib_by_tp") or {}
     ram_need = int(ram_by_tp.get(str(tp), 0) or 0)
-    ram_available = int(hw.get("ram_available_gib", hw.get("ram_total_gib", 0)) or 0)
+    ram_total = int(hw.get("ram_total_gib", 0) or 0)
+    ram_available = int(hw.get("ram_available_gib", ram_total) or 0)
+    low_ram_note = ""
+    is_qwen4 = entry.get("family") == "Qwen4-35B-A3B"
+    low_ram_eligible = is_qwen4 and not (entry.get("id") == "qwen4-35b-a3b-int8" and tp == 1)
+    if low_ram_eligible and 0 < ram_total < LOW_RAM_BELOW_GIB and ram_need > LOW_RAM_FLOOR_GIB:
+        ram_need = LOW_RAM_FLOOR_GIB
+        low_ram_note = ("low-RAM mode (<%d GiB host RAM): XEN_PLE_RESIDENT=0, XEN_PREFIX_CACHE_GIB=3 "
+                        "(needs %d GiB RAM)" % (LOW_RAM_BELOW_GIB, LOW_RAM_FLOOR_GIB))
     if ram_need and ram_available < ram_need:
         two_card = int(ram_by_tp.get("2", 0) or 0)
-        hint = ("2 cards per copy needs only %d GiB RAM" % two_card
-                if tp == 1 and two_card and two_card < ram_need and 2 in supported else "")
+        notes = []
+        if tp == 1 and two_card and two_card < ram_need and 2 in supported:
+            notes.append("2 cards per copy needs only %d GiB RAM" % two_card)
+        elif low_ram_eligible and ram_need > LOW_RAM_FLOOR_GIB and ram_available >= LOW_RAM_FLOOR_GIB:
+            notes.append("pass --low-ram on to run with %d GiB RAM (XEN_PLE_RESIDENT=0)" % LOW_RAM_FLOOR_GIB)
         return _fit("does-not-fit", tp, 0,
                     ["needs %d GiB RAM, %d GiB available" % (ram_need, ram_available)],
-                    [hint] if hint else [])
+                    notes)
 
-    state = model_state(entry, installed)                                # step 5
+    state = model_state(entry, installed)
     disk_need = int(entry.get("disk_need_gib", 0) or 0)
     disk_free = int(hw.get("disk_free_gib", 0) or 0)
     if not state["installed"] and disk_need and disk_free < disk_need:
         return _fit("needs-disk", tp, 0, ["needs %d GiB disk, %d GiB free" % (disk_need, disk_free)], [])
 
-    copies = _max_copies(entry, tp, len(eligible), ram_available, ram_need)   # steps 6-7
+    copies = _max_copies(entry, tp, len(eligible), ram_available, ram_need)
     speed = _speed_for(entry, tp)
+    notes = []
     if recommended and tp < recommended:
         note = "slower than the recommended %d-card copy" % recommended
-        return _fit("fits-slower", tp, copies, [],
-                    [note + (": measured %s" % speed if speed else " (no measured speed in the catalog)")])
-    return _fit("fits", tp, copies, [], ["measured: %s" % speed] if speed else [])
+        notes.append(note + (": measured %s" % speed if speed else " (no measured speed in the catalog)"))
+        if low_ram_note:
+            notes.append(low_ram_note)
+        return _fit("fits-slower", tp, copies, [], notes)
+    if speed:
+        notes.append("measured: %s" % speed)
+    if low_ram_note:
+        notes.append(low_ram_note)
+    return _fit("fits", tp, copies, [], notes)

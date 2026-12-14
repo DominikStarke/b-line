@@ -58,6 +58,7 @@
 #include <vector>
 
 #include "xenithium/core/admission.hpp"
+#include "xenithium/core/conf_rows.hpp"
 #include "xenithium/core/engine.hpp"
 #include "xenithium/core/sampler.hpp"
 #include "xenithium/model/kv_spill.hpp"
@@ -198,6 +199,11 @@ class StepModel {
   virtual bool conf_replays(std::span<const int> slots, std::span<const int> rows) const { (void)slots, (void)rows; return false; }
   virtual double conf_update_ms(int sequences, int rows) const { (void)sequences, (void)rows; return 0; }
   virtual std::vector<float> draft_probs(int slot) const { (void)slot; return {}; }
+  // Drafts per request that the confidence layouts of `sequences` requests need (the drafter drafts them for every
+  // request, the step gives its rows to the likeliest): > 0 where conf_layouts takes layouts past draft_depth's (9-16
+  // streams on a 32-row step, XEN_CONF_ROWS_WIDE); then the engine drafts this many for every going request in place of
+  // pick_depth / pick_deep's choice. 0: the draft_depth rule (the default).
+  virtual int conf_draft_depth(int sequences) const { (void)sequences; return 0; }
   // KV positions one decode step of a sequence at draft depth d writes past its position (the verify rows and the drafter
   // passes after it, up to the next drafts; d 0: the one row). Default: the MTP drafter's.
   virtual int64_t kv_ahead(int depth) const { return depth > 0 ? 2 + 2 * static_cast<int64_t>(depth) : 1; }
@@ -518,6 +524,9 @@ struct BatchConfig {
   // chance is learned per (draft position, the drafter's probability of it). Lossless: the rows only decide how many
   // drafts a verify can keep. false = off.
   bool conf_rows = false;
+  // env XEN_CONF_LOGIT_BINS=1 (with conf_rows): a draft's probability is binned on logit(q) (16 bins over [-4, 9]) instead
+  // of q (10 linear bins). Lossless: only the layout choice moves. false = off (as before).
+  bool conf_logit_bins = false;
   // env XEN_VERIFY_FETCH=1: a speculative step's readbacks - the picks and the sampling candidates - are queued
   // behind its verify (StepModel::fetch_after_verify): one host wait per verify instead of three. Lossless: the same
   // kernels, buffers and values. false = off (as before).
@@ -621,7 +630,8 @@ class BatchEngine final : public Engine {
     std::vector<int32_t> drafts;           // speculative: the drafts for the next step
     std::vector<int> tree;  // their parent rows when they are a tree (StepModel::draft_parents)
     clock::time_point t_submit, t_admit;
-    clock::time_point t_first{};       // XEN_REQ_LOG: its first emitted token
+    clock::time_point t_first{};       // its first emitted token (XEN_REQ_LOG, the time per output token)
+    clock::time_point t_last{};        // its latest step's first token (the inter-token latency)
     size_t cached = 0;                 // prompt tokens continued from the prefix cache (first event, XEN_REQ_LOG)
     uint32_t dec_steps = 0;            // XEN_REQ_LOG: decode steps it took part in
     uint64_t dec_peers = 0;            // XEN_REQ_LOG: the other requests in those steps, summed
@@ -676,7 +686,10 @@ class BatchEngine final : public Engine {
   bool is_stop(const Req &r, int32_t tok) const;
   // Emits token `tok` for r (appends to ev); returns the finish reason (none = continues). `forced`: the engine's own
   // token (a thinking close) rather than the model's pick, so the request's stop tokens do not end it.
-  Finish emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev, bool forced = false);
+  // itl_out: when non-null, this request's inter-token gap goes to *itl_out instead of itl_add_ (the parallel
+  // sampling workers hand their gap back this way, one slot per request; the engine thread merges them after the
+  // loop). The engine thread's own callers leave it null and observe directly.
+  Finish emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev, bool forced = false, double *itl_out = nullptr);
   // ---- the thinking budget (BatchConfig::thinking_budget) ----
   // The feature can do its one job: close the block. With neither a closing string nor the block's end token there is
   // nothing to inject, so every request runs as if the budget were 0.
@@ -764,8 +777,8 @@ class BatchEngine final : public Engine {
   // unseen; the position's engine-wide mean glob_p_ then stands in); conf_tokens: a request's expected tokens at d
   // drafts by them; conf_observe: a verify's outcome; conf_layout: the step's rows per request (dec's order) from the
   // model's layout set, false = the mode does not apply to this step (rr stays).
-  static constexpr int kConfBins = 10;
-  float conf_p_[kDepthMax][kConfBins];
+  static constexpr int kConfBins = 10;  // (BatchConfig::conf_logit_bins: conf::kLogitBins, 16; the table holds the larger)
+  float conf_p_[kDepthMax][conf::kBinsMax];
   double conf_tokens(const Req &r, int d) const;
   void conf_observe(const Req &r, int drafted, int accepted);
   bool conf_layout(const std::vector<size_t> &dec, const std::vector<int> &drafts_held, std::vector<int> &rr) const;
@@ -844,6 +857,7 @@ class BatchEngine final : public Engine {
 
   mutable std::mutex stats_mu_;
   Stats stats_;
+  ItlHistogram itl_add_;  // the engine thread's inter-token samples, added to stats_.itl under stats_mu_ at the step's end (no lock per token). Written ONLY on the engine thread: the parallel sampling workers in spec_step() record each request's gap in their own slot of a local vector (emit(..., &itl_s[k])) and the engine thread merges them after the loop.
 
   // engine thread only
   std::deque<Submit> waiting_;
@@ -861,6 +875,7 @@ class BatchEngine final : public Engine {
   // bytes. spill_on_ is false unless the model has a store and the config names a directory: then none of this runs.
   bool spill_on_ = false;
   model::KvSpillIndex spill_idx_;
+  model::KvSpillIndexFlusher idx_flush_;  // index.bin is written on this thread (never fsynced on the scheduler thread)
   // The state a slot gives up goes to Tier-2: its newest snapshot's bytes and the KV page image below it, with the
   // tokens behind them in spill_idx_. `hist` is the sequence's tokens (a parked entry's history, or for a preempted
   // request its prompt and every token it emitted: what its next request will ask for).

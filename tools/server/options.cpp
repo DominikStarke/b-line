@@ -12,7 +12,7 @@
 //   the bind address: loopback by default, so a bare start is reachable from this machine only. A host other machines
 //   can reach (0.0.0.0, this machine's own address) needs --api-key-file FILE, or --allow-insecure-bind
 //   (XEN_ALLOW_INSECURE_BIND=1) to say the openness is meant. --plan opens no socket and is never refused.
-// --slots N [4] sequences decoded at once, one state slot each (qwen38 / qwen35 1..16, llama / flint 1..8)
+// --slots N [4] sequences decoded at once, one state slot each (qwen38 / qwen35 1..16, llama / flint 1..8; qwen38 on four cards 1..64, on one or two cards 17..32 with XEN_SLOTS_WIDE=1 and --step-rows 32)
 // --context N [32768] the max context: one request's most tokens (prompt + output; max_model_len), not a per-slot
 //   reservation (the slots share the KV pool). Past the checkpoint's trained positions (262,144 on qwen35 / qwen38,
 //   524,288 on Nanbeige) the load applies static YaRN at the smallest factor (steps of 0.01) that reaches it, on every
@@ -54,6 +54,10 @@
 //   generation_config.json]: the sampling of requests that send no value of their own
 // --effort-raise 0|1 [0] (Qwen4) "high" and an unset reasoning effort render as xhigh
 //   (XEN_EFFORT_RAISE when the flag is not given; the thinking-budget table still keys on the word sent)
+// --default-thinking on|off|low|high|xhigh [on] what a chat request that does not ask gets: off = a request with neither
+//   enable_thinking nor a reasoning effort answers without thinking; low / high / xhigh = a request with no effort thinks
+//   at that effort (the thinking-budget table keys on it; --effort-raise 1 still renders high as xhigh); a request's own
+//   field wins (XEN_DEFAULT_THINKING when the flag is not given)
 // --preset-default off|fast [off] the "fast" preset (half thinking budget + short voice, never on tool turns or with the
 //   request's own system prompt) as the default of chat requests; a request's "preset": "fast" / "off" wins
 //   (XEN_PRESET_DEFAULT when the flag is not given; docs/fast-preset.md)
@@ -126,6 +130,12 @@
 //   upload accumulates): -1 = no limit, for a reverse proxy that caps instead; 0 is refused
 // --queue-timeout S [0] --idle-timeout S [300] --sse-keepalive-ms MS [5000]
 // --cors-origin O [*] --log-interval S [10]
+// --wsl auto|on|off [auto] WSL2 mode (docs/wsl.md; XEN_WSL): auto = on when /dev/dxg is there and the kernel is
+//   Microsoft's or no xe driver is loaded. In the mode the free-VRAM budget is an estimate from Level Zero's total
+//   (sysman reads none there; XEN_WSL_VRAM_MARGIN_GIB [1.0]) and the idle keep-alive below is on.
+// --wsl-keepalive-s S [-1] after S seconds without a request the server sends itself a 1-token greedy request and
+//   compares its answer with the first one (a loud warning when it changes: the card's memory came back wrong after a
+//   Windows page-out); -1 = 30 in WSL2 mode, off elsewhere; 0 = off (XEN_WSL_KEEPALIVE_S)
 // --stub-step-ms MS [2] --stub-tokens-per-step N [1] (stub only)
 //
 // The dense Qwen3.8-27B (arch qwen35) serves --slots sequences with its checkpoint's own MTP layer:
@@ -272,12 +282,22 @@
 #include "xenithium/server/thinking_budget.hpp"
 #include "xenithium/server/fast_preset.hpp"
 #include "xenithium/rt/launch_profile.hpp"
+#include "xenithium/kernels/moe/moe_topk_norm.hpp"  // pure C++: the opt-in test-time MoE top-k names and bounds
 #include "xenithium/util/cards.hpp"
 #include "xenithium/util/env.hpp"
+#include "xenithium/util/wsl.hpp"
 
 namespace xenithium::server_cli {
 
 namespace {
+
+int parse_nonnegative_int(const char *v) {
+  char *end = nullptr;
+  errno = 0;
+  const long long x = std::strtoll(v, &end, 10);
+  if (errno != 0 || end == v || *end != '\0' || x < 0 || x > std::numeric_limits<int>::max()) return -1;
+  return static_cast<int>(x);
+}
 
 struct Flag {
   std::string_view name, arg;  // arg empty = a switch without a value
@@ -307,6 +327,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       // sequences, KV, cards
       {"--slots", "N", i32(o.slots)},
       {"--context", "N", i64(o.context)},
+      {"--max-output-tokens", "N", [&o](const std::string &v) { o.max_output_tokens = parse_nonnegative_int(v.c_str()); }},
       {"--kv-pool-tokens", "auto|N", str(kv_pool)},
       {"--kv", "int8|bf16|int8-v4|int8-v4h", str(o.kv)},
       {"--kv-split", "heads|tokens", str(o.kv_split)},
@@ -397,6 +418,12 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       {"--q38-drafter-int4", "0|1", i32(o.q38_drafter_int4)},
       {"--drafter-feat-shift", "0|1", i32(o.drafter_feat_shift)},
       {"--drafter-feat-tap", "0|1", i32(o.drafter_feat_tap)},
+      {"--moe-topk", "0|1..16", [&o](const std::string &v) {  // strict: a typo must not read as 0 (= the stock top-k) in an A/B
+         char *end = nullptr;
+         const long n = std::strtol(v.c_str(), &end, 10);
+         o.moe_topk = (!v.empty() && end && *end == '\0' && n >= -1000 && n <= 1000) ? static_cast<int>(n) : -1;
+       }},
+      {"--moe-topk-norm", "none|token_alpha", str(o.moe_topk_norm)},
       {"--adaptive-depth", "0|1", i32(o.adaptive_depth)},
       {"--unequal-segments", "0|1", i32(o.unequal_segments)},
       {"--lookup", "0|2..8", i32(o.lookup)},
@@ -438,6 +465,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       {"--repetition-penalty", "X", str(o.repetition_penalty)},
       {"--effort-raise", "0|1", i32(o.effort_raise)},
       {"--preset-default", "off|fast", str(o.preset_default)},
+      {"--default-thinking", "on|off|low|high|xhigh", str(o.default_thinking)},
       {"--repetition-detection", "SPEC", str(o.repetition_detection)},
       {"--markup-guard", "0|1", [&](const std::string &v) { o.markup_guard = v == "1" ? 1 : v == "0" ? 0 : -2; }},
       // serving loop
@@ -445,6 +473,8 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       {"--sample-threads", "N", i32(o.sample_threads)},
       {"--max-queue", "N", i32(o.max_queue)},
       {"--max-body-bytes", "N", i64(o.max_body_bytes)},
+      {"--wsl", "auto|on|off", str(o.wsl)},
+      {"--wsl-keepalive-s", "S", i32(o.wsl_keepalive_s)},
       {"--queue-policy", "fifo|sjf", str(o.queue_policy)},
       {"--queue-aging", "S", f64(o.queue_aging_s)},
       {"--queue-timeout", "S", f64(o.queue_timeout_s)},
@@ -525,6 +555,8 @@ int validate(const serve::Options &o) {
     return bad("--host takes an address (127.0.0.1 is the default: this machine only; 0.0.0.0 or this machine's own address opens the API to the network, and then --api-key-file is required)");
   if (o.host.find_first_not_of("0123456789.") == std::string::npos && !valid_ipv4(o.host))
     return bad(("--host: " + o.host + " is not an IPv4 address (four parts of 0..255); give an address or a host name getaddrinfo resolves").c_str());
+  if (o.max_output_tokens < 0)
+    return bad("--max-output-tokens / XEN_MAX_OUTPUT_TOKENS takes a nonnegative integer (0 = off)");
   const bool int8_attn = o.prefill_attn.rfind("int8", 0) == 0;
   if (o.slots < 1 || o.slots > 64 || !one_of(o.kv, {"int8", "bf16", "int8-v4", "int8-v4h"}) || !one_of(o.wire, {"bf16", "fp32", "int8"}) || !one_of(o.prefill_wire, {"auto", "bf16", "fp32"}) || !one_of(o.decode_wire, {"auto", "bf16", "fp32"}) || !one_of(o.decode_moe_wire, {"auto", "bf16", "fp32"}) || !one_of(o.yarn_tiers, {"on", "off"}) || (o.w4_items != 512 && o.w4_items != 1024) ||
       !one_of(o.prefill_attn, {"auto", "exact", "fast", "int8", "int8-fast", "onednn"}) || (int8_attn && o.kv == "bf16") || !one_of(o.prefill_w4, {"exact", "dequant", "a8"}) || !one_of(o.prefill_gemm, {"onednn", "onednn-all", "esimd"}) || !one_of(o.prefill_a8_body, {"auto", "slm", "direct"}) ||
@@ -534,7 +566,7 @@ int validate(const serve::Options &o) {
       !one_of(o.kv_lend, {"on", "off"}) || o.kv_lend_keep < 0 || o.kv_lend_park_s < 0 || o.kv_lend_grace_s < 0 ||
       !one_of(o.kv_lend_pressure, {"kv", "lru", "idle"}) || !one_of(o.kv_split, {"heads", "tokens"}) ||
       !one_of(o.expert_exchange, {"on", "off"}))
-    return bad("--kv-split heads|tokens, --kv-lend on|off, --kv-lend-keep N >= 0, --kv-lend-park-s / --kv-lend-grace-s S >= 0, --kv-lend-pressure kv|lru|idle, --expert-exchange on|off, --slots takes 1..16 (qwen38 on four cards 1..64, llama / flint 1..8), --kv int8|bf16|int8-v4|int8-v4h (int8-v4: qwen38 and the dense 27B; int8-v4h, its V rotated: the dense 27B), --wire bf16|fp32|int8, --prefill-wire auto|bf16|fp32, --decode-wire auto|bf16|fp32, --decode-moe-wire auto|bf16|fp32, --w4-items 512|1024, --prefill-attn auto|exact|fast|int8|int8-fast|onednn (int8* need --kv int8 | int8-v4), --prefill-w4 exact|dequant|a8, --prefill-gemm onednn|onednn-all|esimd, --prefill-a8-body auto|slm|direct, --lm-head auto|int8|int4|int4-rescore, --lm-head-tiles 1..32, --draft-head auto|int8|int4, --prefill-chunk a multiple of 4 (0 = the arch's), --prefill-moe auto|w4a8|w4a16|w4a16-fast|w8a16, --decode-moe auto|w4a8|w4a16|w8a16, --prefill-dense w8a8|w8a8-row|w8a16, --gdn-w4 int8|int4|int4-qkvz, --draft-vocab a multiple of 32");
+    return bad("--kv-split heads|tokens, --kv-lend on|off, --kv-lend-keep N >= 0, --kv-lend-park-s / --kv-lend-grace-s S >= 0, --kv-lend-pressure kv|lru|idle, --expert-exchange on|off, --slots takes 1..16 (qwen38 on four cards 1..64, on one or two cards up to 32 with XEN_SLOTS_WIDE=1 and --step-rows 32; llama / flint 1..8), --kv int8|bf16|int8-v4|int8-v4h (int8-v4: qwen38 and the dense 27B; int8-v4h, its V rotated: the dense 27B), --wire bf16|fp32|int8, --prefill-wire auto|bf16|fp32, --decode-wire auto|bf16|fp32, --decode-moe-wire auto|bf16|fp32, --w4-items 512|1024, --prefill-attn auto|exact|fast|int8|int8-fast|onednn (int8* need --kv int8 | int8-v4), --prefill-w4 exact|dequant|a8, --prefill-gemm onednn|onednn-all|esimd, --prefill-a8-body auto|slm|direct, --lm-head auto|int8|int4|int4-rescore, --lm-head-tiles 1..32, --draft-head auto|int8|int4, --prefill-chunk a multiple of 4 (0 = the arch's), --prefill-moe auto|w4a8|w4a16|w4a16-fast|w8a16, --decode-moe auto|w4a8|w4a16|w8a16, --prefill-dense w8a8|w8a8-row|w8a16, --gdn-w4 int8|int4|int4-qkvz, --draft-vocab a multiple of 32");
   if (o.drafter_defer < 0 || (o.drafter_defer > 0 && o.drafter_defer < 8) || o.drafter_defer > 512 || !(o.drafter_cut >= 0 && o.drafter_cut < 1) ||
       o.drafter_mtp_from < 0 || o.drafter_mtp_from > 64 || o.drafter_tree < 0 || o.drafter_tree > 7 ||
       o.drafter_tree_seqs < 1 || o.drafter_tree_seqs > 8 || o.drafter_wide < 0 || o.drafter_wide > 15 || o.drafter_tree_wide < 1 || o.drafter_tree_wide > 15)
@@ -543,6 +575,11 @@ int validate(const serve::Options &o) {
   if (o.q38_drafter_int4 != 0 && o.q38_drafter_int4 != 1) return bad("--q38-drafter-int4 takes 0 or 1");
   if (o.drafter_feat_shift != 0 && o.drafter_feat_shift != 1) return bad("--drafter-feat-shift takes 0 or 1");
   if (o.drafter_feat_tap != 0 && o.drafter_feat_tap != 1) return bad("--drafter-feat-tap takes 0 or 1");
+  if (o.moe_topk < 0 || o.moe_topk > kernels::kMoeTopkLanes)
+    return bad("--moe-topk / XEN_MOE_TOPK takes 0 (the checkpoint's) or 1..16 routed experts per token");
+  if (kernels::moe_topk_norm_parse(o.moe_topk_norm) < 0) return bad("--moe-topk-norm / XEN_MOE_TOPK_NORM takes none or token_alpha");
+  if (kernels::moe_topk_norm_parse(o.moe_topk_norm) != 0 && o.moe_topk == 0)
+    return bad("--moe-topk-norm token_alpha rescales a changed expert count: give --moe-topk N too");
   if (o.w4_mse != 0 && o.w4_mse != 1) return bad("--w4-mse takes 0 or 1");
   if (o.w4_rot != 0 && o.w4_rot != 1) return bad("--w4-rot takes 0 or 1");
   if (o.rows32_from != 0 && (o.rows32_from < 2 || o.rows32_from > 6)) return bad("--rows32-from takes 0 (the default, 6) or 2..6");
@@ -607,6 +644,8 @@ int validate(const serve::Options &o) {
   if (o.thinking_budget < 0)
     return bad("--thinking-budget takes a reasoning-token count >= 0 (0 = off: no request's reasoning block is touched)");
   if (o.effort_raise != 0 && o.effort_raise != 1) return bad("--effort-raise takes 0 or 1 (XEN_EFFORT_RAISE the same)");
+  if (!o.default_thinking.empty() && !one_of(o.default_thinking, {"on", "off", "low", "high", "xhigh"}))
+    return bad("--default-thinking takes on, off, low, high or xhigh (XEN_DEFAULT_THINKING the same)");
   {
     bool pf = false;
     std::string perr;
@@ -628,6 +667,9 @@ int validate(const serve::Options &o) {
     return bad("--video-max-pixels takes 65,536..268,435,456 pixels, --video-fps 0 < F <= 30");
   if (o.sample_threads < 1 || o.sample_threads > 256)
     return bad("--sample-threads takes 1..256 threads");
+  if (!util::wsl_setting_valid(o.wsl)) return bad("--wsl takes auto, on (1) or off (0) (XEN_WSL the same)");
+  if (o.wsl_keepalive_s < -1 || o.wsl_keepalive_s > 3600)
+    return bad("--wsl-keepalive-s takes 0 (off) or 1..3600 seconds (XEN_WSL_KEEPALIVE_S the same)");
   return -1;
 }
 
@@ -682,13 +724,8 @@ int parse(int argc, char **argv, serve::Options &o) {
     }
   }
   const auto given = [&](std::string_view name) { return seen.count(name) != 0; };
-  const auto parse_env_int = [](const char *v) -> int {
-    char *end = nullptr;
-    errno = 0;
-    const long long x = std::strtoll(v, &end, 10);
-    if (errno != 0 || end == v || *end != '\0' || x < 0 || x > std::numeric_limits<int>::max()) return -1;
-    return static_cast<int>(x);
-  };
+  if (!given("--max-output-tokens"))
+    if (const char *v = std::getenv("XEN_MAX_OUTPUT_TOKENS"); v && *v) o.max_output_tokens = parse_nonnegative_int(v);
   const auto parse_env_double = [](const char *v) -> double {
     char *end = nullptr;
     errno = 0;
@@ -704,10 +741,10 @@ int parse(int argc, char **argv, serve::Options &o) {
     if (const char *v = util::env_value("XEN_KV_SPILL_GIB")) o.kv_spill_gib = parse_env_double(v);
   // Burst admission (XEN_PREFILL_BURST_MIN) the same way; --prefill-burst-min wins.
   if (!given("--prefill-burst-min") && o.pf_burst_min == 0)
-    if (const char *v = util::env_value("XEN_PREFILL_BURST_MIN")) o.pf_burst_min = parse_env_int(v);
+    if (const char *v = util::env_value("XEN_PREFILL_BURST_MIN")) o.pf_burst_min = parse_nonnegative_int(v);
   // The same for the thinking budget (a launcher that sets it for every model on the host); --thinking-budget wins.
   if (!given("--thinking-budget") && o.thinking_budget == 0)
-    if (const char *v = util::env_value("XEN_THINKING_BUDGET")) o.thinking_budget = parse_env_int(v);
+    if (const char *v = util::env_value("XEN_THINKING_BUDGET")) o.thinking_budget = parse_nonnegative_int(v);
   if (!given("--thinking-budget-table") && o.thinking_budget_table.empty())
     if (const char *v = util::env_value("XEN_THINKING_BUDGET_TABLE")) o.thinking_budget_table = v;
   // c171: the repetition stop the same way; --repetition-detection wins (also an explicit "off")
@@ -721,6 +758,11 @@ int parse(int argc, char **argv, serve::Options &o) {
       if (const char *v = util::env_value("XEN_DRAFTER_FEAT_TAP")) o.drafter_feat_tap = bit(v);
     if (!given("--drafter-feat-shift"))
       if (const char *v = util::env_value("XEN_DRAFTER_FEAT_SHIFT")) o.drafter_feat_shift = bit(v);
+    // Opt-in test-time MoE top-k the same way (flags win, also an explicit 0 / none). A non-integer is refused by validate().
+    if (!given("--moe-topk"))
+      if (const char *v = std::getenv("XEN_MOE_TOPK"); v && v[0] != '\0') o.moe_topk = parse_nonnegative_int(v);
+    if (!given("--moe-topk-norm"))
+      if (const char *v = std::getenv("XEN_MOE_TOPK_NORM"); v && v[0] != '\0') o.moe_topk_norm = v;
     // XEN_STEP_ROWS when --step-rows was not passed on the command line (CLI wins, including --step-rows 0).
     // Raw getenv so "0" stays valid and non-integers / out-of-set values are refused cleanly by validate().
     if (!given("--step-rows")) {
@@ -780,6 +822,8 @@ int parse(int argc, char **argv, serve::Options &o) {
   }
   if (!given("--preset-default") && o.preset_default.empty())
     if (const char *v = util::env_value("XEN_PRESET_DEFAULT")) o.preset_default = v;
+  if (!given("--default-thinking") && o.default_thinking.empty())
+    if (const char *v = util::env_value("XEN_DEFAULT_THINKING")) o.default_thinking = v;
   // the effort raise the same way; --effort-raise wins
   if (o.effort_raise < 0) {
     const char *v = util::env_value("XEN_EFFORT_RAISE");
@@ -794,6 +838,15 @@ int parse(int argc, char **argv, serve::Options &o) {
   // accepts a network bind for every launch); the flag on the command line sets it too. As every XEN_ switch, "0"
   // and the empty value leave it off (util::env_value).
   if (util::env_value("XEN_ALLOW_INSECURE_BIND")) allow_insecure = true;
+  // WSL2 mode (docs/wsl.md): XEN_WSL / XEN_WSL_KEEPALIVE_S name the same settings when the flags were not given. Raw
+  // getenv: "0" is a value here (off), not unset. A bad keep-alive value is refused by validate() (-2 is out of range).
+  if (!given("--wsl"))
+    if (const char *v = std::getenv("XEN_WSL"); v && v[0] != '\0') o.wsl = v;
+  if (!given("--wsl-keepalive-s"))
+    if (const char *v = std::getenv("XEN_WSL_KEEPALIVE_S"); v && v[0] != '\0') {
+      const int x = parse_nonnegative_int(v);
+      o.wsl_keepalive_s = x < 0 ? -2 : x;
+    }
   if (const int rc = validate(o); rc != -1) return rc;
   // The bind guard (issue #9): a listen socket other machines can reach serves the API to them, and with no key that
   // is an open inference endpoint on the network. --plan prints the load's plan and exits without opening one, so a

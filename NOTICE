@@ -29,10 +29,12 @@ https://github.com/JuliusBrussee/caveman, Copyright 2026 Julius Brussee, license
 Brussee's.
 
 Modifications (Apache License 2.0, section 4(b)).
-This branch is an unofficial, modified copy of Xenithium by Niluthon (https://github.com/Niluthon/Xenithium), based on
-upstream commit ab8e45b8573b8d1155edec48ec83b89f03974639 (3 December 2026). The modifications add Qwen4-35B-A3B
-support and serving changes for Intel Arc Pro B70 cards; CHANGES.md describes them, every upstream file that was changed
-carries a notice saying so, and `git diff ab8e45b8573b8d1155edec48ec83b89f03974639` shows them exactly.
+B-Line is a modified fork of Niluthon's Xenithium (https://github.com/Niluthon/Xenithium, based on upstream commit
+ab8e45b8573b8d1155edec48ec83b89f03974639, 3 December 2026); files changed by nxtlvltech are marked in git history
+(`git diff ab8e45b8573b8d1155edec48ec83b89f03974639`), each modified upstream file carries a notice saying so, and
+CHANGES.md summarizes them. Changes include Qwen4-35B-A3B support, Intel Arc Pro B70/B65/B60 serving and Tier-2 NVMe
+KV spill, DFlash 2 drafter integration, prebuilt engine tarballs and Docker images, the installer/updater/doctor CLI,
+the single-port web UI/chat/agent/metrics stack, and the unified TUI launcher.
 Modifications Copyright 2026 nxtlvltech, licensed under the Apache License, Version 2.0 (see LICENSE).
 The original LICENSE is kept unchanged. All upstream copyright, patent, trademark and attribution notices above are
 retained. The modifications are not endorsed by Niluthon and have not been contributed upstream.
@@ -58,12 +60,25 @@ December 2026 that repository published no licence; as of 8 December 2026 its mo
 is RadixArk's to state: we did not copy anything from it. Download it yourself and keep its licence and notices with
 any copy you share.
 
+DBlaze-FT and ThinkingCap (optional / referenced checkpoints; no weights shipped).
+The optional DBlaze-FT-Qwen4-35B-A3B drafter documented in README.md and docs/drafting.md is a retrain of RadixArk's
+Qwen4-35B-A3B-Dflash2 base drafter (Apache-2.0) trained on Qwen4 answers to NVIDIA's public datasets
+(Nemotron-Agentic-v1 and Nemotron-Post-Training-Dataset-v2, CC BY 4.0), targeting Qwen4-35B-A3B by the Qwen team and
+measured on BottleCap's ThinkingCap checkpoint as well as stock Qwen4-35B-A3B and Swift. No weights or dataset files
+from RadixArk, NVIDIA, BottleCap, the Qwen team, or nxtlvltech are included in this repository.
+
 Reference projects.
 Some rules and test vectors follow other Apache-2.0 projects; no source code from them is included. The QAT NVFP4
 K / V round trip follows vLLM's rule (_store_qat_row), and tests/test_qwen4_host.cpp uses vLLM's NVFP4 tie and
 non-finite test vectors (vLLM, https://github.com/vllm-project/vllm). The DFlash 2 feature taps follow SGLang's
 capture for Qwen4 (SGLang, https://github.com/sgl-project/sglang). Numerics are checked against Hugging Face
 transformers (https://github.com/huggingface/transformers) with tools/qwen4_ref/qwen4_ref.py.
+
+Strata / Niko1221 (UX design ideas; no source code included).
+Ideas for B-Line's web chat core (atomic per-chat persistence with revision-conflict backups), SHA-256 auth-gated media
+cache, and opt-in agent and skills UX (pre-execute approval gate, loop guards, polite-search pacing, "Used skill"
+badges, secret scrubbing) were adapted from Strata (https://github.com/Niko1221/Strata, MIT licensed, by Niko1221).
+No source code from Strata is copied or distributed in this repository.
 
 Qwen3.8-Flash-Next. The model is Qwen's. The public W4A16 checkpoint the installer downloads is Intel's
 (Intel/Qwen3.8-Flash-Next-W4A16-AutoRound, Intel AutoRound), under the Qwen community licence (qwen-community-1.0) of the original

@@ -29,10 +29,9 @@ int first_path_rows(const std::vector<int> &parents, int rows) {
   return n;
 }
 
-void merge(Histogram &to, const Histogram &from) {
-  for (int i = 0; i <= Histogram::kBounds; ++i) to.bucket[i] += from.bucket[i];
-  to.sum += from.sum;
-  to.count += from.count;
+template <class H>
+void merge(H &to, const H &from) {
+  merge_histogram(to, from);
 }
 
 // Prefill cost per call before the engine has its own samples: a fixed part and a part per row (ms).
@@ -153,6 +152,7 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
                  cfg_.kv_spill_dir.c_str(), cfg_.kv_spill_gib, cfg_.kv_spill_records,
                  static_cast<long long>(cfg_.kv_spill_min_tokens));
     const std::string idx_path = cfg_.kv_spill_dir + "/index.bin";
+    idx_flush_.start(idx_path);
     const auto lres = spill_idx_.load_index_status(idx_path, m_.spill_model_tag());
     if (lres == model::KvSpillIndex::LoadResult::kTagMismatch) {
       std::fprintf(stderr,
@@ -198,7 +198,19 @@ BatchEngine::~BatchEngine() {
         if (spill_idx_.size() > n0) ++flushed;
       }
     }
-    spill_idx_.save_index(cfg_.kv_spill_dir + "/index.bin", m_.spill_model_tag());
+    // the final index (with the slots just flushed): written here, the scheduler has stopped so nobody waits for it,
+    // with no time cap, as rc9 did. Abandoning it after a few seconds of a busy disk left the older index: the slots
+    // flushed above were then not found after a restart. A write the flusher thread still has in flight is older and
+    // is never renamed over this one.
+    const auto ti = clock::now();
+    std::string idx_err;
+    const bool idx_ok = idx_flush_.finish(spill_idx_.serialize_index(m_.spill_model_tag()), &idx_err);
+    const double idx_s = dsec(clock::now() - ti).count();
+    if (!idx_ok)
+      std::fprintf(stderr, "engine: Tier-2 KV spill index at shutdown: write failed (%s); index.bin keeps the last index written\n",
+                   idx_err.c_str());
+    else if (idx_s >= 1.0)
+      std::fprintf(stderr, "engine: Tier-2 KV spill index written at shutdown in %.1f s\n", idx_s);
     if (flushed > 0 || timed_out)
       std::fprintf(stderr, "engine: Tier-2 KV spill shutdown flush wrote %d slot(s) in %.1f s%s\n", flushed,
                    dsec(clock::now() - t0).count(), timed_out ? " (20 s cap reached)" : "");
@@ -250,8 +262,13 @@ void BatchEngine::cancel(uint64_t id) {
 }
 
 Stats BatchEngine::stats() const {
-  std::lock_guard<std::mutex> lk(stats_mu_);
-  return stats_;
+  Stats s;
+  {
+    std::lock_guard<std::mutex> lk(stats_mu_);
+    s = stats_;
+  }
+  s.spill_index_write_failures = idx_flush_.failures();  // counted on the flusher thread
+  return s;
 }
 
 double BatchEngine::warm_up(const std::vector<std::vector<WarmRequest>> &waves) {
@@ -373,7 +390,7 @@ bool BatchEngine::is_stop(const Req &r, int32_t tok) const {
   return std::find(cfg_.eos_ids.begin(), cfg_.eos_ids.end(), tok) != cfg_.eos_ids.end();
 }
 
-Finish BatchEngine::emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev, bool forced) {
+Finish BatchEngine::emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev, bool forced, double *itl_out) {
   // A forced token (the thinking close) is not the model's pick: its logprob would be another token's, so an empty one
   // goes out in its place to keep `logprobs` aligned with `tokens`.
   if (lp) ev.logprobs.push_back(forced ? TokenLogprob{} : std::move(*lp));
@@ -385,6 +402,17 @@ Finish BatchEngine::emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev, bool 
   if (cfg_.lookup > 0) r.lk_hist.push_back(tok);
   if (kv_shared_ || pc_on_ || tiers_ > 1) r.out.push_back(tok);  // a preempted request re-prefills them; the parked history
   if (r.generated == 0) r.t_first = clock::now();
+  if (ev.n == 1) {  // this step's first token for the request (ev.n was bumped above): the gap since its previous step's is one inter-token sample
+    const auto t = clock::now();
+    // a sampling worker stores the gap in its own slot (itl_out) rather than on the shared itl_add_: only the engine
+    // thread touches that histogram. The engine thread's own callers pass nullptr and observe here.
+    if (r.generated > 0 && r.t_last != clock::time_point{}) {
+      const double dt = dsec(t - r.t_last).count();
+      if (itl_out) *itl_out = dt;
+      else itl_add_.observe(dt);
+    }
+    r.t_last = t;
+  }
   ++r.generated;
   r.next = tok;
   // The reasoning block's own accounting (BatchConfig::thinking_budget): the model's tokens spend the budget, and the
@@ -738,6 +766,10 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   std::vector<Finish> fin(static_cast<size_t>(N), Finish::none);
   std::vector<bool> cut(static_cast<size_t>(N), false);  // this segment's walk ended on a thinking close, not on a stop
   std::vector<Event> evs(static_cast<size_t>(N));
+  // this step's per-request inter-token gaps: each sampling worker writes only its own slot (emit(..., &itl_s[k])),
+  // and the engine thread merges them into itl_add_ once parallel(...) is back. Allocated here, so the loop itself
+  // allocates nothing and takes no lock. -1.0 = this request had no gap this step.
+  std::vector<double> itl_s(static_cast<size_t>(N), -1.0);
   // a candidate row's logprobs, scored once its token is drawn: (event index, row, token)
   struct LpLater {
     size_t at;
@@ -778,7 +810,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
         path[keep] = j;
         nx[keep++] = tok;
         r.pos += 1;
-        f = emit(r, tok, r.params.logprobs >= 0 ? &lp : nullptr, e, forced);
+        f = emit(r, tok, r.params.logprobs >= 0 ? &lp : nullptr, e, forced, &itl_s[k]);
         if (f == Finish::none && think_due(r)) {  // the reasoning budget is out: close the block and stop walking
           think_cut(r);
           cut[static_cast<size_t>(k)] = true;
@@ -817,7 +849,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       }
       nx[keep++] = tok;
       r.pos += 1;
-      f = emit(r, tok, r.params.logprobs >= 0 ? &lp : nullptr, e, forced);
+      f = emit(r, tok, r.params.logprobs >= 0 ? &lp : nullptr, e, forced, &itl_s[k]);
       if (f == Finish::none && think_due(r)) {  // the reasoning budget is out: close the block and stop walking
         think_cut(r);
         cut[static_cast<size_t>(k)] = true;
@@ -829,6 +861,9 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     acc[k].n = keep;
     acc[k].next = nx;
   });
+  // engine thread: merge the workers' gaps now that every one of them has returned
+  for (double dt : itl_s)
+    if (dt >= 0.0) itl_add_.observe(dt);
   if (std::any_of(lp_later.begin(), lp_later.end(), [](const auto &v) { return !v.empty(); })) {
     std::vector<const Req *> lr(static_cast<size_t>(rows), nullptr);
     std::vector<int32_t> lt(static_cast<size_t>(rows), -1);
@@ -876,6 +911,10 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   // request its own depth (pick_layout: some draft, the rest run one row)
   std::vector<int> req_depth;
   int depth = going > 0 ? pick_depth(going_i, m_.draft_depth(going)) : 0;
+  // wide confidence layouts (StepModel::conf_draft_depth, XEN_CONF_ROWS_WIDE): every going request drafts the model's
+  // conf depth, whatever pick_depth chose, and the next step gives its rows to the likeliest drafts (conf_layout)
+  const int conf_d = uneq && cfg_.conf_rows && going > 0 ? m_.conf_draft_depth(going) : 0;
+  if (conf_d > 0) depth = conf_d;
   // one going request that accepted wide_from() or more drafts drafts the wide block next
   if (going == 1 && depth > 0 && m_.wide_from() > 0 && m_.wide_depth() > depth && wide_acc >= m_.wide_from()) depth = m_.wide_depth();
   explore_now_ = false;
@@ -890,7 +929,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   } else if (uneq) {
     req_depth.assign(static_cast<size_t>(going), depth);
     // where that depth leaves rows free, some requests draft deeper (two classes)
-    if (depth > 0 && going > 1 && m_.unequal_classes()) pick_deep(going_i, depth, req_depth);
+    if (depth > 0 && going > 1 && m_.unequal_classes() && conf_d == 0) pick_deep(going_i, depth, req_depth);
   }
   if (uneq) depth = 0;  // the per-request depths rule (req_depth)
   // lookup drafting (BatchConfig::lookup): this step's proposals scored, the next ones made; the lookup drafts the next
@@ -1199,15 +1238,12 @@ double BatchEngine::expected_tokens(const Req &r, int d) const {
 }
 
 // Rows by the drafts' confidence (BatchConfig::conf_rows). A draft's chance is the acceptance learned for its position
-// and the bin of its probability under the drafter (the position's engine-wide mean until that bin is seen).
-namespace {
-int conf_bin(float p, int bins) { return std::clamp(static_cast<int>(p * static_cast<float>(bins)), 0, bins - 1); }
-}  // namespace
-
+// and the bin of its probability under the drafter (the position's engine-wide mean until that bin is seen). The bins:
+// q in 10 linear bins, or with BatchConfig::conf_logit_bins logit(q) in 16 (conf_rows.hpp).
 double BatchEngine::conf_tokens(const Req &r, int d) const {
   double e = 1, run = 1;
   for (int j = 0; j < d && j < kDepthMax && j < static_cast<int>(r.conf.size()); ++j) {
-    const float c = conf_p_[j][conf_bin(r.conf[static_cast<size_t>(j)], kConfBins)];
+    const float c = conf_p_[j][conf::bin_of(r.conf[static_cast<size_t>(j)], cfg_.conf_logit_bins)];
     run *= c >= 0 ? c : glob_p_[j] >= 0 ? glob_p_[j] : 0.6f;
     e += run;
   }
@@ -1219,7 +1255,7 @@ double BatchEngine::conf_tokens(const Req &r, int d) const {
 void BatchEngine::conf_observe(const Req &r, int drafted, int accepted) {
   constexpr float kConfAlpha = 0.01f;
   for (int j = 0; j < drafted && j <= accepted && j < kDepthMax && j < static_cast<int>(r.conf.size()); ++j) {
-    float &p = conf_p_[j][conf_bin(r.conf[static_cast<size_t>(j)], kConfBins)];
+    float &p = conf_p_[j][conf::bin_of(r.conf[static_cast<size_t>(j)], cfg_.conf_logit_bins)];
     if (p < 0) p = glob_p_[j] >= 0 ? glob_p_[j] : 0.6f;
     p += ((j < accepted ? 1.f : 0.f) - p) * kConfAlpha;
   }
@@ -1228,10 +1264,10 @@ void BatchEngine::conf_observe(const Req &r, int drafted, int accepted) {
 // The step's rows per request (dec's order) from the model's layout set at N requests: for each layout (k requests b
 // rows, the rest b2), the k requests whose expected tokens gain most from b rows over b2 take b; among the layouts
 // that fit every request's capacity and replay a recorded step graph (StepModel::conf_replays, checked in the order
-// the verify lays them out: the widest first), the one of the most expected tokens per ms of its update. A request's
-// expected tokens come from its drafts' probabilities (conf_tokens), or from its acceptance history when it has none
-// (a fresh prompt's drafts). drafts_held[k]: the drafts request k may verify. false: no request holds probabilities
-// (a lookup step) or no layout qualifies; rr stays.
+// the verify lays them out: the widest first), the one of the most expected tokens per ms of its update (conf::pick).
+// A request's expected tokens come from its drafts' probabilities (conf_tokens), or from its acceptance history when it
+// has none (a fresh prompt's drafts). drafts_held[k]: the drafts request k may verify. false: no request holds
+// probabilities (a lookup step) or no layout qualifies; rr stays.
 bool BatchEngine::conf_layout(const std::vector<size_t> &dec, const std::vector<int> &drafts_held, std::vector<int> &rr) const {
   const int N = static_cast<int>(dec.size());
   const std::vector<StepModel::RowClasses> set = m_.conf_layouts(N);
@@ -1247,33 +1283,18 @@ bool BatchEngine::conf_layout(const std::vector<size_t> &dec, const std::vector<
     const int d = std::min(drafts_held[static_cast<size_t>(k)], rows - 1);
     return r.conf.empty() ? expected_tokens(r, d) : conf_tokens(r, d);
   };
-  double best = -1;
-  std::vector<int> best_rr, cand(static_cast<size_t>(N)), ord(static_cast<size_t>(N)), slots, rows;
-  for (const StepModel::RowClasses &L : set) {
-    if (L.k < 0 || L.k > N || L.b2 < 1 || L.b < L.b2) continue;
-    const double ms = m_.conf_update_ms(N, L.rows(N));
-    if (ms <= 0) continue;
-    std::iota(ord.begin(), ord.end(), 0);
-    std::stable_sort(ord.begin(), ord.end(), [&](int x, int y) { return value(x, L.b) - value(x, L.b2) > value(y, L.b) - value(y, L.b2); });
-    double tok = 0;
-    bool fits = true;
-    for (int i = 0; i < N && fits; ++i) {
-      const int k = ord[static_cast<size_t>(i)], r = i < L.k ? L.b : L.b2;
-      cand[static_cast<size_t>(k)] = r;
-      tok += value(k, r);
-      fits = r <= m_.capacity() - active_[dec[static_cast<size_t>(k)]]->pos;
-    }
-    if (!fits) continue;
-    slots.clear(), rows.clear();
-    for (const bool wide : {true, false})  // spec_step's verify order: the widest segments first, stable
-      for (int k = 0; k < N; ++k)
-        if ((cand[static_cast<size_t>(k)] == L.b) == wide) slots.push_back(active_[dec[static_cast<size_t>(k)]]->slot), rows.push_back(cand[static_cast<size_t>(k)]);
-    if (!m_.conf_replays(slots, rows)) continue;
-    if (tok / ms > best * (1 + 1e-9)) best = tok / ms, best_rr = cand;
-  }
-  if (best < 0) return false;
-  rr = std::move(best_rr);
-  return true;
+  std::vector<int> slots, rows;
+  return conf::pick(
+      set, N, value, [&](const StepModel::RowClasses &L) { return m_.conf_update_ms(N, L.rows(N)); },
+      [&](int k, int r) { return r <= m_.capacity() - active_[dec[static_cast<size_t>(k)]]->pos; },
+      [&](const std::vector<int> &cand, const StepModel::RowClasses &L) {
+        slots.clear(), rows.clear();
+        for (const bool wide : {true, false})  // spec_step's verify order: the widest segments first, stable
+          for (int k = 0; k < N; ++k)
+            if ((cand[static_cast<size_t>(k)] == L.b) == wide) slots.push_back(active_[dec[static_cast<size_t>(k)]]->slot), rows.push_back(cand[static_cast<size_t>(k)]);
+        return m_.conf_replays(slots, rows);
+      },
+      rr);
 }
 
 double BatchEngine::ver_est(int N, int rows) const {
@@ -1489,6 +1510,12 @@ void BatchEngine::retire(size_t i, Finish f) {
     std::lock_guard<std::mutex> lk(stats_mu_);
     stats_.finished_by[static_cast<int>(f)]++;
     stats_.e2e.observe(dsec(clock::now() - r.t_submit).count());
+    if (f != Finish::cancelled) {
+      stats_.prompt_len.observe(static_cast<double>(r.prompt_len));
+      stats_.generation_len.observe(static_cast<double>(r.generated));
+      if (r.generated > 1 && r.t_first != clock::time_point{} && r.t_last > r.t_first)
+        stats_.tpot.observe(dsec(r.t_last - r.t_first).count() / (r.generated - 1));
+    }
     if (f != Finish::cancelled) stats_.requests_finished++;
     stats_.running = static_cast<uint32_t>(active_.size() - 1);
   }
@@ -1793,7 +1820,7 @@ void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, boo
   e.kv_tokens = kv_key != 0 ? pos : 0;
   spill_idx_.add(std::move(e));
   for (const auto &[kv, sn] : spill_idx_.take_trimmed()) m_.spill_drop(kv, sn);  // the record bound's victims leave the store too
-  if (save_idx) spill_idx_.save_index(cfg_.kv_spill_dir + "/index.bin", m_.spill_model_tag());
+  if (save_idx) idx_flush_.save(spill_idx_.serialize_index(m_.spill_model_tag()));  // written by the flusher thread, not here
   {
     const double ms = dsec(clock::now() - t_spill).count() * 1e3;
     static const bool sp_log = util::env_flag("XEN_SPILL_LOG");
@@ -2597,7 +2624,7 @@ void BatchEngine::loop() {
       stats_.running = static_cast<uint32_t>(active_.size());
     }
 
-    Histogram ttft_add, prefill_add;
+    TtftHistogram ttft_add, prefill_add;
     uint64_t prompt_add = 0, gen_add = 0;
     bool burst_skip = false;  // a burst prefill call ran in step 3: no decode step this iteration (step 4)
     std::vector<std::pair<size_t, Finish>> done;  // (active index, reason), applied after the step
@@ -2715,7 +2742,8 @@ void BatchEngine::loop() {
             for (const auto &q : active_) dec_n += q->prefilled == q->prompt.size();
             const auto dn = r.sampler ? r.sampler->draft_noise() : Sampler::DraftNoise{};
             m_.draft_sampling(r.slot, dn.key, dn.pos, dn.inv_t);
-            r.drafts = m_.first_drafts(r.slot, pk[0].tok, m_.draft_depth(std::max(1, dec_n)), std::max(1, dec_n));
+            const int first_d = std::max(m_.draft_depth(std::max(1, dec_n)), cfg_.conf_rows ? m_.conf_draft_depth(std::max(1, dec_n)) : 0);
+            r.drafts = m_.first_drafts(r.slot, pk[0].tok, first_d, std::max(1, dec_n));
             r.tree = m_.draft_parents(r.slot);
             r.conf = cfg_.conf_rows && r.tree.empty() && !r.drafts.empty() ? m_.draft_probs(r.slot) : std::vector<float>{};
           }
@@ -3278,6 +3306,8 @@ void BatchEngine::loop() {
       stats_.generation_tokens += gen_add;
       merge(stats_.ttft, ttft_add);
       merge(stats_.prefill_time, prefill_add);
+      merge(stats_.itl, itl_add_);
+      itl_add_ = ItlHistogram{};
     }
     if (!events_.empty() && sink_) sink_->on_events(events_.data(), events_.size());
 

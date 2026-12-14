@@ -34,6 +34,8 @@ struct DeviceInfo {
   uint32_t threads_per_eu = 0;
   uint32_t clock_mhz = 0;
   bool integrated = false;
+  // The device's handle (Loader::info sets it): what l0::device_bytes_in_use counts by (the WSL2 memory estimate).
+  ze_device_handle_t handle = nullptr;
 
   uint32_t eu_total() const { return slices * subslices_per_slice * eu_per_subslice; }
   std::string pci_bdf() const;
@@ -175,10 +177,22 @@ const char *mem_kind_name(ze_memory_type_t type);
 // card by PCI address. Allocation APIs never report free space, and an allocation beyond the
 // physical memory is not guaranteed to fail, so placement must read this before trusting a
 // budget. ok = false when sysman is unavailable. Under XEN_EMU_CARD both figures are the emulated card's (rt/card.hpp).
+//
+// WSL2 (util/wsl.hpp: /dev/dxg, no xe driver, or XEN_WSL=1): sysman reads no free memory there, so the state is an
+// estimate instead (estimated = true): Level Zero's total (DeviceInfo::vram_bytes, at most the card table's figure), less
+// the device memory this process allocated through Context::alloc (device_bytes_in_use) and XEN_WSL_VRAM_MARGIN_GIB
+// (default 1.0). Every budget that reads this (the auto hot-expert count, an auto KV pool) then works as on Linux, with
+// that margin; outside WSL mode nothing changes (ok = false as before).
 struct VramState {
   bool ok = false;
+  bool estimated = false;  // the WSL2 estimate, not sysman's reading
   uint64_t size = 0, free = 0;
 };
 VramState vram_state(const DeviceInfo &card);
+
+// Device (and shared) memory this process holds on `device` through Context::alloc, in bytes: every allocation counted
+// in, every Context::free counted out. The engine's own buffers (weights, experts, KV pool, staging) all come through
+// there; SYCL's malloc_device scratch and the runtime's internal buffers do not (the WSL margin covers them).
+uint64_t device_bytes_in_use(ze_device_handle_t device);
 
 }  // namespace xenithium:l0

@@ -1158,7 +1158,13 @@ class FakeModel final : public core::StepModel {
   // so a verify of an odd k counts an error (a recording while serving); draft_probs per slot (drafts_of)
   int conf_d = 0, conf_verifies = 0;
   std::vector<std::vector<float>> probs_;
+  // wide layouts (XEN_CONF_ROWS_WIDE): from conf_wide_from streams on, where draft_depth(n) < conf_d, every request
+  // drafts conf_d (conf_draft_depth) and the set is core::conf::wide_layouts over the step's rows
+  int conf_wide_from = 0, conf_wide_verifies = 0;
+  bool wide_on(int n) const { return conf_d > 0 && conf_wide_from > 0 && n >= conf_wide_from && n <= 16 && draft_depth(n) < conf_d && 2 * n <= step_rows_at(n); }
+  int conf_draft_depth(int n) const override { return wide_on(n) ? conf_d : 0; }
   std::vector<RowClasses> conf_layouts(int n) const override {
+    if (wide_on(n)) return core::conf::wide_layouts<RowClasses>(n, step_rows_at(n));
     if (conf_d <= 0 || n < 3 || draft_depth(n) != conf_d) return {};
     std::vector<RowClasses> set{{.b = conf_d + 1, .k = n, .b2 = conf_d + 1}};
     for (int k = 1; k < n; ++k) set.push_back({.b = conf_d + 1, .k = k, .b2 = 2});
@@ -1235,6 +1241,7 @@ class FakeModel final : public core::StepModel {
       pending_par_.push_back({});
     }
     het2_verifies += b2 > 1;
+    conf_wide_verifies += conf_wide_from > 0 && static_cast<int>(segs.size()) >= conf_wide_from && rows != sr * static_cast<int>(segs.size());
     if (conf_d > 0 && b2 > 1) {  // a two-class verify of the confidence mode: only a "recorded" layout (conf_replays)
       std::vector<int> rr;
       for (const auto &g : segs) rr.push_back(g.rows);
@@ -2677,6 +2684,68 @@ void test_batch_engine() {
     expect(eq && fm.errors == 0 && shape_ok && c.toks[1] == c.toks[2] && c.toks[1].size() == 50,
            "batch engine: rows by the drafts' confidence " + std::string(conf ? "on" : "off") + " over 8 slots (" + std::to_string(fm.conf_verifies) + " / " +
                std::to_string(fm.verifies) + " verifies of two classes, recorded layouts only) == each alone, token for token; sampled on one seed alike");
+  }
+  // Rows by the drafts' confidence at 9-16 streams (XEN_CONF_ROWS_WIDE; model hook conf_draft_depth + the wide set):
+  // 16 slots on 32 rows (today's depth 1 from 11 streams), every request drafts 3 while 9+ stream decode, steps take
+  // wide layouts (two classes at 9+ streams, never over 32 rows, only ones whose graph is "recorded"), every request ==
+  // alone, token for token, sampled on one seed alike; rows by confidence off: the same model hooks change nothing
+  // (no wide verify); the logit(q) bins (BatchConfig::conf_logit_bins) change no token either
+  for (const int mode : {0, 1, 2}) {  // 0 = off, 1 = wide, 2 = wide + logit bins
+    FakeModel fm(16, 4096, 16, V);
+    fm.depth = 3;
+    fm.rows_max = 32;
+    fm.uneq = true;
+    fm.conf_d = 3;
+    fm.conf_wide_from = 9;
+    fm.verify_us = 1500;
+    fm.verify_us_row = 120;
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.conf_rows = mode > 0;
+    bc.conf_logit_bins = mode == 2;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    const int reqs = 16;
+    for (int i = 0; i < reqs; ++i) {
+      core::SamplingParams p;
+      p.temperature = 0;
+      p.max_tokens = 80 + 9 * i;
+      e.submit(static_cast<uint64_t>(100 + i), prompt_of(i, 5 + i % 7), p);
+    }
+    core::SamplingParams q;
+    q.temperature = 1.0f;
+    q.has_seed = true;
+    q.seed = 5;
+    q.max_tokens = 50;
+    q.ignore_eos = true;
+    e.submit(1, prompt_of(3, 9), q);
+    e.submit(2, prompt_of(3, 9), q);
+    const bool all = c.wait(reqs + 2);
+    e.stop();
+    bool eq = all;
+    for (int i = 0; i < reqs; ++i) {
+      FakeModel f1(1, 4096, 16, V);
+      core::BatchConfig b1;
+      b1.eos_ids = {0};
+      b1.log_interval_s = 0;
+      core::BatchEngine e1(f1, b1);
+      Collect c1;
+      e1.start(&c1);
+      core::SamplingParams p;
+      p.temperature = 0;
+      p.max_tokens = 80 + 9 * i;
+      e1.submit(1, prompt_of(i, 5 + i % 7), p);
+      c1.wait(1);
+      e1.stop();
+      eq &= c.toks[static_cast<uint64_t>(100 + i)] == c1.toks[1];
+    }
+    const bool shape_ok = mode > 0 ? fm.conf_wide_verifies > 0 : fm.conf_wide_verifies == 0;
+    expect(eq && fm.errors == 0 && shape_ok && fm.max_spec_rows <= 32 && c.toks[1] == c.toks[2] && c.toks[1].size() == 50,
+           std::string("batch engine: rows by the drafts' confidence at 9-16 streams ") + (mode == 0 ? "off" : mode == 1 ? "on" : "on, logit bins") + " over 16 slots x 32 rows (" +
+               std::to_string(fm.conf_wide_verifies) + " / " + std::to_string(fm.verifies) + " verifies of two classes at 9+ streams, at most " + std::to_string(fm.max_spec_rows) +
+               " rows) == each alone, token for token; sampled on one seed alike");
   }
   // StepModel:step_rows_at: 8 slots, 16-row steps from 5 sequences and 8-row steps below, depth 7,
   // one depth for all and unequal segments: no verify over its sequence count's budget, the 16 rows used from 5
@@ -4464,7 +4533,8 @@ void test_chat_special_markup() {
   const std::string tools = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\","
                             "\"properties\":{\"city\":{\"type\":\"string\"}}}}}]";
   const std::string msgs = "\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]";
-  auto serve = [&](const char *format, const std::string &script, const std::function<void(Running &, RecEngine &)> &run) {
+  auto serve = [&](const char *format, const std::string &script, const std::function<void(Running &, RecEngine &)> &run,
+                   const std::function<void(xenithium::server::Config &)> &more = {}) {
     // B-Line: Qwen4's format is picked from a checkpoint folder's config.json (arch qwen38), not by a format name
     std::string here = __FILE__;
     here = here.substr(0, here.find_last_of('/')) + "/data/qwen4";
@@ -4481,7 +4551,7 @@ void test_chat_special_markup() {
     core::StubEngine stub(sc);
     RecEngine rec(stub);
     Running r;
-    start_server(r, rec, tok, chat.get());
+    start_server(r, rec, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, more);
     run(r, rec);
   };
   struct Out {
@@ -4592,6 +4662,45 @@ void test_chat_special_markup() {
     expect(prompt.size() > 15 && prompt.compare(prompt.size() - 15, 15, "<think></think>") == 0 && o.content == "The answer is 4." && o.reasoning.empty(),
            "server: reasoning_effort off disables thinking on qwen4 (prompt ends \"" + prompt.substr(prompt.size() > 40 ? prompt.size() - 40 : 0) + "\", content \"" + o.content + "\")");
   });
+  // --default-thinking off: a request that sends no thinking field renders the empty think block; one that asks still thinks
+  const auto last_prompt = [&](RecEngine &rec) {
+    std::string prompt;
+    std::lock_guard<std::mutex> lk(rec.mu);
+    if (!rec.got.empty())
+      for (int32_t t : rec.got.back().first) tok.decode_piece(t, prompt, false);
+    return prompt;
+  };
+  const auto ends_off = [](const std::string &p) { return p.size() > 15 && p.compare(p.size() - 15, 15, "<think></think>") == 0; };
+  const auto thinking_off = [](xenithium::server::Config &c) { c.default_thinking = "off"; };
+  serve("qwen4", "The answer is 4.", [&](Running &r, RecEngine &rec) {
+    const Out o = ask(r, "{" + msgs + ",\"max_tokens\":64}");
+    const std::string prompt = last_prompt(rec);
+    expect(ends_off(prompt) && o.content == "The answer is 4." && o.reasoning.empty(),
+           "server: --default-thinking off answers a request with no thinking field without thinking (prompt ends \"" +
+               prompt.substr(prompt.size() > 40 ? prompt.size() - 40 : 0) + "\", content \"" + o.content + "\")");
+  }, thinking_off);
+  for (const char *asks : {",\"reasoning_effort\":\"high\"", ",\"enable_thinking\":true", ",\"chat_template_kwargs\":{\"enable_thinking\":true}"}) {
+    serve("qwen4", "The answer is 4.", [&](Running &r, RecEngine &rec) {
+      const Out o = ask(r, "{" + msgs + asks + ",\"max_tokens\":64}");
+      const std::string prompt = last_prompt(rec);
+      expect(!prompt.empty() && !ends_off(prompt) && !o.reasoning.empty(),
+             std::string("server: --default-thinking off still thinks when the request asks (") + asks + ", reasoning \"" + o.reasoning + "\")");
+    }, thinking_off);
+  }
+  // --default-thinking low: a request with no effort renders Qwen4's low effort line; its own effort wins, and off stays off
+  const auto effort_line = [](const std::string &p, const char *e) { return p.find(std::string("Reasoning effort is set to ") + e + ".") != std::string::npos; };
+  const auto thinking_low = [](xenithium::server::Config &c) { c.default_thinking = "low"; };
+  struct L { const char *body; const char *effort; bool off; };
+  for (const L &c : {L{"", "low", false}, L{",\"enable_thinking\":true", "low", false}, L{",\"reasoning_effort\":\"xhigh\"", "xhigh", false},
+                     L{",\"reasoning\":{\"effort\":\"high\"}", "high", false}, L{",\"reasoning_effort\":\"off\"", "off", true},
+                     L{",\"enable_thinking\":false", "off", true}}) {
+    serve("qwen4", "The answer is 4.", [&](Running &r, RecEngine &rec) {
+      const Out o = ask(r, "{" + msgs + c.body + ",\"max_tokens\":64}");
+      const std::string prompt = last_prompt(rec);
+      expect(effort_line(prompt, c.effort) && ends_off(prompt) == c.off && o.reasoning.empty() == c.off,
+             std::string("server: --default-thinking low renders effort ") + c.effort + " for {" + c.body + "} (reasoning \"" + o.reasoning + "\")");
+    }, thinking_low);
+  }
 }
 
 // Calls the qwen3_xml reference parser loses (a Hermes JSON body in <tool_call>, a call missing its `<function`
@@ -4788,6 +4897,65 @@ void test_context_error(const std::string &tokdir) {
              (pt && ct ? std::to_string(static_cast<long long>(pt->num)) + "+" + std::to_string(static_cast<long long>(ct->num)) : std::string("?")) + ")");
   r.srv->stop();
   r.th.join();
+}
+
+void test_output_token_limit(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 256;
+  sc.script = tok.encode("The answer is 4.");
+  sc.eos_ids = {tok.token_id("<|im_end|>")};
+  sc.step_ms = 1;
+  sc.slots = 1;
+  core::StubEngine stub(sc);
+  Running r;
+  start_server(r, stub, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr,
+               [](xenithium::server::Config &cfg) { cfg.max_output_tokens = 8; });
+
+  json::Value model;
+  auto h = xenithium::http::request("GET", r.base + "/v1/models/test-model", "", 10);
+  json::parse(h.body, model);
+  const auto *limit = model.get("max_output_tokens");
+  expect(h.status == 200 && limit && limit->num == 8, "server: model detail reports the configured output cap");
+
+  const std::string messages = R"({"messages":[{"role":"user","content":"hi"}],"ignore_eos":true)";
+  const std::string input = R"({"input":"hi","ignore_eos":true)";
+  const std::string prompt = R"({"prompt":[5],"ignore_eos":true)";
+  for (const auto &[route, body, field, usage_field] : {
+           std::tuple<std::string, std::string, std::string, std::string>{"/v1/chat/completions", messages, "max_completion_tokens", "completion_tokens"},
+           {"/v1/responses", input, "max_output_tokens", "output_tokens"},
+           {"/v1/completions", prompt, "max_tokens", "completion_tokens"}}) {
+    int st = 0;
+    for (const std::string &params : {std::string{}, ",\"" + field + "\":8"}) {
+      const auto v = post(r.base + route, body + params + "}", &st);
+      const auto *usage = v.get_object("usage");
+      const auto *tokens = usage ? usage->get(usage_field) : nullptr;
+      expect(st == 200 && tokens && tokens->num == 8,
+             "server: " + route + (params.empty() ? " defaults to" : " accepts") + " the configured output cap");
+    }
+    const auto v = post(r.base + route, body + ",\"" + field + "\":9}", &st);
+    const auto *error = v.get_object("error");
+    const auto *message = error ? error->get_string("message") : nullptr;
+    const auto *param = error ? error->get_string("param") : nullptr;
+    expect(st == 400 && message && *message == "max_tokens 9 is over the server limit of 8 tokens." &&
+               param && *param == "max_tokens",
+           "server: " + route + " reports the requested tokens and the configured output cap");
+  }
+  int st = 0;
+  post(r.base + "/v1/chat/completions", messages + R"(,"max_tokens":9,"max_completion_tokens":8})", &st);
+  expect(st == 200, "server: output cap respects max_completion_tokens precedence");
+
+  std::string ids = "[5";
+  for (int i = 1; i < 255; ++i) ids += ",5";
+  const auto v = post(r.base + "/v1/completions", "{\"prompt\":" + ids + "],\"max_tokens\":2}", &st);
+  const auto *error = v.get_object("error");
+  const auto *message = error ? error->get_string("message") : nullptr;
+  expect(st == 400 && message && message->find("maximum context length is 256 tokens") != std::string::npos,
+         "server: the configured output cap still requires the request to fit the context");
 }
 
 void test_prefix_mark(const std::string &tokdir) {
@@ -5140,6 +5308,10 @@ void test_server(const std::string &tokdir) {
       const json::Value *ims = arch ? arch->get_array("input_modalities") : nullptr;
       expect(ims && ims->arr.size() == 1 && ims->arr[0].str == "text",
              "server: /v1/models declares text-only input without the media hook (image and video parts are refused there)");
+      const json::Value *effs = e.get_array("reasoning_efforts");
+      expect(effs && effs->arr.size() == 4 && effs->arr[0].str == "off" && effs->arr[1].str == "low" && effs->arr[2].str == "medium" &&
+                 effs->arr[3].str == "xhigh" && e.get_string("default_reasoning_effort") && *e.get_string("default_reasoning_effort") == "xhigh",
+             "server: /v1/models declares Qwen3.8 reasoning_efforts (off, low, medium, xhigh) and default xhigh");
       const json::Value *tp = e.get("tensor_parallel"), *devs = e.get_array("devices");
       expect(tp && tp->num == 2 && devs && devs->arr.size() == 2 && devs->arr[0].get_string("name") && *devs->arr[0].get_string("name") == "Card A" &&
                  devs->arr[0].get("memory_bytes") && devs->arr[0].get("memory_bytes")->num == 1073741824.0 && devs->arr[0].get_string("pci") &&
@@ -5193,6 +5365,34 @@ void test_server(const std::string &tokdir) {
       const json::Value *mims = march ? march->get_array("input_modalities") : nullptr;
       expect(mims && mims->arr.size() == 2 && mims->arr[0].str == "text" && mims->arr[1].str == "image",
              "server: /v1/models declares text and image, not video, when the hook has no ffmpeg (video parts are refused there)");
+    }
+    {
+      std::string q4dir = __FILE__;
+      q4dir = q4dir.substr(0, q4dir.find_last_of('/')) + "/data/qwen4";
+      auto chat_q4 = text::open_chat_format("qwen38", q4dir, "builtin", nullptr);
+      core::StubEngine stub_q4(sc);
+      Running rq4;
+      start_server(rq4, stub_q4, tok, chat_q4.get(), 0, {}, 2, nullptr, 0, nullptr);
+      json::Value mq4;
+      json::parse(xenithium::http::request("GET", rq4.base + "/v1/models", "", 10).body, mq4);
+      const json::Value *dq4 = mq4.get_array("data");
+      const json::Value *eq4 = (dq4 && dq4->arr.size() == 1) ? dq4->arr[0].get_array("reasoning_efforts") : nullptr;
+      expect(eq4 && eq4->arr.size() == 4 && eq4->arr[0].str == "off" && eq4->arr[1].str == "low" && eq4->arr[2].str == "high" &&
+                 eq4->arr[3].str == "xhigh" && dq4->arr[0].get_string("default_reasoning_effort") &&
+                 *dq4->arr[0].get_string("default_reasoning_effort") == "high",
+             "server: /v1/models declares Qwen4 reasoning_efforts (off, low, high, xhigh) and default high");
+    }
+    {
+      auto chat_nb = text::open_chat_format("llama");
+      core::StubEngine stub_nb(sc);
+      Running rnb;
+      start_server(rnb, stub_nb, tok, chat_nb.get(), 0, {}, 2, nullptr, 0, nullptr);
+      json::Value mnb;
+      json::parse(xenithium::http::request("GET", rnb.base + "/v1/models", "", 10).body, mnb);
+      const json::Value *dnb = mnb.get_array("data");
+      const json::Value *enb = (dnb && dnb->arr.size() == 1) ? dnb->arr[0].get_array("reasoning_efforts") : nullptr;
+      expect(enb && enb->arr.empty() && !dnb->arr[0].get_string("default_reasoning_effort"),
+             "server: /v1/models declares empty reasoning_efforts for templates without effort tiers");
     }
     {
       // The merged 400 when both decoders refuse: the native decoder's "PNG and JPEG are accepted" would understate
@@ -5354,6 +5554,12 @@ void test_server(const std::string &tokdir) {
     expect(res.status == 200 && res.body.find("vllm:generation_tokens_total") != std::string::npos &&
                res.body.find("vllm:time_to_first_token_seconds_bucket") != std::string::npos,
            "server: /metrics carries the vllm:* counters and histograms");
+    expect(res.body.find("vllm:inter_token_latency_seconds_bucket{model_name=\"test-model\",le=\"0.008\"}") != std::string::npos &&
+               res.body.find("vllm:request_prompt_tokens_count") != std::string::npos &&
+               res.body.find("vllm:request_generation_tokens_sum") != std::string::npos &&
+               res.body.find("vllm:request_time_per_output_token_seconds_count") != std::string::npos &&
+               res.body.find("vllm:request_success_total{model_name=\"test-model\",finished_reason=\"length\"}") != std::string::npos,
+           "server: /metrics carries inter-token latency, per-request tokens and request_success_total (c590)");
   }
   r.srv->stop();
   r.th.join();
@@ -6786,6 +6992,7 @@ int main() {
   test_health_readiness(dir);
   test_prefix_mark(dir);
   test_context_error(dir);
+  test_output_token_limit(dir);
   test_reasoning_wiring(dir);
   test_images(dir);
   test_responses(dir);

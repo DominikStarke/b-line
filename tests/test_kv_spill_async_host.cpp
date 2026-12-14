@@ -26,12 +26,16 @@
 //   pairs   : the cap keeps or evicts a KV image with its snapshot, and an image whose snapshot is gone never commits;
 //   reopen  : a store reopened on another directory, a writer started twice, an unfinished Out leaves no .tmp.
 //   index   : the record bound's victims are handed back so the engine drops their files.
+//   index writes: the flusher thread writes index.bin (c564); a write that fails (missing folder, a tmp name it cannot
+//             open, a full disk) is reported by flush(), counted, logged once per run of failures, and leaves the old file.
+//   finish  : the final index at shutdown is written with no time cap, and an older write in flight never lands over it.
 // No GPU: the "device" buffers are host vectors, the queue is a memcpy. A directory under TMPDIR, removed at the end.
 // Copyright 2026 nxtlvltech. Added for an unofficial Qwen4-35B-A3B / Arc Pro B70 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -1331,6 +1335,284 @@ void test_index_persist(const std::string &path) {
   ::unlink(path.c_str());
 }
 
+// c564: the flusher thread writes index.bin (never the caller), coalesces, survives a restart, and a kill mid-write
+// leaves the previous whole index.
+sp::KvSpillIndex make_index(int n, int32_t tag) {
+  sp::KvSpillIndex idx;
+  for (int i = 0; i < n; ++i) {
+    sp::KvSpillIndex::Entry e;
+    e.hist = {tag, i, 3, 4, 5};
+    e.pos = 4;
+    e.kv_key = static_cast<uint64_t>(2 * i + 2);
+    e.kv_tokens = 4;
+    e.snap_key = static_cast<uint64_t>(2 * i + 1);
+    e.bytes = 100;
+    idx.add(e);
+  }
+  return idx;
+}
+
+void test_index_flusher(const std::string &dir) {
+  ::mkdir(dir.c_str(), 0700);
+  const std::string path = dir + "/index.bin";
+  const uint64_t tag = 248320;
+  const uint64_t foreign0 = sp::KvSpillIndex::foreign_fsyncs().load();
+  {
+    sp::KvSpillIndexFlusher fl;
+    fl.start(path);
+    // the saving thread returns at once, however slow the disk (a 400 ms pause stands in for a busy NVMe)
+    sp::KvSpillIndex::test_pause_before_rename_ms().store(400);
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 1; i <= 40; ++i) fl.save(make_index(i % 7 + 1, i).serialize_index(tag));
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    expect(ms < 200.0, "flusher: 40 saves returned without waiting for the disk (" + std::to_string(ms) + " ms)");
+    expect(fl.flush(10.0), "flusher: flush completes");
+    sp::KvSpillIndex::test_pause_before_rename_ms().store(0);
+    expect(fl.writes() >= 1 && fl.writes() < 40, "flusher: saves coalesced (" + std::to_string(fl.writes()) + " writes for 40 saves)");
+    sp::KvSpillIndex got;
+    expect(got.load_index(path, tag) && got.size() == static_cast<size_t>(40 % 7 + 1), "flusher: the file holds the newest save");
+    fl.stop(5.0);
+  }
+  expect(sp::KvSpillIndex::foreign_fsyncs().load() == foreign0, "flusher: every fsync ran on the flusher thread");
+  {  // a restart finds it, and a stale tmp file does not matter
+    const int sfd = ::open((path + ".tmp.1").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (sfd >= 0) { (void)::write(sfd, "xx", 2); ::close(sfd); }
+    sp::KvSpillIndex again;
+    expect(again.load_index(path, tag) && again.size() == 6, "flusher: restart restores the index despite a stale tmp");
+    ::unlink((path + ".tmp.1").c_str());
+  }
+  // the synchronous path is a foreign fsync (so the counter can tell)
+  expect(make_index(1, 9).save_index(dir + "/sync.bin", tag) && sp::KvSpillIndex::foreign_fsyncs().load() == foreign0 + 1,
+         "flusher: the counter sees a synchronous save as foreign");
+  ::unlink((dir + "/sync.bin").c_str());
+
+  // kill -9 during a write: the old index (6 records) is still whole and loadable; a first-ever write killed leaves none
+  for (int round = 0; round < 2; ++round) {
+    const std::string kp = dir + (round == 0 ? "/kill-old.bin" : "/kill-new.bin");
+    if (round == 0) {
+      expect(make_index(3, 1).save_index(kp, tag), "kill: seed index (3 records)");
+    }
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+      sp::KvSpillIndexFlusher fl;
+      fl.start(kp);
+      sp::KvSpillIndex::test_pause_before_rename_ms().store(20000);
+      fl.save(make_index(5, 2).serialize_index(tag));
+      ::sleep(30);
+      ::_exit(0);
+    }
+    expect(pid > 0, "kill: forked");
+    bool tmp_seen = false;
+    for (int i = 0; i < 200 && !tmp_seen; ++i) {  // the tmp file shows the write is in flight (the pause is after fsync)
+      ::usleep(25000);
+      const std::string tmp = kp + ".tmp." + std::to_string(static_cast<long>(pid));
+      tmp_seen = ::access(tmp.c_str(), F_OK) == 0;
+    }
+    expect(tmp_seen, "kill: the write was in flight");
+    ::kill(pid, SIGKILL);
+    int wst = 0;
+    ::waitpid(pid, &wst, 0);
+    sp::KvSpillIndex got;
+    const auto r = got.load_index_status(kp, tag);
+    if (round == 0)
+      expect(r == sp::KvSpillIndex::LoadResult::kOk && got.size() == 3, "kill: killed mid-write, the previous index (3 records) loads whole");
+    else
+      expect(r == sp::KvSpillIndex::LoadResult::kMissing, "kill: killed mid-first-write, no torn index (missing)");
+    ::unlink(kp.c_str());
+    ::unlink((kp + ".tmp." + std::to_string(static_cast<long>(pid))).c_str());
+  }
+  // a flush that cannot finish in time returns false (the shutdown cap); the old file stays
+  {
+    sp::KvSpillIndex::test_pause_before_rename_ms().store(1500);
+    sp::KvSpillIndexFlusher fl;
+    fl.start(dir + "/cap.bin");
+    fl.save(make_index(2, 3).serialize_index(tag));
+    const bool in_time = fl.flush(0.2);
+    expect(!in_time, "cap: flush(0.2 s) reports not finished while the disk is slow");
+    fl.stop(0.0);  // detaches
+    sp::KvSpillIndex::test_pause_before_rename_ms().store(0);
+    ::usleep(2000000);
+    ::unlink((dir + "/cap.bin").c_str());
+  }
+  remove_tree(dir);
+}
+
+// Follow-up to c564: a failed index write is not taken for a success. It is logged (the first of a run, then once a
+// minute, and once when writes work again), counted in failures(), and flush() says so; the old index.bin stays whole.
+struct StderrToFile {  // stderr into a file for one scope, so a test can read the log lines
+  int saved = -1;
+  std::string path;
+  explicit StderrToFile(const std::string &p) : path(p) {
+    std::fflush(stderr);
+    const int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return;
+    saved = ::dup(2);
+    ::dup2(fd, 2);
+    ::close(fd);
+  }
+  ~StderrToFile() { restore(); }
+  void restore() {
+    if (saved < 0) return;
+    std::fflush(stderr);
+    ::dup2(saved, 2);
+    ::close(saved);
+    saved = -1;
+  }
+  int count(const std::string &needle) const {
+    std::ifstream in(path);
+    std::string line;
+    int n = 0;
+    while (std::getline(in, line))
+      if (line.find(needle) != std::string::npos) ++n;
+    return n;
+  }
+};
+
+void test_index_write_failures(const std::string &dir) {
+  ::mkdir(dir.c_str(), 0700);
+  const uint64_t tag = 248320;
+  {  // the folder is missing: open fails; once it exists the next save works
+    const std::string sub = dir + "/later", path = sub + "/index.bin";
+    StderrToFile cap(dir + "/stderr-1.txt");
+    sp::KvSpillIndexFlusher fl;
+    fl.start(path);
+    fl.save(make_index(2, 1).serialize_index(tag));
+    std::string why;
+    const bool ok1 = fl.flush(10.0, &why);
+    fl.save(make_index(2, 2).serialize_index(tag));
+    const bool ok2 = fl.flush(10.0);
+    const uint64_t f2 = fl.failures(), w2 = fl.writes();
+    ::mkdir(sub.c_str(), 0700);
+    fl.save(make_index(3, 3).serialize_index(tag));
+    const bool ok3 = fl.flush(10.0);
+    fl.stop(5.0);
+    cap.restore();
+    expect(!ok1 && why.find("open") != std::string::npos && why.find(std::strerror(ENOENT)) != std::string::npos,
+           "write failure: flush() reports a failed write, with the step and the reason (" + why + ")");
+    expect(!ok2 && f2 == 2 && w2 == 0, "write failure: two failed writes counted, none taken for a write (" + std::to_string(f2) + " failures, " +
+                                           std::to_string(w2) + " writes)");
+    sp::KvSpillIndex got;
+    expect(ok3 && got.load_index(path, tag) && got.size() == 3, "write failure: the next save after the folder appeared is written and loads");
+    expect(fl.failures() == 2, "write failure: the count is kept after stop()");
+    expect(cap.count("index write failed") == 1 && cap.count("2 failed write(s) in a row") == 1,
+           "write failure: one log line for the run of 2 failures, one when writes work again (" + std::to_string(cap.count("index write failed")) + ", " +
+               std::to_string(cap.count("in a row")) + ")");
+  }
+  {  // the tmp name is taken by a folder (EISDIR, also as root): the previous index stays whole and loads
+    const std::string path = dir + "/busy.bin";
+    expect(make_index(3, 4).save_index(path, tag), "write failure: seed index (3 records)");
+    const std::string tmp = path + ".tmp." + std::to_string(static_cast<long>(::getpid()));
+    ::mkdir(tmp.c_str(), 0700);
+    StderrToFile cap(dir + "/stderr-2.txt");
+    sp::KvSpillIndexFlusher fl;
+    fl.start(path);
+    fl.save(make_index(5, 5).serialize_index(tag));
+    std::string why;
+    const bool ok = fl.flush(10.0, &why);
+    fl.stop(5.0);
+    cap.restore();
+    sp::KvSpillIndex got;
+    expect(!ok && fl.failures() == 1 && got.load_index(path, tag) && got.size() == 3,
+           "write failure: a tmp file that cannot be opened leaves the previous index (3 records) whole (" + why + ")");
+    ::rmdir(tmp.c_str());
+  }
+  {  // a write that fails mid-file (RLIMIT_FSIZE stands in for a full disk): the old file stays, no tmp left behind
+    const std::string path = dir + "/full.bin";
+    expect(make_index(3, 6).save_index(path, tag), "write failure: seed index for the full-disk case (3 records)");
+    sp::KvSpillIndex big;
+    for (int i = 0; i < 8; ++i) {
+      sp::KvSpillIndex::Entry e;
+      e.hist.assign(4096, i);
+      e.pos = 4095;
+      e.kv_key = static_cast<uint64_t>(2 * i + 2);
+      e.kv_tokens = 4095;
+      e.snap_key = static_cast<uint64_t>(2 * i + 1);
+      e.bytes = 100;
+      big.add(e);
+    }
+    bool limited = false, ok = true;
+    std::string why;
+    uint64_t fails = 0;
+    {
+      FsizeLimit lim(16384);  // the image is about 128 KiB
+      limited = lim.on;
+      if (limited) {
+        StderrToFile cap(dir + "/stderr-3.txt");
+        sp::KvSpillIndexFlusher fl;
+        fl.start(path);
+        fl.save(big.serialize_index(tag));
+        ok = fl.flush(10.0, &why);
+        fails = fl.failures();
+        fl.stop(5.0);
+      }
+    }
+    if (!limited) {
+      std::printf("[SKIP] write failure: RLIMIT_FSIZE could not be set: the mid-file failure is not exercised\n");
+    } else {
+      sp::KvSpillIndex got;
+      const std::string tmp = path + ".tmp." + std::to_string(static_cast<long>(::getpid()));
+      expect(!ok && fails == 1 && why.find(std::strerror(EFBIG)) != std::string::npos && got.load_index(path, tag) && got.size() == 3 && ::access(tmp.c_str(), F_OK) != 0,
+             "write failure: a write that fails mid-file is reported (" + why + "), the previous index loads whole, no tmp is left");
+    }
+  }
+  remove_tree(dir);
+}
+
+// Follow-up to c564: the final index at shutdown (finish()) is written on the caller's thread with no time cap, and an
+// older write still in flight on the flusher thread never lands over it.
+void test_index_finish(const std::string &dir) {
+  ::mkdir(dir.c_str(), 0700);
+  const uint64_t tag = 248320;
+  const std::string pid = std::to_string(static_cast<long>(::getpid()));
+  {  // an older image in flight (slow disk) when the final one is written: the final one stays
+    const std::string path = dir + "/order.bin";
+    sp::KvSpillIndex::test_pause_before_rename_ms().store(1500);
+    sp::KvSpillIndexFlusher fl;
+    fl.start(path);
+    fl.save(make_index(2, 1).serialize_index(tag));
+    bool in_flight = false;
+    for (int i = 0; i < 200 && !in_flight; ++i) {
+      ::usleep(10000);
+      in_flight = ::access((path + ".tmp." + pid).c_str(), F_OK) == 0;
+    }
+    std::string err;
+    const bool ok = fl.finish(make_index(4, 2).serialize_index(tag), &err);
+    sp::KvSpillIndex got;
+    const bool now4 = got.load_index(path, tag) && got.size() == 4;
+    ::usleep(2500000);  // the older write has ended by now
+    sp::KvSpillIndex::test_pause_before_rename_ms().store(0);
+    sp::KvSpillIndex later;
+    expect(in_flight && ok && now4, "finish: the final index (4 records) is on disk when finish() returns, an older write in flight (" + err + ")");
+    expect(later.load_index(path, tag) && later.size() == 4 && ::access((path + ".tmp." + pid).c_str(), F_OK) != 0 &&
+               ::access((path + ".tmp." + pid + ".final").c_str(), F_OK) != 0,
+           "finish: the older write that was in flight did not land over it, and no tmp file is left");
+    expect(fl.failures() == 0, "finish: the overtaken older write is not counted as a failure");
+  }
+  {  // no time cap: a final write that takes 8.5 s is still written (c564 abandoned it after 8 s)
+    const std::string path = dir + "/slow.bin";
+    expect(make_index(3, 3).save_index(path, tag), "finish: seed index (3 records)");
+    sp::KvSpillIndexFlusher fl;
+    fl.start(path);
+    sp::KvSpillIndex::test_pause_before_rename_ms().store(8500);
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = fl.finish(make_index(5, 4).serialize_index(tag));
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    sp::KvSpillIndex::test_pause_before_rename_ms().store(0);
+    sp::KvSpillIndex got;
+    expect(ok && s >= 8.5 && got.load_index(path, tag) && got.size() == 5,
+           "finish: a final write that takes " + std::to_string(s) + " s is written, not abandoned (5 records)");
+  }
+  {  // a final write that fails says so and is counted; the old index stays
+    const std::string path = dir + "/gone/index.bin";
+    sp::KvSpillIndexFlusher fl;
+    fl.start(path);
+    std::string err;
+    const bool ok = fl.finish(make_index(2, 5).serialize_index(tag), &err);
+    expect(!ok && err.find("open") == 0 && fl.failures() == 1, "finish: a failed final write is reported and counted (" + err + ")");
+  }
+  remove_tree(dir);
+}
+
 }  // namespace
 
 int main() {
@@ -1353,6 +1635,9 @@ int main() {
     test_reopen(base + "/o");
     test_index_trim();
     test_index_persist(base + "/index.bin");
+    test_index_flusher(base + "/fl");
+    test_index_write_failures(base + "/wf");
+    test_index_finish(base + "/fin");
   } catch (const std::exception &e) {
     std::printf("[FAIL] exception: %s\n", e.what());
     ++g_failures;

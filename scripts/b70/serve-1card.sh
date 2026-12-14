@@ -12,6 +12,9 @@
 #   PORT / HOST and XEN_* overrides as in serve-2card.sh
 #   MODEL may be the 8-bit-experts bake ($HOME/models/qwen4-35b-a3b-w8): served on one card at about 152 tok/s for one user
 #   (see below).
+#   PRESET     another one-card preset of models/presets/ (4-bit only), e.g. qwen4-35b-a3b-24gb or qwen4-35b-a3b-24gb-vision
+#              for ONE 24 GB card (Arc Pro B60; docs/install.md "One 24 GB card"). Its XEN_SLOTS / XEN_VISION /
+#              XEN_KV_POOL_TOKENS / XEN_RESERVE are then this script's defaults (your environment still wins).
 #
 # XEN_RESERVE=1.6 is REQUIRED on one card with vision on. With the default 0.25 GiB the auto KV pool, the experts and
 # all graphs left 0.04 GiB free, and the first 64K-token prompt crashed the server (UR_RESULT_ERROR_OUT_OF_RESOURCES).
@@ -37,7 +40,15 @@ if grep -Eq '"xenithium_expert_format": *"w8r1"' "$MODEL/config.json"; then
   export XEN_W8_ONE_CARD=1
   echo "serve-1card: 8-bit on one card: about 152 tok/s for one user on a B70 (4-bit: 334); 2 cards: 364" >&2
 fi
+if [ -n "${PRESET:-}" ]; then
+  [ "$ENV_ID" = qwen4-35b-a3b ] || { echo "serve-1card: PRESET=$PRESET budgets the 4-bit model; $MODEL is the 8-bit bake" >&2; exit 1; }
+  case $PRESET in *[!a-z0-9.-]*|"") echo "serve-1card: PRESET=$PRESET: a preset name from models/presets/ (no path)" >&2; exit 1 ;; esac
+  ENV_ID=$PRESET
+fi
 [ -f "models/presets/$ENV_ID.env" ] || { echo "serve-1card: no models/presets/$ENV_ID.env in this checkout" >&2; exit 1; }
+# a value of the chosen preset (empty when it sets none): with PRESET, the defaults below yield to the preset's own
+preset_value() { [ -n "${PRESET:-}" ] || return 0; env -i HOME="$HOME" bash -c 'set -a; source "$1" >/dev/null 2>&1; printf "%s" "${!2-}"' _ "models/presets/$ENV_ID.env" "$1"; }
+P_SLOTS=$(preset_value XEN_SLOTS) P_VISION=$(preset_value XEN_VISION) P_POOL=$(preset_value XEN_KV_POOL_TOKENS) P_RESERVE=$(preset_value XEN_RESERVE)
 
 # shellcheck disable=SC1091
 source scripts/oneapi-env.sh
@@ -49,11 +60,11 @@ export LD_LIBRARY_PATH=$PWD/build:$LD_LIBRARY_PATH
 
 export ZE_AFFINITY_MASK=$CARD ZE_FLAT_DEVICE_HIERARCHY=FLAT XEN_Q38_TP=1
 export XEN_MODEL_ENV=$ENV_ID XEN_HOST=${HOST:-127.0.0.1} XEN_PORT=${PORT:-8000}
-export XEN_KV=${XEN_KV:-int8-v4} XEN_VISION=${XEN_VISION:-$VISION_DEFAULT} XEN_KV_POOL_TOKENS=${XEN_KV_POOL_TOKENS:-auto} XEN_SLOTS=${XEN_SLOTS:-16}
+export XEN_KV=${XEN_KV:-int8-v4} XEN_VISION=${XEN_VISION:-${P_VISION:-$VISION_DEFAULT}} XEN_KV_POOL_TOKENS=${XEN_KV_POOL_TOKENS:-${P_POOL:-auto}} XEN_SLOTS=${XEN_SLOTS:-${P_SLOTS:-16}}
 export XEN_DRAFTER_MODEL=$DRAFTER XEN_DRAFTER_CUT=${XEN_DRAFTER_CUT:-0} XEN_QWEN38_MROPE=${XEN_QWEN38_MROPE:-1}
 export XEN_EFFORT_RAISE=${XEN_EFFORT_RAISE:-1}   # high and unset effort think at xhigh (0 = the official template)
 export XEN_THINKING_BUDGET=${XEN_THINKING_BUDGET:-8192}   # close a runaway reasoning block after 8,192 tokens (0 = off); a request's own thinking_token_budget wins
-export XEN_RESERVE=${XEN_RESERVE:-1.6}
+export XEN_RESERVE=${XEN_RESERVE:-${P_RESERVE:-1.6}}
 # there is no 1-card preset file; these two come from the 2-card one
 export XEN_PREFILL_CHUNK=${XEN_PREFILL_CHUNK:-4096} XEN_SAMPLE_THREADS=${XEN_SAMPLE_THREADS:-8}
 

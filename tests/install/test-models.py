@@ -141,7 +141,10 @@ def section1(lib):
     print("section 1: hardware + installed detection on fake machines")
     cases = (("0card", 0, None, None), ("1b70", 1, ("Arc Pro B70", 32), None),
              ("2b70", 2, ("Arc Pro B70", 32), None), ("4b70", 4, ("Arc Pro B70", 32), None),
-             ("1b65", 1, ("Arc Pro B65", 32), "e222"), ("1b60", 1, ("Arc Pro B60", 24), "e211"))
+             ("1b65", 1, ("Arc Pro B65", 32), "e222"), ("1b60", 1, ("Arc Pro B60", 24), "e211"),
+             ("2b60", 2, ("Arc Pro B60", 24), "e211"),
+             ("1b50", 1, ("Arc Pro B50", 16), "e212"), ("1b580", 1, ("Arc B580", 12), "e20b"),
+             ("1b570", 1, ("Arc B570", 10), "e20c"))
     for tag, n, expect, rw in cases:
         s, m = fake_machine(tag, n, rewrite=rw)
         hw = hw_env(lib, s, m, ram=256, disk=500)
@@ -242,6 +245,54 @@ def section2(lib, entries):
     fit = lib.evaluate_fit(e4, hw_env(lib, s2, m2, ram=256, disk=20), found)
     check("installed model skips the disk check (still fits on 20 GiB free)", fit["status"] == "fits", str(fit))
 
+    # Gap 7 regression tests: min_vram_per_card_gib_by_tp, small cards (B580/B570/B50), 32 GB desktop low-RAM, qwen38, RadixArk licence
+    s2b60, m2b60 = M["2b60"]; sb580, mb580 = M["1b580"]; s4, m4 = M["4b70"]
+    hw_1b60 = hw_env(lib, s60, m60, ram=256, disk=500)
+    for mid in ("flint-int4", "qwen38-27b-swift15", "qwen38-27b-autoround", "nanbeige43-33b-int4"):
+        f_1b60 = lib.evaluate_fit(entries[mid], hw_1b60, None)
+        check("1x B60 (24 GB) / %s -> does-not-fit (tp1 needs 32 GB, tp2 needs 2x24 GB)" % mid,
+              f_1b60["status"] == "does-not-fit" and any("32 GB" in r for r in f_1b60["reasons"]), str(f_1b60))
+    hw_2b60 = hw_env(lib, s2b60, m2b60, ram=256, disk=500)
+    f_flint2 = lib.evaluate_fit(entries["flint-int4"], hw_2b60, None)
+    check("2x B60 (24 GB) / flint-int4 -> fits at tp 2 (24 GB per card)",
+          f_flint2["status"] == "fits" and f_flint2["recommended_tp"] == 2, str(f_flint2))
+
+    hw_b580 = hw_env(lib, sb580, mb580, ram=64, disk=500)
+    f_b580 = lib.evaluate_fit(e4, hw_b580, None)
+    check("1x B580 (12 GB) / int4 -> detects 12 GB Arc B580 (not 0 cards) and hints --small-cards",
+          f_b580["status"] == "does-not-fit"
+          and any("12 GB" in r and "B580" in r for r in f_b580["reasons"])
+          and any("--small-cards" in n for n in f_b580["notes"]), str(f_b580))
+
+    # 32 GB desktop (MemTotal=31 GiB, MemAvailable=24 GiB): Qwen4 fits via --low-ram auto (11 GiB floor)
+    mem32 = os.path.join(work, "meminfo-32g-desktop")
+    open(mem32, "w", encoding="ascii").write("MemTotal: %d kB\nMemAvailable: %d kB\n" % (31 * 1048576, 24 * 1048576))
+    hw_32g = hw_env(lib, s60, mem32, ram=None, disk=500)
+    f_32g = lib.evaluate_fit(e4, hw_32g, None)
+    check("32 GB desktop (31 total / 24 avail) + 1x B60 / int4 -> fits-slower via --low-ram auto (11 GiB floor)",
+          f_32g["status"] == "fits-slower" and f_32g["recommended_tp"] == 1
+          and any("low-RAM" in n and "11 GiB" in n for n in f_32g["notes"]), str(f_32g))
+    mem32_tight = os.path.join(work, "meminfo-32g-tight")
+    open(mem32_tight, "w", encoding="ascii").write("MemTotal: %d kB\nMemAvailable: %d kB\n" % (31 * 1048576, 8 * 1048576))
+    f_32g_tight = lib.evaluate_fit(e4, hw_env(lib, s60, mem32_tight, ram=None, disk=500), None)
+    check("32 GB desktop with only 8 GiB free / int4 -> does-not-fit (needs 11 GiB)",
+          f_32g_tight["status"] == "does-not-fit" and any("11 GiB" in r for r in f_32g_tight["reasons"]), str(f_32g_tight))
+
+    # qwen38-flash-next-w4a16 wired to bline_install_sh + real sizes + Apache-2.0 RadixArk licence
+    eq38 = entries["qwen38-flash-next-w4a16"]
+    check("qwen38-flash-next-w4a16 wired to bline_install_sh with --model qwen38 and 181/175 sizes",
+          eq38["tier"] == "bline" and eq38["install_mode"] == "bline_install_sh"
+          and eq38["install_args"] == ["--model", "qwen38"]
+          and eq38["download_gib"] == 181 and eq38["disk_need_gib"] == 175
+          and eq38["download_gib_approx"] is False and eq38["ram_gib_by_tp"] == {"1": 64, "2": 48, "4": 32},
+          str({k: eq38.get(k) for k in ("tier", "install_mode", "install_args", "download_gib", "disk_need_gib", "ram_gib_by_tp")}))
+    f_q38_4 = lib.evaluate_fit(eq38, hw_env(lib, s4, m4, ram=64, disk=500), None)
+    check("4x B70 / qwen38-flash-next-w4a16 -> fits at tp 4",
+          f_q38_4["status"] == "fits" and f_q38_4["recommended_tp"] == 4, str(f_q38_4))
+    check("RadixArk DFlash2 licence updated to Apache-2.0 across all Qwen4 entries",
+          all("Apache-2.0" in entries[k]["license_note"] and "no licence published" not in entries[k]["license_note"]
+              for k in ("qwen4-35b-a3b-int4", "qwen4-35b-a3b-int8", "qwen4-35b-a3b-bf16")))
+
 def section2_drift(entries):
     print("section 2b: drift check - install.sh RAM constants vs the catalog")
     text = open(os.path.join(SCRIPTS, "install.sh"), encoding="utf-8", errors="replace").read()
@@ -336,6 +387,11 @@ def section3(entries):
     check("downloads: for an upstream model they are ignored with a warning, install.sh is not touched",
           r.returncode == 0 and "apply to B-Line pre-baked models only" in (r.stdout + r.stderr) and len(calls(ilog)) == n_i,
           (r.stdout + r.stderr)[-300:])
+    s4, m4 = M["4b70"]
+    env4 = base_env(s4, m4, ram=128, disk=500, models=models, home=home)
+    r = run_cli(clid, ["install", "qwen38-flash-next-w4a16", "--dry-run"], env4)
+    check("qwen38-flash-next-w4a16 --dry-run routes through install.sh --model qwen38",
+          r.returncode == 0 and calls(ilog)[-1:] == [["--model", "qwen38", "--dry-run"]], str(calls(ilog)[-1:]))
     before = (len(calls(ilog)), len(calls(dlog)))
     r = run_cli(clid, ["install", "no-such-model"], env)
     check("unknown id exits 2", r.returncode == 2, str(r.returncode))
@@ -418,10 +474,14 @@ def section5():
     cli = importlib.util.module_from_spec(spec); spec.loader.exec_module(cli)
     line = cli.sizes({"download_gib": None, "disk_need_gib": None})
     check("sizes(): null download/disk never prints None", "None" not in line and "?" in line, line)
-    html = open(os.path.join(REPO, "scripts/ui/index.html"), encoding="utf-8").read()
+    ui_src = (
+        open(os.path.join(REPO, "scripts/ui/index.html"), encoding="utf-8").read()
+        + "\n"
+        + open(os.path.join(REPO, "scripts/ui/app.js"), encoding="utf-8").read()
+    )
     check("Fits-my-box filter excludes needs-disk and does-not-fit",
-          'fit.status === "fits" || fit.status === "fits-slower"' in html)
-    check("copy-install text names the repo folder", "cd <your B-Line folder> && scripts/bline-ctl.sh models install" in html)
+          'fit.status === "fits" || fit.status === "fits-slower"' in ui_src)
+    check("copy-install text names the repo folder", "cd <your B-Line folder> && scripts/bline-ctl.sh models install" in ui_src)
 
 def main():
     missing = [rel for rel in REQUIRED if not os.path.exists(os.path.join(REPO, rel))]

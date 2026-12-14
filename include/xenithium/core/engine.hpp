@@ -128,22 +128,60 @@ class EventSink {
   virtual void on_events(const Event* events, size_t n) = 0;
 };
 
-// Seconds histogram with fixed bounds (Prometheus le buckets), cheap to copy with Stats.
-struct Histogram {
-  static constexpr int kBounds = 15;
-  static constexpr double bounds[kBounds] = {0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5,
-                                             1,     2.5,   5,    10,    30,   60,  300};
-  uint64_t bucket[kBounds + 1] = {};  // per bucket (not cumulative); the last one is +Inf
+// Histograms with fixed bounds (Prometheus le buckets), cheap to copy with Stats. One template, several bucket layouts:
+// every `le` of vLLM's own layout for the same metric is present (a vLLM dashboard reads these unchanged), with extra
+// bounds where B-Line's values sit (inter-token gaps of a few ms, queue times near zero) so histogram_quantile has
+// a bucket narrower than the value it reads. observe() is a short linear scan and three adds: it runs on the engine
+// thread, outside any lock (tests/test_metrics_hist_host.cpp measures it).
+template <const double* B, int N>
+struct HistogramT {
+  static constexpr int kBounds = N;
+  static constexpr const double* bounds = B;
+  uint64_t bucket[N + 1] = {};  // per bucket (not cumulative); the last one is +Inf
   double sum = 0;
   uint64_t count = 0;
-  void observe(double seconds) {
+  void observe(double v) {
     int i = 0;
-    while (i < kBounds && seconds > bounds[i]) ++i;
+    while (i < N && v > B[i]) ++i;
     ++bucket[i];
-    sum += seconds;
+    sum += v;
     ++count;
   }
 };
+
+inline constexpr double kBoundsLegacy[] = {0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300};
+// time to first token / prefill time: vLLM's 0.001 .. 2560 plus a bound about every 12 % from 0.1 s to 10 s, so a
+// percentile read off the histogram is within a few % of the value it stands for
+inline constexpr double kBoundsTtft[] = {0.001, 0.005, 0.01, 0.02, 0.04, 0.06, 0.08, 0.1, 0.125, 0.15, 0.175, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5,
+                                         0.6,   0.7,   0.75, 0.8,  0.9,  1,    1.25, 1.5, 1.75,  2,   2.5,  3,   3.5,  4,   5,   6,   7.5, 10,
+                                         12.5,  15,    20,   30,   40,   60,   80,   120, 160,   320, 640,  2560};
+// end-to-end and queue time: vLLM's 0.3 .. 7680 plus 0.001 .. 0.2 (a queue time is mostly 0) and the same 12 % steps from 0.3 s to 15 s
+inline constexpr double kBoundsRequest[] = {0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1, 1.25, 1.5, 1.75, 2, 2.5, 3,
+                                            4,     5,     6,    7.5,   10,   12.5, 15, 20,  25,  30,  40,  50,  60,  90,  120, 180, 240, 360, 480, 960, 1920, 7680};
+// inter-token latency and time per output token: every ms from 1 to 50, then vLLM's bounds
+inline constexpr double kBoundsItl[] = {0.001, 0.002, 0.003, 0.004, 0.005, 0.006, 0.007, 0.008, 0.009, 0.01,  0.011, 0.012, 0.013, 0.014, 0.015, 0.016,
+                                        0.017, 0.018, 0.019, 0.02,  0.021, 0.022, 0.023, 0.024, 0.025, 0.026, 0.027, 0.028, 0.029, 0.03,  0.031,
+                                        0.032, 0.033, 0.034, 0.035, 0.036, 0.037, 0.038, 0.039, 0.04,  0.041, 0.042, 0.043, 0.044, 0.045, 0.046,
+                                        0.047, 0.048, 0.049, 0.05,  0.075, 0.1,   0.15,  0.2,   0.3,   0.4,   0.5,   0.75,  1,     2.5,
+                                        5,     7.5,   10,    20,    40,    80};
+// tokens per request (prompt, generated): 1.5 steps per octave up to 2^20
+inline constexpr double kBoundsTokens[] = {1,    2,    3,     4,     6,     8,     12,    16,    24,    32,    48,    64,     96,
+                                           128,  192,  256,   384,   512,   768,   1024,  1536,  2048,  3072,  4096,  6144,   8192,
+                                           12288, 16384, 24576, 32768, 49152, 65536, 98304, 131072, 196608, 262144, 393216, 524288, 786432, 1048576};
+template <class T, size_t N> constexpr int bounds_count(const T (&)[N]) { return static_cast<int>(N); }
+
+using Histogram = HistogramT<kBoundsLegacy, bounds_count(kBoundsLegacy)>;      // the request-prepare histogram (seconds, legacy layout)
+using TtftHistogram = HistogramT<kBoundsTtft, bounds_count(kBoundsTtft)>;
+using RequestHistogram = HistogramT<kBoundsRequest, bounds_count(kBoundsRequest)>;
+using ItlHistogram = HistogramT<kBoundsItl, bounds_count(kBoundsItl)>;
+using TokensHistogram = HistogramT<kBoundsTokens, bounds_count(kBoundsTokens)>;
+
+template <class H>
+inline void merge_histogram(H& to, const H& from) {
+  for (int i = 0; i <= H::kBounds; ++i) to.bucket[i] += from.bucket[i];
+  to.sum += from.sum;
+  to.count += from.count;
+}
 
 // Counters are monotonic; the server exports them as Prometheus metrics.
 struct Stats {
@@ -190,9 +228,17 @@ struct Stats {
   // Tier-2 reloads whose record had moved in the index between its choice and its reload (place's own evictions wrote
   // records first); before c558 the reload took whatever record then stood at the old place.
   uint64_t spill_index_moved = 0;
+  // Writes of the Tier-2 index (index.bin, on its own thread) that failed: the file kept the last index written.
+  uint64_t spill_index_write_failures = 0;
   // Request timing, from submit(): time in the queue, admission to the first token
   // (prefill), submit to the first token (TTFT), submit to the last event.
-  Histogram queue_time, prefill_time, ttft, e2e;
+  RequestHistogram queue_time, e2e;
+  TtftHistogram prefill_time, ttft;
+  // Gap between one step's tokens for a request and its previous step's (the first token is the TTFT's; one sample per
+  // request per step, whatever the number of tokens the step kept), the mean time per output token of each finished
+  // request ((last - first token) / (tokens - 1)), and the prompt and generated tokens of each finished request.
+  ItlHistogram itl, tpot;
+  TokensHistogram prompt_len, generation_len;
   // Every submitted request's last event by reason, indexed by Finish (queue cancels and
   // queue-deadline expiries included, so the sum is all requests that ended).
   static constexpr int kFinishKinds = 6;

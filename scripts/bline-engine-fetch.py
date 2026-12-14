@@ -133,7 +133,8 @@ def valid_relpath(p):
 
 def validate_manifest(m, allow_placeholder=False):
     """Every problem with a release manifest (an empty list = well formed). Shape and 64-hex sha256 on every
-    hash field; with allow_placeholder the not-yet-published pin (release_tag PLACEHOLDER) is checked for shape only."""
+    hash field; with allow_placeholder the not-yet-published pin (release_tag PLACEHOLDER, or a git_describe that
+    says the build was never published) is checked for shape only."""
     if not isinstance(m, dict):
         return ["the manifest is not a JSON object"]
     errs = []
@@ -141,6 +142,9 @@ def validate_manifest(m, allow_placeholder=False):
         errs.append("schema_version is %r, this tool understands %d" % (m.get("schema_version"), SCHEMA))
     if m.get("release_tag") == "PLACEHOLDER" and not allow_placeholder:
         errs.append("release_tag is PLACEHOLDER: the pinned release is not published yet")
+    gd = str(m.get("git_describe") or "")
+    if "not-published" in gd.lower() and not allow_placeholder:
+        errs.append("git_describe contains 'not-published': the pinned release is not published yet")
     for sec in ("target", "requirements", "toolchain", "tarball"):
         if not isinstance(m.get(sec), dict):
             errs.append("section %s is missing or not an object" % sec)
@@ -515,8 +519,10 @@ def cmd_fetch(a):
     os.makedirs(parent, exist_ok=True)
     download_with_resume(url, part, want, tb.get("size"), cap)
     if os.path.getsize(part) != tb["size"]:
+        # the size is measured before the .part is deleted, so the message below names the real byte count, not -1
+        actual_size = os.path.getsize(part)
         os.remove(part)
-        raise FetchError("the tarball is %d bytes, the manifest says %d; the .part was deleted and %s is untouched" % (os.path.getsize(part) if os.path.exists(part) else -1, tb["size"], a.dest_build))
+        raise FetchError("the tarball is %d bytes, the manifest says %d; the .part was deleted and %s is untouched" % (actual_size, tb["size"], a.dest_build))
     ok, got = verify_sha256(part, want)
     if not ok:
         os.remove(part)

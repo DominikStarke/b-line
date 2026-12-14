@@ -1,11 +1,65 @@
 # B-Line: Qwen4 and Qwen3.8 on Intel Arc Pro, built on Xenithium
 
-> **Unofficial modified copy.** B-Line is Xenithium by Niluthon (upstream commit `ab8e45b8`) with changes for
-> Qwen4-35B-A3B, Qwen3.8-Flash-Next and Intel Arc Pro B70 cards, made in 2026 by nxtlvltech. It is not endorsed by Niluthon and
-> the changes have not been contributed upstream. What changed: [CHANGES.md](CHANGES.md); the Qwen4 port:
-> [docs/qwen4-35b-a3b.md](docs/qwen4-35b-a3b.md); Qwen3.8: [docs/qwen38.md](docs/qwen38.md); licence and notices: [LICENSE](LICENSE), [NOTICE](NOTICE). The title
-> and the sections below ("Qwen4-35B-A3B on Intel Arc Pro B70", "Qwen3.8-Flash-Next on Intel Arc Pro B70") are ours; the rest of this README is upstream's
-> (its heading was "Xenithium"), unchanged.
+> **Unofficial modified fork.** B-Line is [Xenithium](https://github.com/Niluthon/Xenithium) by **Niluthon** (Apache-2.0, upstream commit `ab8e45b8`) with changes for
+> Qwen4-35B-A3B, Qwen3.8-Flash-Next, and Intel Arc Pro GPUs, made in 2026 by nxtlvltech. It is not endorsed by Niluthon and
+> the changes have not been contributed upstream. What changed: [CHANGES.md](CHANGES.md) · Qwen4 port:
+> [docs/qwen4-35b-a3b.md](docs/qwen4-35b-a3b.md) · Qwen3.8: [docs/qwen38.md](docs/qwen38.md) · Licence and notices: [LICENSE](LICENSE), [NOTICE](NOTICE).
+> The title, Quick Start, and the B-Line sections below are ours; the rest of this README (from the Xenithium logo on) is upstream's (originally titled "Xenithium"), with minor B-Line additions noted inline.
+
+[Quick Start](#-quick-start) · [Connect your tools](docs/connect.md) · [Qwen4 results](#qwen4-35b-a3b-on-intel-arc-pro-b70-b-line) · [Qwen3.8 results](#qwen38-flash-next-on-intel-arc-pro-b70-b-line) · [Supported Models](#-supported-models) · [Docs](#-documentation-index)
+
+## 🚀 Quick Start
+
+Three steps on Ubuntu 26.04 (Linux 7.0+ `xe` driver) with 1 or more Intel Arc Pro B70 / B65 (32 GB) or B60 (24 GB) cards:
+
+### 1. Clone and preview the install plan
+
+```bash
+git clone https://github.com/nxtlvlyt/b-line && cd b-line
+scripts/install.sh --dry-run     # checks cards, RAM and disk; changes nothing
+```
+
+### 2. Install and start the server
+
+```bash
+scripts/install.sh               # driver, build, verified 4-bit Qwen4 (~45 GB) + drafter, serve; asks before downloads and sudo
+```
+
+Options: `--bits 8` (8-bit experts, ~60 GB, 2 cards recommended, 1 card ~152 tok/s), `--model qwen38` (Qwen3.8-Flash-Next, 4-card default with PCIe root-complex check), `--small-cards` (experimental 12–16 GB B580 / B50), `--from-source` (Qwen BF16 originals + local bake, ~190 GB disk). Step 1 prints measured speeds for your cards before downloading ([install.md](docs/install.md#which-model-the-table-in-step-1)).
+
+### 3. Open the web UI or connect your coding tools
+
+- **Web UI (`/ui`):** open `http://127.0.0.1:8000/ui` (or `http://127.0.0.1:8000/`, which redirects to `/ui`; `--ui-port` puts it on a separate loopback port and `--no-ui` skips it). Enter the key from `~/.local/share/bline/api-key` once per tab (kept in that tab only) for Chat, Status, Metrics, Setup, Models, and Benchmark.
+- **Coding tools & OpenAI API:** point clients at `http://127.0.0.1:8000/v1` with the Bearer key from `~/.local/share/bline/api-key` (mode 600, never printed). Ready-to-paste setups for Codex CLI, OpenCode, Cline, Continue, Open WebUI, Claude Code, Python, and `curl`: **[Connect your tools](docs/connect.md)**.
+- **Day-2 control:** `scripts/bline-ctl.sh status | ui | doctor | logs | update | stop | start` · Full installer guide: [docs/install.md](docs/install.md) · Manual path: [docs/b70-cookbook.md](docs/b70-cookbook.md).
+
+**Other platforms & safety:**
+
+- **Ubuntu 24.04:** Intel's oneAPI 2026.2 apt packages need `glibc 2.43` (Ubuntu 26.04; 24.04 has `glibc 2.39`). With a Linux 7.0+ kernel (`xe` driver), use the [Docker image](#-deployment--execution) (Ubuntu 26.04 inside the container, no oneAPI on the host). Testers have also reported native runs on Ubuntu 24.04.5 (see [Replications](#replications)), though that native path is reported-working only with exact install details unknown.
+- **Windows 11:** WSL2 + Docker: [docs/wsl.md](docs/wsl.md) (WSL2 mode sizes hot experts from total card memory, caps the KV pool at 128K, and keeps the idle card awake; from [a Reddit r/IntelArc B60 report](https://www.reddit.com/r/IntelArc/comments/1ygd7sl/comment/19tunbdefk536/); not tested by us on Windows).
+- **Is this safe?** The installer asks before every download and every `sudo`, pins every model and driver download to a fixed revision and checks the sha256 of every file, sends no telemetry, runs the server as you (not root) on `127.0.0.1` with a random API key, and `--dry-run` shows every step first. Full list of URLs and checks, and vulnerability reporting: [SECURITY.md](SECURITY.md).
+
+<details>
+<summary><b>Upstream Xenithium route (other models, Ubuntu host or Docker)</b></summary>
+
+Ubuntu host (requires Intel oneAPI):
+
+```bash
+scripts/install-deps.sh
+scripts/build-host.sh
+scripts/launch.sh
+```
+
+Docker (toolchain inside the container):
+
+```bash
+scripts/docker.sh build
+scripts/docker.sh up -d server
+```
+
+</details>
+
+---
 
 ## Qwen4-35B-A3B on Intel Arc Pro B70 (B-Line)
 
@@ -15,30 +69,31 @@
 DFlash2 drafter is RadixArk's ([Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2); not
 included here; its page now lists Apache-2.0, checked 8 Dec 2026). Qwen4-35B-A3B is Qwen's (Apache-2.0). No weights are shipped.
 
-**Optional drafter for agent and tool work: DBlaze-FT** ([nxtlvltech/DBlaze-FT-Qwen4-35B-A3B](https://huggingface.co/nxtlvltech/DBlaze-FT-Qwen4-35B-A3B), Apache-2.0; weights on Hugging Face, none here; works on **B-Line rc9 or later**, where B-Line is our modified fork of Niluthon's Xenithium). It is RadixArk's DFlash2 drafter ([Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), Apache-2.0) retrained on Qwen4 models' answers to NVIDIA's public prompts ([Nemotron-Agentic-v1](https://huggingface.co/datasets/nvidia/Nemotron-Agentic-v1) and [Nemotron-Post-Training-Dataset-v2](https://huggingface.co/datasets/nvidia/Nemotron-Post-Training-Dataset-v2), CC BY 4.0 on every trained row; Qwen4-35B-A3B by Alibaba Cloud's Qwen team, ThinkingCap by BottleCap AI). Same folder layout, same `config.json`: download it and set `DRAFTER=<folder>` (`XEN_DRAFTER_MODEL` for `serve-smallcard.sh` or `start-server.sh`); `--drafter-feat-tap 1` is required (`serve-1card.sh`, `serve-2card.sh` and `serve-smallcard.sh` pass it in B-Line rc9 or later). With ThinkingCap (BottleCap AI) int4 on 2 x B70, one user, it decodes +14.7 % faster on agent conversations (314.5 to 360.7 tok/s), +17.0 % on tool calls (335 to 392) and +6.1 % on short thinking-off replies (576.6 to 611.9), while chat, code, maths and prose with thinking on (-0.2 %) and sampled benchmark text (-0.2 % thinking on, +0.9 % thinking off) are flat; on stock Qwen4 and Swift, agent work gains +11.3 % and +8.2 %. Re-measured on B-Line rc9 (`a7e4885`) with the method of the speed charts (mostly thinking-off chat, code, maths and stories), 1-user and T 0.6 rows read -0.9 % to +3.3 % against RadixArk's drafter on 1 and 2 cards, within noise (a 2-card 16-user benchmark row read -3.3 % under CPU contention and 1,075 vs 1,078 tok/s, -0.25 %, alone). Replies are identical byte for byte. RadixArk's drafter stays the default. Other engines load it as-is but need the same feature tap for this speed-up (not measured there). Tables, credits and steps: [docs/drafting.md](docs/drafting.md#dblaze-ft-a-drafter-tuned-for-agent-and-tool-work-optional).
-
 | | 2 cards | 1 card |
 |---|---:|---:|
 | 1 user, decode | 439-443 tok/s | 334 tok/s |
 | 16 users at once, total | 1,122 tok/s | 773 tok/s |
-
-**Against upstream Xenithium v0.1.0** (Niluthon's release of 8 Dec 2026, run on the same two cards, same day, same checkpoint and drafter, one bench binary): on pure writing Qwen4 on 2 cards is tied with upstream at 1-16 users; on normal answers B-Line is tied at 1-2 users and 3-8 % behind at 4-16 users (the larger of 3 % and the run-to-run spread decides "tied"); with upstream's context set to 1M tokens, as ours is, normal answers read 5.9 % behind at 4 users, tied at 8 and 3.6 % behind at 16. Each side ran its own thinking setting, so the normal-answers rows are not a like-for-like thinking comparison. We do not claim to be faster there.
-
-### 12 GB and 16 GB cards (experimental)
-
-Qwen4 also runs on one 12 GB or 16 GB Arc card (B580, Pro B50) by keeping most experts in host RAM, with the DFlash 2 drafter on: `scripts/install.sh --small-cards`, or `SMALL=12|16 scripts/b70/serve-smallcard.sh`. **Measured on a 32 GB Arc Pro B70 capped to each class's memory (not on a native small card):** 16 GB class 152-270 tok/s for one user depending on the text (210 on a mixed benchmark, peak VRAM 15.6 GiB), 12 GB class 101-159 tok/s (137 mixed, peak 11.6 GiB), answer quality 97.1 % on our test set, the same as the uncapped card. A native B580 or Pro B50 has less memory bandwidth than a B70, so expect lower speeds there; reports welcome. The idea of running this model on small cards with experts in host RAM is Xe Serve's (Apache-2.0). Details, the VRAM budget and the host RAM needed (about 45 GiB): [docs/SMALLCARD.md](docs/SMALLCARD.md).
-
-*Which run is which:* the table, the picture above and the cookbook figures (439-443 / 1,122) are from our early hand-started measurements on the first Qwen4 build. For rc3 the same-script re-measure on the unified engine reads 440 tok/s (2 cards) and 323 (1 card) for one user, against 432 and 322 for rc2's own chart run; the rc2 card gate read 1,060 for 16 users on 2 cards (a busier box than the hand-started run) and the rc3 gate 1,123 against rc2's 1,119. Treat these as the same speed, not a gain.
 | longest prompt tested | 1M tokens | 192K tokens |
 | 1 user, drafter off / on (one card, 18 runs, same text) | | 141 / 322 tok/s (median) |
 
 4-bit experts, int8 dense weights, int8 / int4 KV cache, 16 slots, 1M context, vision on, measured 4 Dec 2026 on
 2 x Arc Pro B70 with Intel compute-runtime 26.44.
 
+*Which run is which:* the table, the picture above and the cookbook figures (439-443 / 1,122) are from our early hand-started measurements on the first Qwen4 build. For rc3 the same-script re-measure on the unified engine reads 440 tok/s (2 cards) and 323 (1 card) for one user, against 432 and 322 for rc2's own chart run; the rc2 card gate read 1,060 for 16 users on 2 cards (a busier box than the hand-started run) and the rc3 gate 1,123 against rc2's 1,119. Treat these as the same speed, not a gain.
+
+**Against upstream Xenithium v0.1.0** (Niluthon's release of 8 Dec 2026, run on the same two cards, same day, same checkpoint and drafter, one bench binary): on pure writing Qwen4 on 2 cards is tied with upstream at 1-16 users; on normal answers B-Line is tied at 1-2 users and 3-8 % behind at 4-16 users (the larger of 3 % and the run-to-run spread decides "tied"); with upstream's context set to 1M tokens, as ours is, normal answers read 5.9 % behind at 4 users, tied at 8 and 3.6 % behind at 16. Each side ran its own thinking setting, so the normal-answers rows are not a like-for-like thinking comparison. We do not claim to be faster there.
+
+**Optional drafter for agent and tool work: DBlaze-FT** ([nxtlvltech/DBlaze-FT-Qwen4-35B-A3B](https://huggingface.co/nxtlvltech/DBlaze-FT-Qwen4-35B-A3B), weights on Hugging Face, none here). It is a retrain of RadixArk's `Qwen4-35B-A3B-Dflash2` base drafter (Apache-2.0) on answers from the Qwen team's Qwen4-35B-A3B models to NVIDIA's public datasets (Nemotron-Agentic-v1 and Nemotron-Post-Training-Dataset-v2, CC BY 4.0). Same folder layout, same `config.json`: download it and set `DRAFTER=` (`XEN_DRAFTER_MODEL`); `--drafter-feat-tap 1` is required (the serve scripts pass it). Measured with BottleCap's ThinkingCap int4 checkpoint on 2 x B70, one user, it decodes about 15 % faster on agent conversations (314 to 361 tok/s) and 17 % on tool calls (335 to 392), 6 % on short thinking-off replies, and at the same speed on chat, code, maths and prose with thinking on and on sampled benchmark text; on stock Qwen4 and Swift agent work gains 11 % and 8 %. Re-measured on rc9 with the method of the speed charts (mostly thinking-off chat, code and maths), it reads -1 % to +3 % against RadixArk's drafter on 1 and 2 cards, within noise. Replies are identical. RadixArk's drafter stays the default. Other engines load it as-is but need the same feature tap for this speed-up (not measured there). Tables and steps: [docs/drafting.md](docs/drafting.md#dblaze-ft-a-drafter-tuned-for-agent-and-tool-work-optional).
+
+### 12 GB and 16 GB cards (experimental)
+
+Qwen4 also runs on one 12 GB or 16 GB Arc card (B580, Pro B50) by keeping most experts in host RAM, with the DFlash 2 drafter on: `scripts/install.sh --small-cards`, or `SMALL=12|16 scripts/b70/serve-smallcard.sh`. **Measured on a 32 GB Arc Pro B70 capped to each class's memory (not on a native small card):** 16 GB class 152-270 tok/s for one user depending on the text (210 on a mixed benchmark, peak VRAM 15.6 GiB), 12 GB class 101-159 tok/s (137 mixed, peak 11.6 GiB), answer quality 97.1 % on our test set, the same as the uncapped card. A native B580 or Pro B50 has less memory bandwidth than a B70, so expect lower speeds there; reports welcome. The idea of running this model on small cards with experts in host RAM is Xe Serve's (Apache-2.0). Details, the VRAM budget and the host RAM needed (about 45 GiB): [docs/SMALLCARD.md](docs/SMALLCARD.md).
+
+- [docs/connect.md](docs/connect.md): connect Codex CLI, OpenCode, Cline, Continue, Open WebUI, Claude Code (via proxy), Python, and `curl` to B-Line's OpenAI-compatible API and key file.
 - [docs/install.md](docs/install.md): `scripts/install.sh`, one command from a fresh box to a served model (1-8 cards).
   Day-2: `scripts/bline-ctl.sh update` upgrades transactionally (stages the new engine first, smoke-tests it, rolls
   code, engine binaries and the running stack back on any failure); `check-settings` / `reset-settings` handle the
-  saved settings. See docs/install.md, "Updating B-Line" and "Resetting saved settings".
+  saved settings. See [docs/install.md](docs/install.md), "Updating B-Line" and "Resetting saved settings".
 - [docs/troubleshooting.md](docs/troubleshooting.md): slow with many users, slow first token, x1 in `lspci`, chipset slots, kernel, containers, RAM, installer problems.
 - [docs/b70-cookbook.md](docs/b70-cookbook.md): build, bake, serve on 1 or 2 cards, bench, every result, known limits (the manual path).
 - [docs/drafting.md](docs/drafting.md): the DFlash2 drafter, our loader / feature-tap / serving changes around it,
@@ -110,47 +165,14 @@ the issues (#1's second run in its follow-up on r/LocalLLM; the single B60 on r/
 | Ryzen 5 5600 desktop, 46 GiB RAM, card also drives the display, built from source, `serve-1card.sh`, 1M pool / 16 slots | 1 x Arc Pro B70 (x16) | 7.0.0-34 (Ubuntu 24.04.5) | 217-370 by task (temperature 0); ~300 in a long agent session at 40-80K context | not run | 5,926 at ~10K, 5,552 at 134K | [#5](https://github.com/nxtlvlyt/b-line/issues/5) |
 | HP Z6 G4 workstation, Xeon Gold 6230R, 192 GB DDR4-2933, PCIe 3.0 x16 to each card, runtime 26.44.40734.8 (unpacked), oneAPI 2026.2.1, 8-bit model, `serve-2card.sh` (1M context, 16 slots), thinking off | 2 x Arc Pro B70 | 7.0.0-44 (Ubuntu 26.04) | 400 (175 with the drafter off; `reproduce.sh` median 331 over 18 runs, 217-516) | 829 (554 at 4 users) | 10,300-10,400 from 8K to 64K | [#9](https://github.com/nxtlvlyt/b-line/issues/9) |
 | i5-14400, Proxmox VM with GPU passthrough, 256K, one slot | 1 x Arc Pro B70 | Ubuntu 26.04 (VM) | chat 227, code 314, maths 502, agent 269 (136 with the drafter off, flat to 258K) | not run (one slot) | 6,690 at 8K to 5,621 at 258K | Reddit |
+| AMD EPYC 9115 (16 cores), 128 GB, Proxmox VM (12 cores, 64 GB) with PCIe passthrough of both cards | 2 x Arc Pro B70 (ASUS) | Ubuntu Server 26.04 (VM) | 451 (agent mix 424) | 1,210 (89.9 each) | 11,587-12,062 flat from 2K to 128K | [#20](https://github.com/nxtlvlyt/b-line/issues/20) |
 
-Quality checks: 34/34 on #1, #2 and #4, 34/34 in 10 of 10 reruns on #9 (5 with the prefix cache off, 5 with it on and warm; one earlier 33/34 with the cache on is being looked into), 33/34 on the single B60, 107/107 of the Proxmox tester's own checks (99/99 repeat runs byte-identical). On 24 GB cards all experts fit on two cards; one card holds fewer, so speed drops more. #1's prompt-read numbers with the switches are within 0.3-1.9 % of ours on x8
+Quality checks: 34/34 on #1, #2 and #4, 34/34 on #20, 34/34 in 10 of 10 reruns on #9 (5 with the prefix cache off, 5 with it on and warm; one earlier 33/34 with the cache on is being looked into), 33/34 on the single B60, 107/107 of the Proxmox tester's own checks (99/99 repeat runs byte-identical). On 24 GB cards all experts fit on two cards; one card holds fewer, so speed drops more. #1's prompt-read numbers with the switches are within 0.3-1.9 % of ours on x8
 slots, and on kernel 7.0.0-44 `XEN_UNCOMPRESSED=none` changed nothing in #1's control run (no driver compression there).
 Their setup snags led to the script fixes in [UPDATES.md](UPDATES.md) (5 Dec).
 Tried it on another card or board? Please open an issue with your hardware, kernel, runtime and `xenithium-bench` output.
 
 ---
-
-<div align="center">
-
-
-<h1>
-    <img src="media/logo.svg" alt="Xenithium" width="420" />
-</h1>
-
-<p><strong>Run local LLMs on Intel® Arc™ Pro B70, B65, and B60 GPUs</strong><br>
-Xenithium is a Linux C++20 inference engine and OpenAI-compatible server, with 1-, 2-, and 4-GPU performance results on Arc Pro B70.</p>
-
-<p align="center">
-  <a href="#-support--donations">
-    <img src="https://img.shields.io/badge/💖_Support_Development-Donate_Crypto-ff3366?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Support & Donate" />
-  </a>
-</p>
-
-<p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=for-the-badge" alt="License"></a>
-  <a href="https://en.wikipedia.org/wiki/C%2B%2B20"><img src="https://img.shields.io/badge/C%2B%2B-20-00599C.svg?style=for-the-badge&logo=c%2B%2B" alt="C++20"></a>
-  <a href="https://www.intel.com/content/www/us/en/developer/tools/oneapi/overview.html"><img src="https://img.shields.io/badge/Compute-SYCL%20%2F%20ESIMD-0071C5.svg?style=for-the-badge&logo=intel" alt="Intel SYCL"></a>
-  <a href="https://www.intel.com/content/www/us/en/products/details/discrete-gpus/arc.html"><img src="https://img.shields.io/badge/Hardware-Arc%20Pro%20B--Series-0071C5.svg?style=for-the-badge" alt="Hardware"></a>
-  <a href="compose.yaml"><img src="https://img.shields.io/badge/Docker-Ready-2496ED.svg?style=for-the-badge&logo=docker&logoColor=white" alt="Docker"></a>
-</p>
-
-<p align="center">
-  <a href="#-quick-start"><b>Quick Start</b></a> •
-  <a href="#-performance-benchmarks"><b>Performance</b></a> •
-  <a href="#-supported-models"><b>Supported Models</b></a> •
-  <a href="#-documentation-index"><b>Docs</b></a> •
-  <a href="#-support--donations"><b>Donate</b></a>
-</p>
-
-</div>
 
 ## Qwen3.8-Flash-Next on Intel Arc Pro B70 (B-Line)
 
@@ -167,7 +189,7 @@ Community reports with other inference engines see roughly **~85 tok/s on 1x Arc
 4 cards**. On **4x Arc Pro B70 in one PCIe root complex**, B-Line measured **~250 tok/s for 1 user on normal answers (311 on pure writing) / 746 tok/s for 16 users together / 935
 tok/s for 64 users together** (8 Dec 2026: all 58.03 GiB of symmetric int4 experts in VRAM, `int8-v4` KV cache, DFlash 2
 drafter, 64 slots). The 746 / 935 figures are from our earlier preview card gate (8 Dec); the 1-user figures are medians of the 8 Dec parity run, taken while other jobs
-kept the box busy. The rc3 gate (8 Dec 2026, Eastern) read 247 tok/s on normal answers and 310 on pure writing, about even with the previous build. An earlier build of ours read 298 tok/s for 1 user on a quiet box (7 Dec). Greedy output is identical to our production build (8 of 8 prompts). The rc4 gate (8 Dec 2026, Eastern; run on the build before the small-card code was added) read the same as rc3 within 2 % at 1, 4 and 16 users, normal answers and pure writing (one user, normal answers: 249 and 243 tok/s on two rc4 boots against 242 on rc3's one usable boot; 16 users 690-710 against 695). **Against upstream Xenithium v0.1.0** run on 4 cards the same day (rc3 build, ratios of total tok/s): normal answers 1.37-1.53 times upstream's at 8 and 16 users, pure writing 1.40 times at 16 users, and within noise at 1-4 users except pure writing at 2 users (about 6 % behind); each side ran its own thinking setting, so the normal-answers rows are not a like-for-like thinking comparison. This is part of the rc4 **prerelease** branch.
+kept the box busy. The rc3 gate (8 Dec 2026, Eastern) read 247 tok/s on normal answers and 310 on pure writing, about even with the previous build. An earlier build of ours read 298 tok/s for 1 user on a quiet box (7 Dec). Greedy output is identical to our production build (8 of 8 prompts). The rc4 gate (8 Dec 2026, Eastern; run on the build before the small-card code was added) read the same as rc3 within 2 % at 1, 4 and 16 users, normal answers and pure writing (one user, normal answers: 249 and 243 tok/s on two rc4 boots against 242 on rc3's one usable boot; 16 users 690-710 against 695). **Against upstream Xenithium v0.1.0** run on 4 cards the same day (rc3 build, ratios of total tok/s): normal answers 1.37-1.53 times upstream's at 8 and 16 users, pure writing 1.40 times at 16 users, and within noise at 1-4 users except pure writing at 2 users (about 6 % behind); each side ran its own thinking setting, so the normal-answers rows are not a like-for-like thinking comparison. Qwen3.8-Flash-Next is included in B-Line 1.0.0.
 
 > **Our own int4 checkpoint:** B-Line's int4 checkpoint ([`nxtlvltech/Qwen3.8-Flash-Next-B-Line-int4`](https://huggingface.co/nxtlvltech/Qwen3.8-Flash-Next-B-Line-int4)) is now on Hugging Face. The installer downloads Intel's public checkpoint by default (the speeds on this page were measured with it); to use ours, download it yourself and point `--model-dir` at the folder.
 
@@ -237,60 +259,6 @@ Xenithium is a Linux C++20 inference engine and OpenAI-compatible server, with 1
 </p>
 
 </div>
-
----
-
----
-
-## 🚀 Quick Start
-
-**Qwen4-35B-A3B on Arc Pro B70 / B65 / B60 (this port): one command.** On Ubuntu 26.04 with 1 or more cards (32 GB B70 / B65, or 24 GB B60 with a smaller KV pool and fewer hot experts on 1 card):
-
-```bash
-scripts/install.sh --dry-run     # shows every step, changes nothing
-scripts/install.sh               # checks, GPU driver, build, download of the pre-baked 4-bit model (~45 GB, sha256 checked — avoids
-                                 # the ~106 GB BF16 download on slow lines), serve; asks before downloads and sudo.
-                                 # --from-source: Qwen's BF16 originals + bake.sh instead (~190 GB of disk)
-scripts/install.sh --bits 8      # the 8-bit experts instead (2 cards per copy recommended, 1 card works at ~152 tok/s; ~60 GB download, sha256 checked)
-```
-
-**On Ubuntu 24.04?** Intel's oneAPI 2026.2 apt packages need `glibc 2.43` (Ubuntu 26.04; 24.04 has `glibc 2.39`). With a
-Linux 7.0+ kernel (`xe` driver) on Ubuntu 24.04, use the [Docker image](#-deployment--execution) (Ubuntu 26.04 inside
-the container, no oneAPI on the host). Testers have also reported native runs on Ubuntu 24.04.5 (see
-[Replications](#replications)), though that native path is reported-working only with exact install details unknown.
-
-It serves an OpenAI API with a generated key (file, never printed). With 3 or more cards it runs several copies behind a
-small router. A built-in localhost web chat and status page is served at `/ui` (the router's port with several copies,
-`--port + 1` with one copy; `--no-ui` skips it; the key is typed once per browser tab and kept only in that tab). Every
-step, flag and the card layouts (estimates marked as such): [docs/install.md](docs/install.md). The
-manual path, step by step: [docs/b70-cookbook.md](docs/b70-cookbook.md). **New:** run end to end once on real cards (two
-of our B70s, 5 Dec 2026; results in [docs/install.md](docs/install.md)), otherwise tested with fakes. If a step fails, the
-cookbook is the proven route, and an issue with the installer's output helps.
-
-**Is this safe?** The installer asks before every download and every `sudo`, pins every model and driver download to a fixed revision and checks the sha256 of every file, sends no telemetry, runs the server as you (not root) on `127.0.0.1` with a random API key, and `--dry-run` shows every step first. The full list of URLs and checks, and how to report a vulnerability: [SECURITY.md](SECURITY.md).
-
-The rest of this section is the upstream route for the other models. Choose a host install or Docker. The host route requires Intel oneAPI; Docker keeps the toolchain in the container.
-
-<details>
-<summary><b>Ubuntu host</b></summary>
-
-```bash
-scripts/install-deps.sh
-scripts/build-host.sh
-scripts/launch.sh
-```
-
-</details>
-
-<details>
-<summary><b>Docker</b></summary>
-
-```bash
-scripts/docker.sh build
-scripts/docker.sh up -d server
-```
-
-</details>
 
 ---
 
@@ -565,6 +533,8 @@ scripts/docker.sh logs -f server
 scripts/docker.sh down
 ```
 
+To reuse pre-fetched locked PPA `.deb` files during a container build (Podman only, as `docker build` has no `--volume`), pass `--build-arg XEN_DEPS_DEBS=/debs --volume /path/to/locked-debs:/debs:ro` to `podman build -t xenithium:beta -f docker/Dockerfile .`. This covers only the locked PPA `.deb` files; the Ubuntu and Intel apt packages in the same stages still need network access (or a local apt mirror). See [docs/install.md](docs/install.md).
+
 </details>
 
 ---
@@ -620,6 +590,11 @@ curl -s http://localhost:8000/v1/chat/completions \
 
 | Guide | Description |
 | :--- | :--- |
+| 🔌 [Connect Your Tools](docs/connect.md) | Connect Codex CLI, OpenCode, Cline, Continue, Open WebUI, Claude Code (via proxy), Python, and `curl` |
+| 🚀 [One-Command Installer](docs/install.md) | `scripts/install.sh` steps, flags, Web UI, day-2 updates, and LAN access |
+| 🤖 [Opt-In Agent & Workspace Tools](docs/agent.md) | Jailed workspace file tools with Plan (read-only) and Ask (approve diffs) modes; off by default |
+| 🌐 [Agent Web, Skills & MCP](docs/agent-web.md) | SSRF-safe web fetch/search, read-only `SKILL.md` skills, stdlib MCP client; off by default |
+| 🩺 [Troubleshooting](docs/troubleshooting.md) | Slow speeds, PCIe link widths, kernel 7.0 `xe` resets, containers, RAM, and WSL2 |
 | 📖 [Model Setup Guide](docs/models.md) | Checkpoint layouts, directory structures, and downloading steps |
 | ⚙️ [Server Environment & Flags](docs/server-env.md) | Complete reference of environment variables, CLI flags, and tuning parameters |
 | 🖥️ [Launcher TUI Guide](docs/launcher.md) | Interface navigation, diagnostics, and real-time monitoring |

@@ -12,8 +12,8 @@ installer downloads it from their page to your disk and never re-hosts it. Qwen4
 **Status:** tested on fake machines (fake PCI tree, fake downloads, fake build and servers: `tests/install/`), and run
 once for real (5 Dec 2026) on two Arc Pro B70 cards of our 12-card box, which serves other models on its other cards
 (`--pci` two cards, `--share-host`, existing model files with `--model-dir`). Steps 1-5 with `--no-serve`: checks 3 s,
-driver download and unpack 4 s, build with the host tests 9 min 21 s (16 jobs; 30 of 31 host tests passed, the one
-failure is the known thinking-budget-host), model and drafter found and checked in 1 s. Steps 6-7 then ran on the same
+driver download and unpack 4 s, build with the host tests 9 min 21 s (16 jobs; on that 5 Dec build 30 of 31 host tests
+passed before `thinking-budget-host` was fixed — all host gates pass in the current build), model and drafter found and checked in 1 s. Steps 6-7 then ran on the same
 two cards. Every number below was measured on our box, with the same bench and settings (xenithium-bench, concurrency,
 thinking off) as our hand-started server on those two cards:
 - One 2-card copy answered `/health` 26 s after its start. The smoke test passed, and requests without the key or with
@@ -39,6 +39,60 @@ scripts/install.sh               # asks before each download and each sudo step
 
 Run it as your own user, not with sudo: it asks for sudo itself for the few steps that need root, and refuses to run as
 root.
+
+Windows 11: `install.sh` sets up native Linux only (under WSL2 it stops and says so); run B-Line with Docker under WSL2
+instead: [wsl.md](wsl.md).
+
+### Which model: the table in step 1
+
+After it has found the cards (how many, B70 / B65 / B60 or a small card) and the free RAM, step 1 shows what this
+installer can set up on them and how fast each runs, **measured, with who measured it and where it is written**:
+
+```
+Models this installer can set up on 1 x Arc Pro B60, 120 GiB RAM free. Speeds are measured (the source is named), never estimated:
+   #   model                      cards/copy  copies   fits               1 user         many users               measured by (source)
+   1   Qwen4-35B-A3B 4-bit        1           1        yes                201-264 tok/s  273 tok/s at 16 users    testers (r/IntelArc; issue #6 on xenithium-bench quick) (README.md tester table; docs/b70-cookbook.md (#6, ufaf0052))
+   2   Qwen4-35B-A3B 8-bit        1           1        yes                not measured
+   3   Qwen3.8-Flash-Next 4-bit   1           1        needs 32 GB cards  not measured
+   Also shipped as presets, set up with scripts/bline-ctl.sh models install <id> (not by this installer), 1 user:
+     ...
+  ok    model: #1, Qwen4-35B-A3B 4-bit, 1 card(s) per copy (the default: the fastest measured that fits)
+```
+
+- The speeds come from `scripts/data/expected-speed.json`: every figure is quoted from the README, the cookbook or a
+  doc named in its row, and `tests/install/test-recommend.py` checks that every number is still in that document. A
+  model, card count or card type nobody measured reads **not measured**; mixed card types read **not measured (mixed
+  cards)**. Nothing is scaled or guessed.
+- "fits" uses the installer's own rules: Qwen3.8-Flash-Next needs 32 GB cards, the 10-16 GB cards take only the 4-bit
+  model on one card each, and the RAM per copy is the installer's (29 GiB for Qwen4, 3 GiB with the low-RAM settings,
+  59 GiB for an 8-bit copy on one card, 32 / 48 / 64 GiB for Qwen3.8 on 4 / 2 / 1 cards).
+- The default is the fitting choice with the highest measured 1-user speed. On every layout the installer knew before,
+  that is what it installed before (Qwen4-35B-A3B 4-bit, copies of 2 cards). In a real run on a terminal it asks
+  (Enter takes the default); with `--yes`, `--dry-run`, no terminal, or your own `--model` / `--bits` / `--copies-of`,
+  it does not ask, and your flags decide.
+
+### One 24 GB card
+
+On an Arc Pro B60 (24 GB) the installer writes its 24 GB settings into `copies.env` (`XEN_CONTEXT=131072 XEN_SLOTS=4
+XEN_KV_POOL_TOKENS=262144 XEN_RESERVE=1.6 XEN_VISION=0`; issue #6). For one card started by hand there are two presets,
+picked by name only:
+
+```bash
+PRESET=qwen4-35b-a3b-24gb CARD=0 DRAFTER=~/models-qwen4/Qwen4-35B-A3B-Dflash2 scripts/b70/serve-1card.sh
+PRESET=qwen4-35b-a3b-24gb-vision ...     # the same with image input
+```
+
+| preset | context and KV pool | vision | hot experts (a ceiling) | where the numbers come from |
+| --- | --- | --- | --- | --- |
+| `qwen4-35b-a3b-24gb` | 131,072 tokens (one pool, ~1.1 GiB), 4 slots | off | 9,500 of 10,240 | native B60, 262K pool: the engine kept 9,051-9,182 (issue #6, two testers); WSL2 B60 at 128K: 9,500 worked, all 10,240 ended in `DEVICE_LOST` (r/IntelArc) |
+| `qwen4-35b-a3b-24gb-vision` | the same | on (~0.9 GB) | 8,500 | WSL2 B60 with vision on: 8,500 safe (r/IntelArc) |
+
+Both keep `XEN_RESERVE=1.6`, the DFlash 2 drafter (from `serve-1card.sh`) and the recorded hot-expert ranking (about
+700-1,200 experts stay in host RAM, so which ones are hot matters). The hot count is a ceiling: the engine keeps the
+smaller of it and what fits, and says so in its log. Speed on one B60 (tester reports, not ours): 201 tok/s for one user
+and 273 for 16 together (r/IntelArc), 248-264 tok/s on `xenithium-bench run --suite quick` (issue #6). Not measured with
+these exact presets yet. A 32 GB host: add `XEN_PLE_RESIDENT=0 XEN_PREFIX_CACHE_GIB=3` ("Low-RAM hosts" below). The Arc
+Pro B65 is a 32 GB card: it takes the normal settings.
 
 ## Qwen3.8-Flash-Next (`--model qwen38`)
 
@@ -67,7 +121,7 @@ fails, fix the line marked `STOP` and run the same command again: finished steps
 | 1 | checks | OS, kernel (7.0 or newer, `xe` driver), the cards (by PCI id: B70 `e223`, B65 `e222`, B60 `e211`; 24 GB B60 cards are accepted with a plain note about the smaller KV pool and fewer hot experts on 1 card; `--pci` picks exact ones), slot link at the root port, access to `/dev/dri/renderD*` (the render group), RAM, memlock hard limit (warns if under 24 GiB so the 21 GB PLE table can be `mlock`ed), disk (a download that stopped half way counts what it has), Docker or host mode, free cards (no other program has their render node open), other GPU programs on the machine (a `xenithium-server` B-Line did not start, or any program with another card open: a stop unless `--share-host`), free ports. Every miss gets a plain explanation. | nothing changed |
 | 2 | runtime | Intel compute-runtime 26.44.40734.8 + IGC 2.43.9 + gmmlib 22.10.2 unpacked into `~/neo-26.44.40734.8` by `scripts/b70/get-neo-26.44.sh` (sha256 checked, not installed system-wide). Compile tools (cmake, ninja, git, a C++ compiler). Level Zero loader: the system one when its headers are there too (`libze1` + `libze-dev`), else built from source into `~/ze-loader-1.34.0` (`build-ze-loader.sh`). oneAPI 2026.2: found automatically (umbrella or component layout, or the folder `XEN_ONEAPI` names: an umbrella folder, or a conda / pip environment with `bin/icpx` and `lib/`); oneDNN's library and its headers are checked too (a conda environment often has `libdnnl.so` without the headers: point `XEN_DNNL_ROOT` at a oneDNN 3.13 install). If oneAPI is missing, it explains how to get it from Intel's apt repository and offers to run `scripts/install-deps.sh` (see "What needs root"). | downloads (asked); sudo only for oneAPI or build tools (asked, with the reason) |
 | 3 | build | Compiles with oneAPI and runs the CPU tests (`scripts/b70/build.sh --test`, log in `~/.local/share/bline/logs/build.log`), **or**, when a prebuilt engine is pinned and built for exactly this NEO compute runtime and oneAPI release, downloads and verifies that instead (see "Prebuilt engine"). `--build-from-source` always compiles. | 10-20 minutes compiling; a download otherwise |
-| 4 | model | Finds model files by content (see `--model-dir`), else by default downloads our pre-baked 4-bit model `nxtlvltech/Qwen4-35B-A3B-B-Line-int4` (about 45 GB) at a pinned revision (`--bits 8`: the 8-bit one, see "8-bit experts" below); with `--from-source`, or while no revision is pinned in `install.sh` (it then says so and does this), it downloads `Qwen/Qwen4-35B-A3B` at revision `849378c8db0d` (about 106 GB) and bakes it in step 5. The drafter `RadixArk/Qwen4-35B-A3B-Dflash2` at `cb9d9b218715` (0.8 GB) always comes from RadixArk's page. Everything is fetched with the `hf` command. Downloads resume; every file is checked against `scripts/data/*.sha256`, and a check that failed is run again on the next run (a bad file of its own download stops the install until you delete it; files you gave with `--model-dir` only get a warning). The pre-baked model is downloaded into `<model folder>.part` and used only after all of this holds: it has no links and no file that is not in `scripts/data/qwen4-35b-a3b-bline-int4.sha256`, its own `SHA256SUMS` is identical to that list, `config.json` has the 4-bit format this installer reads (`xenithium_bake` `autoround-gpu-public-q4-g128` or `rtn`, `ple_embedding_dtype` `int8`), this checkout contains the commit `ca440bc` that added the format (when it is a git checkout), and every file's sha256 matches. Then the folder is renamed into place, so a stopped or damaged download is never taken for a finished model. With a BF16 source or a baked model already on disk (`--model-dir`), nothing is downloaded for the model. | downloads (asked); `hf` (`pipx install huggingface_hub`, no sudo) |
+| 4 | model | Finds model files by content (see `--model-dir`), else by default downloads our pre-baked 4-bit model `nxtlvltech/Qwen4-35B-A3B-B-Line-int4` (about 45 GB) at a pinned revision (`--bits 8`: the 8-bit one, see "8-bit experts" below); with `--from-source`, or while no revision is pinned in `install.sh` (it then says so and does this), it downloads `Qwen/Qwen4-35B-A3B` at revision `849378c8db0d` (about 106 GB) and bakes it in step 5. The drafter `RadixArk/Qwen4-35B-A3B-Dflash2` at `cb9d9b218715` (0.8 GB) always comes from RadixArk's page. Everything is fetched by the native downloader `scripts/bline-fetch.py` (Python 3 standard library: no `pipx`, no `hf`); `--downloader hf` and `--from-source` use the Hugging Face CLI instead. Downloads resume; every file is checked against `scripts/data/*.sha256`, and a check that failed is run again on the next run (a bad file of its own download stops the install until you delete it; files you gave with `--model-dir` only get a warning). The pre-baked model is downloaded into `<model folder>.part` and used only after all of this holds: it has no links and no file that is not in `scripts/data/qwen4-35b-a3b-bline-int4.sha256`, its own `SHA256SUMS` is identical to that list, `config.json` has the 4-bit format this installer reads (`xenithium_bake` `autoround-gpu-public-q4-g128` or `rtn`, `ple_embedding_dtype` `int8`), this checkout contains the commit `ca440bc` that added the format (when it is a git checkout), and every file's sha256 matches. Then the folder is renamed into place, so a stopped or damaged download is never taken for a finished model. With a BF16 source or a baked model already on disk (`--model-dir`), nothing is downloaded for the model. | downloads (asked); `python3` only (the native downloader needs no `pipx` and no `hf` CLI; `--downloader hf` or `--from-source` needs the Hugging Face CLI installed yourself) |
 | 5 | bake | Skipped with the pre-baked model. Otherwise `scripts/b70/bake.sh`: the 4-bit model, CPU only, about 4 minutes, about 80 GB of disk (`--bits 8`: `BITS=8`, about 2 minutes, about 107 GB). It never writes into a folder that holds another model. Then the card clock settings of cookbook 6b are shown and applied only if you agree, to the cards in use only (root, not permanent; a rerun after a reboot sets them again; the old values are saved once for `--uninstall`). | sudo only for 6b (asked) |
 | 6 | serve | Makes the API key file, matches the cards to Level Zero numbers (and warns when a 2-card pair has no peer access), writes the layout, stops what an earlier run started and starts the copies through `scripts/bline-ctl.sh` (with one copy it also starts the web dashboard there, unless `--no-ui`), waits for each `/health`. A rerun with the same layout and every copy healthy restarts nothing. | |
 | 7 | router + smoke test | With more than one copy, starts the router. Asks one question through it, checks that a request without the key is refused, prints the URL, the key file path and how to stop and start. | |
@@ -105,7 +159,7 @@ If something goes wrong, see [troubleshooting.md](troubleshooting.md).
 | `--from-source` | do not download the pre-baked model: download Qwen's BF16 originals (about 106 GB) and bake them here with `scripts/b70/bake.sh`, as before. The 8-bit pre-baked files were built from Qwen's originals with that script (round-to-nearest, no calibration data), so `--bits 8 --from-source` rebuilds them: compare the result with `qwen4-35b-a3b-bline-int8.sha256`. The 4-bit pre-baked experts are GPU-calibrated (AutoRound, public data only) and are better than what this script bakes (round-to-nearest); `--from-source` gives the plain round-to-nearest model, whose files differ from `qwen4-35b-a3b-bline-int4.sha256`. |
 | `--low-ram MODE` | `auto` (default), `on` or `off`. On a qwen4 host with less than 40 GiB of RAM, `auto` writes `XEN_PLE_RESIDENT=0` and `XEN_PREFIX_CACHE_GIB=3` into `copies.env` and prints that it did, with the reason; `on` and `off` force the choice. See "Low-RAM hosts". |
 | `--build-from-source` | compile the engine here even when a prebuilt one is pinned and fits (see "Prebuilt engine" and "Building from source"). Over an engine that came from a prebuilt release it compiles again and drops the prebuilt marker. Not the same as `--from-source`, which is about the model files. |
-| `--downloader hf\|native` | the pre-baked model download: `hf` (default, the Hugging Face tool) or `native` (`scripts/bline-fetch.py`: progress and ETA, resume, mirror fallback, sha256 of every file as it arrives; see "Downloads"). |
+| `--downloader hf\|native` | the model and drafter download: `native` (default, `scripts/bline-fetch.py`: no `pipx`/`hf` required, progress and ETA, resume, mirror fallback, sha256 of every file as it arrives; see "Downloads") or `hf` (the Hugging Face CLI, also used for `--from-source`). |
 | `--import-dir DIR` | repeatable. Look in DIR for model files you already have (any file name, any folder, a Hugging Face cache `blobs/` folder works) and use them; only what is missing is downloaded. Found by size first, then sha256; nothing in DIR is changed. Implies the native downloader. |
 | `--mirror NAME` | native downloader: use only this mirror from `scripts/data/mirrors.json`. A third-party mirror is used only when you name it. |
 | `--force` | run the driver and build steps again (the model files and the bake are found by content) |
@@ -135,14 +189,36 @@ before anything is downloaded:
 - the NEO compute runtime on this machine (the `neo-<version>` folder step 2 unpacked) is the one the engine was built
   against (26.44), and the oneAPI release is the one it was built with (2026.2): an unknown or different version means
   "compile";
-- the CPU architecture, the kernel (7.0 or newer), glibc (2.39 or newer) and the GPU device ids match;
-- the pin is a real release. rc8 ships the pin as `PLACEHOLDER`: rc8 changes the engine (the prefill crash fix), so the
-  published rc7 engine would be the wrong one, and until an engine built from rc8 is published every install and every
-  `bline-ctl.sh update` compiles. (rc7.1 pinned the engine built from the tag `bline-rc7`, release asset
-  `bline-engine-v0.7.0-rc7-linux-x86_64-bmg-neo26.44.tar.gz`, NEO 26.44.40734.8, oneAPI 2026.2.)
+- the CPU architecture, the kernel (7.0 or newer), glibc (2.39 or newer) and the GPU device ids match (the pin names
+  the Arc Pro B70 `e223`, the B65 `e222` and the B60 `e211`);
+- the pin names a release that is really published. **The pin this checkout ships is not published yet:** it is the
+  `PLACEHOLDER` pin (`release_tag`, `git_commit` and `git_describe` all `PLACEHOLDER`, every sha256 64 zeros, every
+  size 0, `built_utc` 1970-01-01T00:00:00Z), because there is no 1.0 tarball to pin yet. `bline-engine-fetch.py
+  validate` refuses it strictly (exit 1) and accepts it for shape only with `--allow-placeholder`, and a pin whose
+  `git_describe` says `not-published` (a local test build) is refused the same way. `install.sh` then prints
+  `engine: no prebuilt engine published yet (...): compiling from source` and compiles here, instead of starting a
+  download that would 404. The release CI workflow (`ci/release-artifacts.yml`) lands in `.github/workflows/` in a
+  follow-up; until prebuilt downloads are published, `install.sh` builds from source. Once published, a release asset
+  (built from the engine source with Intel's icpx) replaces this
+  pin by copying `dist/<tarball>.manifest.json` over it ([releasing.md](releasing.md) step 2).
+  (rc7.1 pinned the engine built from the tag `bline-rc7`, release
+  asset `bline-engine-v0.7.0-rc7-linux-x86_64-bmg-neo26.44.tar.gz`, NEO 26.44.40734.8, oneAPI 2026.2; that pin is kept
+  as a test fixture, `tests/install/engine-release-rc7.json`.)
 
 If any of it fails the installer says why in one line (`engine: no usable prebuilt engine (...): compiling from source`)
-and compiles. Step 2 still wants oneAPI 2026.2: the prebuilt path saves the compile, not the toolchain check.
+and compiles. When the pin does fit, the installer asks the same question at the start of step 2 and then installs the
+**runtime libraries only**: no oneAPI compiler (`icpx`) and no build tools (`cmake`, `ninja`, `g++`) are added and no
+sudo is asked. A **fresh Ubuntu 26.04 host** with no oneAPI at all is handled the same way: the strict check cannot
+know a version that is not installed yet, so step 2 asks the same question with `--lenient-versions` (only an unknown
+or missing version becomes a warning; a mismatched CPU, OS, kernel, glibc, GPU or NEO release, and an unpublished or
+`PLACEHOLDER` pin, are still refused), and when the host fits it installs the **runtime libraries only** through one
+`sudo` step — `scripts/install-deps.sh --runtime` (Intel's oneAPI runtime without the compiler, plus `libze1` for
+`libze_loader.so.1`) — skips the build tools (`git`, `cmake`, `ninja`, `g++`) and the `ze-loader` compile, then
+re-checks the strict verdict before step 3 downloads. Zero `sudo` still applies when the oneAPI runtime is already
+present. What the prebuilt path still needs on the machine is the runtime: the NEO 26.44 compute runtime step 2
+unpacks, the Level Zero loader (`libze_loader.so.1`, from the system `libze1` package or built once), and the oneAPI
+2026.2 runtime libraries (`libdnnl.so.3`). A host that does not fit keeps the whole compile path (build tools, `icpx`,
+the oneDNN headers and `build.sh`).
 
 What the download does: `https://` only (a redirect to anything else is refused); a size cap (the size in the pin, at most
 1 GiB); the tarball name must be a plain `bline-engine-*.tar.gz`; the sha256 of the tarball, then of **every file inside**
@@ -173,15 +249,15 @@ address for the tarball; the sha256 still has to match the pin).
 - `import-local --target ID --dest DIR --scan DIR...`: reuse model files already on this machine. **The size pre-filter is
   mandatory**: a file is only read and hashed when its size is the size of a file still missing, so a disk full of other
   files costs one `stat` each, not a read. That needs the size of every file: `scripts/data/<list>.sha256.sizes` ships
-  for the 4-bit model, and `bline-fetch.py make-sizes --target ID --dir GOOD_COPY` writes one from a copy that matches its
+  for the 4-bit and 8-bit Qwen4 models, the DFlash2 drafter, and the pinned Qwen3.8 model and drafter, and
+  `bline-fetch.py make-sizes --target ID --dir GOOD_COPY` writes one from a copy that matches its
   sha256 list. Without a sizes list the command stops and says so. Git-LFS pointers found on the way are named and
   skipped. Placing is `--mode auto` (a hard link on the same disk: no extra space, but the two names are one file, so
   keep the original and never edit either; otherwise a verified copy), `copy` or `link`. The scanned folders are never
-  changed. On octoserver, finding the 63 files of the 4-bit model in two model folders took 35 seconds.
+  changed. On a test host, finding the 63 files of the 4-bit model in two model folders took 35 seconds.
 - Exit codes: 0 done, 1 failed, 2 bad arguments or no sizes list, 3 `import-local` found only part of the files.
 
-The 8-bit model has no sizes list yet, so `--import-dir` with `--bits 8` stops until one ships (the downloader itself
-works). `install.sh` verifies the folder afterwards exactly as it does for the Hugging Face tool, so the downloader is not
+`install.sh` verifies the folder afterwards exactly as it does for the Hugging Face tool, so the downloader is not
 trusted for the result, only for the transfer. `scripts/bline-models.py install ID --downloader native --import-dir DIR`
 (the model picker, `bline-ctl.sh models install`) passes the three flags on to the installer for B-Line models; for the
 upstream checkpoints, which `scripts/download-model.sh` fetches, they are ignored with a note.
@@ -199,6 +275,12 @@ code). `--build-from-source` forces the compile. It is not `--from-source`, whic
   oneAPI 2026.2 (`XEN_ONEAPI`), and optionally `ZE_LOADER_DIR` (`scripts/b70/build-ze-loader.sh`). The generic route, without our device-code step, is `scripts/build-host.sh [target...]`.
 - **In a container:** the Dockerfile's stages are `deps` (compiler, oneDNN, build tools from `scripts/install-deps.sh`), `build` (the engine, then the host gates) and `runtime`. `scripts/docker.sh build` builds all three. To use only the toolchain,
   `docker build -f docker/Dockerfile --target deps -t bline-deps .` gives an image with the compiler and nothing of ours; mount the source tree into it and run `scripts/build-host.sh` there. `memlock` must be unlimited when the server runs in a container (`compose.yaml` sets it).
+- **Locked GPU debs from a folder (podman):** the `deps`/`runtime` stages read `XEN_DEPS_DEBS=DIR` — the locked PPA `.deb` files `scripts/install-deps.sh` fetches, each sha256-checked against `docker/deps.lock`, so a wrong or tampered file is refused. `docker build` has no `--volume` flag (that is podman/buildah); BuildKit's equivalent (`--build-context debs=DIR` plus `RUN --mount=type=bind,from=debs,target=/debs`) would need a Dockerfile change this PR does not make, so the example is podman:
+  ```bash
+  podman build -f docker/Dockerfile -t xenithium:beta \
+    --build-arg XEN_DEPS_DEBS=/debs --volume /path/to/locked-debs:/debs:ro .
+  ```
+  **Limit:** this covers the locked PPA `.deb`s only — the Ubuntu and Intel apt packages in the same stages still come from the network, so a fully offline build needs a local apt mirror as well.
 - **Before you start:** `scripts/install-deps.sh` (which the installer offers when oneAPI is missing) adds Intel's apt repository and the kobuk-team PPA, installs that PPA's GPU packages system-wide and pins them in `/etc/apt/preferences.d/xenithium-deps.pref`; that can hold back or downgrade the host's own GPU packages. If you would rather not, install the two oneAPI packages by hand, as the installer shows.
 - **Answers to read:** the server's `message.reasoning` (and `delta.reasoning` when streaming) hold the thinking; the reply is in `content`. `max_tokens` counts the reasoning tokens too, so a long thought can leave `content` empty: raise `max_tokens`, or set `XEN_THINKING_BUDGET` (see [qwen4-best-answers.md](qwen4-best-answers.md)).
 
@@ -357,25 +439,64 @@ With one copy there is no router: the server itself listens on your port with `-
 
 ## Web UI
 
-The install starts a built-in localhost web chat and status page at `/ui`: `scripts/ui/index.html`, one self-contained
-document (Chat, Status, Setup and Models tabs; no external resources of any kind; it talks only to this machine).
+The install starts a built-in web chat and status page at `/ui` (and redirects `/` to `/ui`): `scripts/ui/index.html`
+plus five local `/ui/assets/*.js` scripts (Chat, Status, Metrics, Setup, Models and Benchmark tabs; no external resources
+of any kind; it talks only to this machine).
 
-- With several copies the router serves it on your port: `http://127.0.0.1:8000/ui`.
-- With one copy, `scripts/bline-ui.py` (started and supervised by `bline-ctl.sh`) serves it on its own port: your
-  `--port + 1` by default, `--ui-port N` to change (1024-65000, never the copy's own port). Loopback only.
+- With several copies the router serves `/ui` and `/v1` on your port: `http://127.0.0.1:8000/ui`.
+- With one copy, `scripts/bline-ui.py` (started and supervised by `bline-ctl.sh`) fronts `copy1` on your `--host:--port`
+  by default (`http://127.0.0.1:8000/ui` and `/v1` on one port, while `copy1` listens internally on `127.0.0.1:--port+1`).
+  Pass `--ui-port N` (1024-65000, never the copy's own port) to put the UI on a separate loopback-only port instead.
 - `--no-ui` starts no dashboard at all; with several copies the router then runs without its own `/ui` too.
 - The API key is typed once per browser tab and lives only in that tab's `sessionStorage` ("bline_api_key"); the page
   sends it as `Authorization: Bearer` on its API calls and nowhere else: never in a URL, never in a log, never in the
-  page source. Closing the tab forgets it; the theme choice is the only thing kept. The key file itself is never served.
+  page source. Closing the tab forgets it; `localStorage` holds only the theme choice. On loopback binds chats save
+  atomically on disk under `$BLINE_HOME/chats/`; on non-loopback binds chats stay private in browser IndexedDB. The key
+  file itself is never served.
 - `GET /ui` needs no key (the static shell). `GET /ui/api/status` needs the key and reports each copy (decode rate,
   requests waiting), the cards' sensors, and the key file's path, never its content.
-- `/ui` and `/ui/api/status` answer with `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and a strict
-  content-security policy (`default-src 'none'`, `connect-src 'self'`, `frame-ancestors 'none'`).
+- `/ui`, `/ui/assets/*.js`, and `/ui/api/*` answer with `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and
+  a strict content-security policy (`default-src 'none'`, `script-src 'self'`, `connect-src 'self'`, `frame-ancestors 'none'`).
+- The **Benchmark** tab runs `xenithium-bench run --suite quick` against this port (about 3 minutes: decode, 1 / 4 / 8
+  users, prompt reads to 32K, decode at 32K; the same command as the launcher's Bench tab) and shows its results table.
+  It can start one run, stop it, and read results, nothing else: `POST /ui/api/bench` takes only `{"action": "start"}`
+  or `{"action": "stop"}`, `GET /ui/api/bench` returns the state, the last log lines and the headline numbers. Both
+  need the key, with the same headers as `/ui/api/status`. The key reaches the benchmark in its environment
+  (`XEN_BENCH_API_KEY`), never on its command line, and is cut out of the log lines the page shows. Runs are written
+  where the launcher's Bench tab and `xenithium-bench compare` find them (`$XEN_BENCH_RUNS`, else
+  `~/.xenithium/bench/runs`, named `<time>-ui-quick`). It needs `build/xenithium-bench` (built with the engine).
+- The **Metrics** tab draws the last 10 minutes as live charts, one reading every 2 s: decode speed (all requests and per
+  request), requests running and waiting, KV cache use, engine steps per second, tokens per step with the drafter, each
+  card's power and busy share, and the Tier-2 spill saves, restores and index moves and the preemptions as counters, with
+  the current values as tiles above and a table under every chart. `GET /ui/api/metrics` (key needed, the same headers as
+  `/ui/api/status`, read-only: GET and HEAD only) answers from a ring of 300 readings kept by the router or the
+  single-copy UI; `?since=N` returns only the readings after N. Readings are taken only while someone reads the route:
+  the first read starts one sampler thread, which ends 30 s after the last read, so with nobody watching nothing is
+  scraped or read (`--metrics-interval S`, `--metrics-idle S` change the 2 s and the 30 s). The page asks only while the
+  tab is shown and the browser tab is visible. Each reading is every copy's own `/metrics` plus, per card, from the xe
+  driver's sysfs with no root: the board power from the hwmon energy counter, the busy share from
+  `tile0/gt0/gtidle/idle_residency_ms` (the share of the interval the GT was not idle), the clock from
+  `tile0/gt0/freq0/act_freq`, and the VRAM your own programs hold on it from the kernel's DRM fdinfo (`/proc/<pid>/fdinfo`,
+  this user's processes only; `--procfs ''` turns it off). Reading the clock or the idle counter can wake a card the
+  driver had put to sleep (runtime power management); a card the server runs on is in use anyway.
+  Latency and traffic charts (new): time to first token, inter-token latency, end-to-end request latency and queue time
+  as p50 / p90 / p99, prefill speed next to decode speed, prefix-cache hit rate, drafter acceptance, requests per second
+  by finish reason, prompt and output length percentiles, and each card's temperature. The percentiles are worked out in
+  the sampler from the changes in the server's histograms (`vllm:time_to_first_token_seconds`,
+  `vllm:inter_token_latency_seconds`, `vllm:e2e_request_latency_seconds`, `vllm:request_queue_time_seconds`,
+  `vllm:request_prompt_tokens`, `vllm:request_generation_tokens`) over the last 30 s of readings (60 s in the hour view),
+  with Prometheus's `histogram_quantile` interpolation inside a bucket; the inter-token gap is one sample per request per
+  step, so a step that keeps 3 tokens is one gap. **Last hour** (`GET /ui/api/metrics?view=hour`) shows one reading
+  every 10 s (360 readings, bounded memory; `--metrics-coarse S` changes the 10 s); since readings are only taken while
+  the page is being watched, it holds only that time. **Download CSV** / **Download JSON** save the readings on screen.
 
 ## Start, stop, status
 
 ```bash
 scripts/bline-ctl.sh status        # each copy and the router: healthy / down
+scripts/bline-ctl.sh ui            # print the dashboard URL and key file path (never the key)
+scripts/bline-ctl.sh doctor [--live|--json]  # read-only host & server diagnostics
+scripts/bline-ctl.sh agent status  # opt-in agent workspace allow-list (OFF by default; docs/agent.md)
 scripts/bline-ctl.sh stop
 scripts/bline-ctl.sh start
 scripts/bline-ctl.sh logs [copy1|router|ui|supervisor]
@@ -417,7 +538,9 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Hello"}],"max_tokens":64}'
 ```
 
-With `--bits 8` the model name is `qwen4-35b-a3b-w8`.
+With `--bits 8` the model name is `qwen4-35b-a3b-w8`. For copy-paste setups for coding tools and clients (Codex CLI,
+OpenCode, Cline, Continue, Open WebUI, Claude Code via a local proxy, Python, and `curl`), see
+[Connect your tools](connect.md).
 
 ## Reach the API from another computer
 
@@ -440,8 +563,9 @@ What listens where:
 - **With a router** (two or more copies): only the router listens on `host`; the copies stay on 127.0.0.1, so every
   request goes through the router's queue. The router also serves the dashboard on that port (`/ui`): the page itself
   loads without a key, its status and model calls need the key.
-- **With one copy**: the copy itself listens on `host`. Its dashboard (`scripts/bline-ui.py` on `ui_port`, 8001 with
-  the default port 8000) stays on 127.0.0.1 whatever `host` says.
+- **With one copy**: by default `scripts/bline-ui.py` listens on `host:port` (serving both `/v1` and `/ui`) while
+  `copy1` stays internal on `127.0.0.1` (`port + 1`); chats stay in browser-local IndexedDB on non-loopback binds. With
+  `--no-ui` or an explicit `--ui-port`, `copy1` listens on `host` and a split UI stays on `127.0.0.1`.
 - **The key.** A bind other than 127.0.0.1 is accepted because the installer made an API key file (`keyfile=` in the
   layout, `~/.local/share/bline/api-key`): the copies and the router start with it and refuse requests without it.
   Clients send `Authorization: Bearer <key>` (in an OpenAI client, the key is its `api_key`).
@@ -582,7 +706,10 @@ restart of a killed copy, a new layout on a rerun, card numbers matched by PCI a
 and the web UI: `/ui` up in 1-copy and 3-copy runs, `--no-ui` skips `bline-ui.py`, `--uninstall` stops it, the key never in `/ui`,
 `/ui/api/status` or a log) and
 `python3 -I tests/install/test-router.py` (the router against fake backends, its `/ui` routes and their auth) and
-`python3 -I tests/install/test-ui.py` (the UI library, the single-copy server and the page, offline).
+`python3 -I tests/install/test-ui.py` (the UI library, the single-copy server and the page, offline, including the
+Benchmark tab over a stand-in `xenithium-bench`), `python3 -I tests/install/test-recommend.py` (the model table: every
+speed re-found in its document, the defaults, the fit rules) and `python3 -I tests/install/test-wsl.py` (WSL2 mode in
+`start-server.sh`, the 24 GB presets through `serve-1card.sh`, the Docker files; dry runs only).
 The update machinery has its own host-only suites, all against fakes (a local bare git remote, a real `bline-ctl.sh`
 supervisor over fake serve scripts, failure hooks for every rollback trigger): `tests/install/test-update-core.py`
 (the primitives), `tests/install/test-settings.py` (staleness, reset, restore) and

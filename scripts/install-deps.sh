@@ -157,7 +157,9 @@ fi
 # intel-opencl-icd: oneDNN builds its GPU kernels through the card's OpenCL device (without it every oneDNN GPU primitive
 # fails: "OpenCL device not found"); hwloc / numa: the SYCL Level Zero adapter loads them; procps: pgrep
 # (start-server.sh, the launcher); ffmpeg: video input.
-common=(libze1 libze-intel-gpu1 intel-opencl-icd libigc2 libigdfcl2 libigdgmm12 libhwloc15 libnuma1 procps curl ffmpeg)
+# python3: the Web UI (scripts/bline-ui.py) the `ui` compose service runs; a minimal ubuntu:26.04 base carries no
+# python3, and --no-install-recommends does not pull it in either, so the ui container would die on "python3: not found".
+common=(libze1 libze-intel-gpu1 intel-opencl-icd libigc2 libigdfcl2 libigdgmm12 libhwloc15 libnuma1 procps curl ffmpeg python3)
 if [[ $mode == runtime ]]; then
   pkgs=(intel-oneapi-compiler-dpcpp-cpp-runtime-2026.2 intel-oneapi-dnnl-2026.1 "${common[@]}")
 else
