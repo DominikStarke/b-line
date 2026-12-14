@@ -18,6 +18,21 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
+## Unreleased (Dec 2026): Qwen4-35B-A3B on four cards (TP4)
+
+- QSA attention on four cards: a `G = 4` instance with the heads split (kv head whole on two cards, 4 query heads per
+  card) and a `G = 8` instance with `--kv-split tokens` (tokens split between the two cards of a kv head, KV per card
+  halved). `qsa_heads_built_for()` accepts both shapes; host and GPU gates cover them (`src/arch/qwen38/qsa.cpp`,
+  `src/kernels/attention/qsa.cpp`, `include/xenithium/kernels/attention/qsa_ref.hpp`, `tests/test_qsa.cpp`).
+- DFlash 2 drafter on four cards: the drafter's 2 kv heads are replicated when there are fewer kv heads than cards
+  (`include/xenithium/arch/common/dflash_plan.hpp`, `src/arch/common/dflash.cpp`, `tests/test_dflash.cpp`).
+- GDN ABI for hidden size 2048 and `hc_sum_combine_norm` / `hc_pair_combine_norm` at 2048 for TP4
+  (`src/kernels/linear_attention/gdn_core.hpp`, `src/kernels/residual/hc_fused.cpp`, `tests/test_gdn.cpp`).
+- New preset `models/presets/qwen4-35b-a3b.tp4.env` (4 slots, 524,288 context, 2,048,000-token KV pool,
+  `--kv-split heads`, `--prefill-moe w4a16`).
+- Known gap still open: W4A8 block prefill instances for the 256-wide routed experts are missing, so the TP4 preset
+  uses `--prefill-moe w4a16` as a workaround.
+
 ## Docs only (Dec 2026, Eastern): the optional DBlaze-FT drafter
 
 No engine, script or preset change; works on **B-Line rc9 or later** (no new tag needed). B-Line is our modified fork of
@@ -277,8 +292,8 @@ Served by the existing `qwen38` arch module (the same graph as Qwen3.8 Flash-Nex
 from `config.json`. Details and the bring-up order: `docs/qwen4-35b-a3b.md`.
 
 - Arch gate: `qwen4_moe` / `Qwen4Moe*` accepted (`src/arch/qwen38/arch.cpp`, `src/text/chat_registry.cpp`).
-- Attention: a group-8 QSA kernel instance (16 q / 2 kv heads) for one or two cards; other head shapes are refused at
-  load with a message (`qsa_heads_built`).
+- Attention: group-8 QSA kernel instances (16 q / 2 kv heads) for one, two or four cards (heads split or token split);
+  other head shapes are refused at load with a message (`qsa_heads_built`).
 - Hyper-connections: the register norm for hidden 2048.
 - Chat format: a built-in Qwen4 renderer (`src/text/chat/template_qwen4.cpp`) that matches the official template byte
   for byte (effort turn, compact thinking, tool turns, `preserve_thinking`), effort aliases (none/false/0/disabled = off,
@@ -301,8 +316,8 @@ from `config.json`. Details and the bring-up order: `docs/qwen4-35b-a3b.md`.
   and `--drafter-feat-shift` choose which layer's output feeds the drafter. `--drafter-feat-tap 1` (the input the next
   layer's attention reads) is the setting we serve with. The drafter, our changes around it, the numbers with it on and
   off, and its licence status: `docs/drafting.md`.
-- Presets: `models/presets/qwen4-35b-a3b.env` and `.tp2.env`; `start-server.sh` and `make-hot-rank.sh` accept
-  `qwen4_moe`.
+- Presets: `models/presets/qwen4-35b-a3b.env`, `.tp2.env` and `.tp4.env`; `start-server.sh` and `make-hot-rank.sh`
+  accept `qwen4_moe`.
 - Reference check: `tools/qwen4_ref/qwen4_ref.py` (layer-truncated and whole-model comparisons against transformers).
 
 ## Weights and multi-card decode (qwen38)

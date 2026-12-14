@@ -85,14 +85,17 @@ An explicit `enable_thinking=false` (top-level or inside `chat_template_kwargs`;
 ids are still bounds-checked. The drafter, the feature tap and the numbers with it on and off: [drafting.md](drafting.md).
 
 **Scripts and presets.** `start-server.sh` and `make-hot-rank.sh` accept `qwen4_moe`. Presets
-`models/presets/qwen4-35b-a3b.env` and `.tp2.env`: TP2, 1M context, int8-v4, no hot set, no CPU MoE, resident PLE,
-drafters and vision off, 16 slots on an explicit 1,048,576-token KV pool.
+`models/presets/qwen4-35b-a3b.env`, `.tp2.env` and `.tp4.env`: 1M context, int8-v4, no hot set, no CPU MoE, resident
+PLE, drafters and vision off. TP2 uses 16 slots on an explicit 1,048,576-token KV pool; TP4 uses 4 slots on a
+2,048,000-token KV pool and `--prefill-moe w4a16` (the 256-wide routed experts have no W4A8 block prefill instance yet).
 
 ## Flags (new or changed)
 
 | Env / flag | Default | Meaning |
 | --- | --- | --- |
 | `XEN_MODEL_ENV=qwen4-35b-a3b` | | the presets above (`XEN_MODEL=~/models/qwen4-35b-a3b-w4`) |
+| `XEN_Q38_TP` | 2 (preset) | tensor-parallel card count: 1, 2 or 4 |
+| `XEN_KV_SPLIT` | `heads` (preset) | TP4 only: `heads` (kv head whole on two cards) or `tokens` (kv head's tokens split between the two cards, KV halved) |
 | `XEN_PLE_RESIDENT` | off (preset: 1) | the engram table in host RAM |
 | `XEN_KV_FP4_QAT` | off | QAT FP4 round trip of K / V before the store (qwen4_moe only) |
 | `XEN_KV` | preset `int8-v4` | `bf16` / `int8` / `int8-v4` all work |
@@ -106,8 +109,9 @@ drafters and vision off, 16 slots on an explicit 1,048,576-token KV pool.
 ## Tests
 
 - `qwen4-host`: the official `config.json`; the official BF16 checkpoint's tensors as sparse safetensors headers
-  (`validate()` clean, PLE rows, vision tensors, the MTP layer); the RTN bake's layout and the TP2 budget; the PLE layout;
-  the NVFP4 reference; the resident PLE table against the pread path; the KV pool auto size.
+  (`validate()` clean, PLE rows, vision tensors, the MTP layer); the RTN bake's layout and the TP2 budget; the TP4 dense
+  plan and KV budget (heads split ~4,680 B/token, token split ~2,660 B/token); the PLE layout; the NVFP4 reference;
+  the resident PLE table against the pread path; the KV pool auto size.
 - `qwen4-segments-host`: Qwen4 requests rendered by the built-in renderer, the checkpoint Jinja and a Jinja with an
   extra system note, compared text and token ids with the reference encoder (golden:
   `tests/data/qwen4/segments_golden_qwen4.json`, generator `gen_segments_golden_qwen4.py`).
@@ -163,6 +167,18 @@ XEN_MODEL_ENV=qwen4-35b-a3b scripts/start-server.sh                # add XEN_OTH
 
 (`xenithium-probe --hidden-out DIR` writes DIR/tok.xmh and does not create DIR: hence the `mkdir -p`.) Raise
 `XEN_KV_POOL_TOKENS` in `qwen4-35b-a3b.tp2.env` to what `SERVE_PLAN` shows fits, or try `auto`.
+
+**4. Four cards.** Use the TP4 preset. The default `--kv-split heads` keeps each kv head whole on two cards and is
+bit-identical to TP2; `--kv-split tokens` halves KV per card (a small numerics change). The preset forces
+`--prefill-moe w4a16` because W4A8 block prefill instances for the 256-wide routed experts are not built yet.
+
+```bash
+export ZE_AFFINITY_MASK=0,1,2,3 ZE_FLAT_DEVICE_HIERARCHY=FLAT
+build/xenithium-probe devices                                     # must list exactly the 4 cards
+# Optionally try --kv-split tokens for a larger KV pool:
+SERVE_PLAN=1 XEN_Q38_TP=4 XEN_MODEL_ENV=qwen4-35b-a3b scripts/start-server.sh --kv-split heads
+XEN_Q38_TP=4 XEN_MODEL_ENV=qwen4-35b-a3b scripts/start-server.sh --kv-split heads
+```
 
 ## Known gaps
 

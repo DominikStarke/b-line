@@ -90,7 +90,7 @@ If something goes wrong, see [troubleshooting.md](troubleshooting.md).
 | `--bits 4\|8` | the experts: 4-bit (default, 1 or more cards) or 8-bit experts (2 cards per copy recommended; 1 card works at about 152 tok/s; see "8-bit experts" below) |
 | `--cards N` | use the first N cards (default all, at most 8; up to 16 if you ask, unmeasured) |
 | `--pci LIST` | use exactly these cards, by PCI address, in this order: `--pci c3:00.0,cf:00.0` (or `0000:c3:00.0,...`; `lspci -D` lists them). Instead of `--cards`. A card that another program has open is refused. See "Beside other servers" below. |
-| `--copies-of 1\|2\|4` | cards per server copy. `qwen4`: 2 (default with 2 or more cards) or 1. `qwen38`: 4 (default with 4 or more cards), 2 or 1 |
+| `--copies-of 1\|2\|4` | cards per server copy. `qwen4`: 2 (default with 2 or more cards) or 1 (the engine also supports 4 via `start-server.sh`; the installer does not set up 4-card Qwen4 copies yet). `qwen38`: 4 (default with 4 or more cards), 2 or 1 |
 | `--p2p MODE` | (`qwen38`) Inter-card transport: `auto` (default: `peer` on one root complex, `host` across root complexes or unknown), `peer`, `host`, or `topo`. |
 | `--unsafe-cross-rc` | (`qwen38`) Override the refusal of `--p2p peer` across multiple PCIe root complexes (reset risk). |
 | `--slots N` | (`qwen38`) Concurrent request slots per copy (default `64` on 4 cards, `16` on 2, `4` on 1; capped at 16 on < 4 cards). |
@@ -329,8 +329,9 @@ share, and the PCIe topology. The only multi-copy layout we have run is 2 x 1 ca
 router; the Status section above). The estimate for it was about 1,550. One user keeps 443 tok/s on a 2-card copy and
 334 on a 1-card copy (measured on single copies); more copies add users, not speed for one user. 2-card copies fit best
 on cards that sit on the same PCIe switch or CPU; the installer pairs cards in PCI order and does not know your wiring.
-We also want to measure 4 cards as 2 x 2 against one 4-card server (today the engine refuses Qwen4 on 4 cards; see the
-cookbook's Known limits).
+The engine itself loads Qwen4 on four cards (`XEN_Q38_TP=4` with `models/presets/qwen4-35b-a3b.tp4.env`); the
+installer currently still limits `--model qwen4` to `--copies-of 1` or `2`, so a single 4-card copy must be started
+by hand via `scripts/start-server.sh` until the installer is updated.
 
 ## The router (more than one copy)
 

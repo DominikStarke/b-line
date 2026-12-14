@@ -22,6 +22,11 @@ included here; its page now lists Apache-2.0, checked 8 Dec 2026). Qwen4-35B-A3B
 | 1 user, decode | 439-443 tok/s | 334 tok/s |
 | 16 users at once, total | 1,122 tok/s | 773 tok/s |
 
+**Four cards.** Qwen4 also loads on four cards via the TP4 preset (`models/presets/qwen4-35b-a3b.tp4.env`,
+`XEN_Q38_TP=4`). Preliminary numbers on 4× Arc Pro B60 (24 GB), int4, 4 slots × 512K context, DFlash 2 on:
+1 stream ~311 tok/s, 4 streams ~602 tok/s total (~151 tok/s each), vs. 2× B60 at ~232 / ~444 tok/s — about
++28–36 %. These are early B60 measurements; B70 numbers are not available yet.
+
 **Against upstream Xenithium v0.1.0** (Niluthon's release of 8 Dec 2026, run on the same two cards, same day, same checkpoint and drafter, one bench binary): on pure writing Qwen4 on 2 cards is tied with upstream at 1-16 users; on normal answers B-Line is tied at 1-2 users and 3-8 % behind at 4-16 users (the larger of 3 % and the run-to-run spread decides "tied"); with upstream's context set to 1M tokens, as ours is, normal answers read 5.9 % behind at 4 users, tied at 8 and 3.6 % behind at 16. Each side ran its own thinking setting, so the normal-answers rows are not a like-for-like thinking comparison. We do not claim to be faster there.
 
 ### 12 GB and 16 GB cards (experimental)

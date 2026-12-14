@@ -263,7 +263,7 @@ The config check runs on the CPU. The rest of that gate needs a card.
 
 ## Known limits
 
-- One or two cards only. Four cards would need the drafter's 2 kv heads replicated (see
-  [qwen4-35b-a3b.md](qwen4-35b-a3b.md), known gaps).
+- One, two or four cards. On four cards the DFlash 2 drafter loads with its 2 kv heads replicated
+  (see [qwen4-35b-a3b.md](qwen4-35b-a3b.md)); acceptance on TP4 has not been measured yet.
 - Measured with the revision above only.
 - Licence: Apache-2.0 per RadixArk's page since 8 Dec 2026 (see the table at the top).

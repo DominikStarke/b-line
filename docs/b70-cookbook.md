@@ -1,4 +1,4 @@
-# Qwen4-35B-A3B on one or two Intel Arc Pro B70
+# Qwen4-35B-A3B on one, two or four Intel Arc Pro B70
 
 <sub>Copyright 2026 nxtlvltech. Added for an unofficial Qwen4-35B-A3B / Arc Pro B70 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).</sub>
 
@@ -242,7 +242,7 @@ What the settings are:
 | Setting | Value | Why |
 |---|---|---|
 | `XEN_MODEL_ENV` | `qwen4-35b-a3b` | the preset: 1M context, int8-v4 KV, engram table in RAM, no hot-expert set (on 2 cards every expert fits in VRAM) |
-| `XEN_Q38_TP` | 2 or 1 | cards; Qwen4 runs on the engine's `qwen38` path (the Qwen3.8 Flash-Next graph, at Qwen4's sizes) |
+| `XEN_Q38_TP` | 2 or 1 | cards (1, 2 or 4); Qwen4 runs on the engine's `qwen38` path (the Qwen3.8 Flash-Next graph, at Qwen4's sizes). Four cards use `models/presets/qwen4-35b-a3b.tp4.env` (`--kv-split heads` or `tokens`). |
 | `XEN_KV` | `int8-v4` | int8 keys, int4 values |
 | `XEN_KV_POOL_TOKENS` | `auto` | all VRAM the weights leave: 3.41M tokens on 2 cards with the prompt-read switches (3.96M without them), 1.05M on 1 |
 | `XEN_SLOTS` | 16 | conversations at once |
@@ -744,8 +744,9 @@ Quality and stability:
 
 ## Known limits
 
-- **One or two cards only.** Four cards are refused at load (the attention kernel is built for 8 query heads per KV
-  head on 1 or 2 cards). `--step-rows 64` needs four cards.
+- **One, two or four cards.** Four cards load since the TP4 branch (`models/presets/qwen4-35b-a3b.tp4.env`):
+  the QSA attention runs with the heads split (4 query heads per card, KV head whole on two cards) or with
+  `--kv-split tokens` (KV halved, pair merge). `--step-rows 64` needs four cards.
 - **Plain round-to-nearest 4-bit experts.** No calibrated quantization yet. The 8-bit-experts option (also round to
   nearest) is closer to BF16 ([qwen4-quant.md](qwen4-quant.md#q8-experts-option)); it needs two cards.
 - **Long prompts are read one at a time.** A 262K-token prompt holds the prompts behind it for about 39 s (measured
