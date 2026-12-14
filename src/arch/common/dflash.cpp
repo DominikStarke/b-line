@@ -1,5 +1,8 @@
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/arch/common/dflash.hpp"
+#include "xenithium/util/wsl.hpp"
+#include <cstdlib>
+#include <string_view>
 #include "xenithium/arch/common/drafter_archs.hpp"
 #include "xenithium/arch/common/dspine_head.hpp"
 
@@ -376,18 +379,36 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
         if (ti.dtype != model::DType::bf16 || ti.shape.size() != 2 || ti.shape[0] != tcfg.vocab || ti.shape[1] != cfg_.sel_rank)
           throw std::runtime_error(std::string("dflash: ") + nm + " is not bf16 [vocab][selector_rank]");
         void *dst = dev(ti.bytes);
-        void *stage = fab.alloc_host(ti.bytes);
+        const char *lp_env = std::getenv("XEN_LOW_PIN");
+        const bool low_pin = (lp_env && lp_env[0] != '\0') ? (std::string_view(lp_env) != "0") : util::wsl_mode();
+        constexpr size_t kBounceBytes = 32ull << 20;
+        const size_t csz = low_pin ? std::min<size_t>(ti.bytes, kBounceBytes) : ti.bytes;
+        void *stage = fab.alloc_host(csz);
         const int fd = ::open(ck.shards()[ti.shard].path.c_str(), O_RDONLY);
-        if (fd < 0) throw std::runtime_error("dflash: cannot open " + ck.shards()[ti.shard].path);
-        size_t got = 0;
-        while (got < ti.bytes) {
-          const ssize_t r = ::pread(fd, static_cast<char *>(stage) + got, ti.bytes - got, static_cast<off_t>(ti.offset + got));
-          if (r <= 0) break;
-          got += static_cast<size_t>(r);
+        if (fd < 0) {
+          fab.release(stage);
+          throw std::runtime_error("dflash: cannot open " + ck.shards()[ti.shard].path);
+        }
+        size_t off = 0;
+        try {
+          while (off < ti.bytes) {
+            const size_t want = std::min<size_t>(csz, ti.bytes - off);
+            size_t got = 0;
+            while (got < want) {
+              const ssize_t r = ::pread(fd, static_cast<char *>(stage) + got, want - got, static_cast<off_t>(ti.offset + off + got));
+              if (r <= 0) break;
+              got += static_cast<size_t>(r);
+            }
+            if (got != want) throw std::runtime_error(std::string("dflash: short read of ") + nm);
+            q.memcpy(static_cast<char *>(dst) + off, stage, want).wait();
+            off += want;
+          }
+        } catch (...) {
+          ::close(fd);
+          fab.release(stage);
+          throw;
         }
         ::close(fd);
-        if (got != ti.bytes) throw std::runtime_error(std::string("dflash: short read of ") + nm);
-        q.memcpy(dst, stage, ti.bytes).wait();
         fab.release(stage);
         (std::string(nm).find("predecessor") != std::string::npos ? cd.pred_cb : cd.succ_cb) = static_cast<const bf16 *>(dst);
       }
