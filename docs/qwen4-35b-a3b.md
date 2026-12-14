@@ -91,6 +91,11 @@ PLE, drafters and vision off. TP2 uses 16 slots on an explicit 1,048,576-token K
 The 8-bit-experts bake has its own presets `swift-qwen4-w8.env` and `.tp4.env` (`XEN_MODEL=~/models/swift-qwen4-w8`,
 `XEN_MODEL_ENV=swift-qwen4-w8`): TP4 uses 4 slots x 524,288, `--kv-split heads` and 32-row steps (w8r1 has no 64-row
 shape); see [qwen4-quant.md](qwen4-quant.md) for the measurements.
+Both TP4 presets run the DFlash 2 drafter by default (`XEN_DRAFTER_MODEL=~/models/Qwen4-35B-A3B-Dflash2`, with
+`XEN_DRAFTER_FEAT_TAP=1`): measured on 4 x Arc Pro B60 +81 % single stream for int4 (171.6 -> 304.1 t/s; 941 t/s total
+at 16 streams) and 296.8 / 846 t/s for the int8 bake. They also carry the bit-exact TP4 prefill wins `XEN_QSA_PF_BATCH=1024`
+(+3.4 % prompt read, attention rows a launch) and `XEN_PF_DFLASH_CTX=3` (+3.2 %, the drafter's context pass after the
+first token and over the ring's rows only; not additive to PF_BATCH).
 
 ## Flags (new or changed)
 
@@ -104,7 +109,7 @@ shape); see [qwen4-quant.md](qwen4-quant.md) for the measurements.
 | `XEN_KV` | preset `int8-v4` | `bf16` / `int8` / `int8-v4` all work |
 | `XEN_VISION` | preset 0 | 1 loads the 333-tensor vision tower |
 | `XEN_QWEN38_MROPE` | on for Qwen4 | M-RoPE positions for image rows; 0 = off |
-| `XEN_MTP` / `XEN_DRAFTER_MODEL` | preset empty | drafters off by default; `serve-1card.sh` and `serve-2card.sh`'s `DRAFTER=` sets `XEN_DRAFTER_MODEL` |
+| `XEN_MTP` / `XEN_DRAFTER_MODEL` | preset empty (the TP4 presets name the DFlash 2 drafter) | drafters off by default; `serve-1card.sh` and `serve-2card.sh`'s `DRAFTER=` sets `XEN_DRAFTER_MODEL` |
 | `DRAFTER=<DBlaze-FT folder>` | RadixArk's folder | optional agent-tuned drafter ([nxtlvltech/DBlaze-FT-Qwen4-35B-A3B](https://huggingface.co/nxtlvltech/DBlaze-FT-Qwen4-35B-A3B), Apache-2.0) on B-Line rc9 or later; needs `--drafter-feat-tap 1` (`serve-1card.sh`, `serve-2card.sh` and `serve-smallcard.sh` pass it): [drafting.md](drafting.md#dblaze-ft-a-drafter-tuned-for-agent-and-tool-work-optional) |
 | `--effort-raise` / `XEN_EFFORT_RAISE` | 0 | `high` and an unset effort render as `xhigh` |
 | `xenithium-bake assemble --act-bits 16 --natives optional` | 8 / required | the RTN flow |

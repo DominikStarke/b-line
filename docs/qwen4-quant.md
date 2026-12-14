@@ -137,9 +137,9 @@ config; `--decode-moe` / `--prefill-moe` `auto`, `w8a16` and `w4a16` (bf16 activ
 (32-row steps: `q38_step_rows` defaults to 32 for w8r1 on four cards; `--step-rows 64 | 128` is refused) and the prompt
 reads the 128-column W8 blocks (`gate_up_w8_blk<8, …>`, `down_w8_blk<2>` at one 128-k group). There are no TP4 native
 packs yet: the load packs from the checkpoint (measured 23.7 s with `swift-qwen4-w8`). The KV cache is the int4 bake's
-(`--kv-split heads` by default, 4 slots x 524,288 on the preset). Measured on 4 x Arc Pro B60 (14 Dec 2026, no drafter):
-load 23.7 s, decode median 5.85 ms a step for one user, prompt read ~3,700 tok/s at a 1.1 K prompt; answers as the int4
-bake.
+(`--kv-split heads` by default, 4 slots x 524,288 on the preset). Measured on 4 x Arc Pro B60 (14 Dec 2026): load 23.7 s;
+decode median 5.85 ms a step for one user without the drafter, prompt read ~3,700 tok/s at a 1.1 K prompt; answers as the
+int4 bake. The TP4 preset runs the DFlash 2 drafter by default: 296.8 t/s single stream, 846 t/s total at 16 streams.
 
 Refused with int8 experts (clear messages at start): one card (above), `--decode-moe w4a8`,
 `--prefill-moe w4a8 | w4a16-fast`, the CPU path for cold experts (`--moe-cpu`), the MTP drafter (DFlash 2 is unaffected),
