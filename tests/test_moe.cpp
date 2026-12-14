@@ -2252,7 +2252,8 @@ Model make_model_w8(int H, int I, int SI, int E, int K, int distinct, uint32_t s
 //     (fp32 bits); the shapes 1-32 rows (row tiers, two- / four-block bodies), gate_up splits 1 / 4 / 8 (the decode
 //     default at every shape) / 16, down 1 / 2;
 //   prefill (moe_rows' W8 blocks): every list row's h == the decode's h at k split 1, its y == bf16(dense_gemm of that
-//     h at down split 1), bit for bit; two calls the same bits.
+//     h at down split 1), bit for bit; two calls the same bits. The block shapes: 128 columns per card (Qwen4 TP4,
+//     TI = 8), 256 (TP2) and 512 (TP1).
 void test_w8_exact(xenithium::Fabric &f, const Model &m0, const char *tag, bool exact) {
   Model m = m0;
   m.s.tp = true;
@@ -2325,6 +2326,8 @@ void test_w8_exact(xenithium::Fabric &f, const Model &m0, const char *tag, bool 
   for (int rows : {1, 2, 3, 5, 8, 12, 16, 17, 32})
     for (int ks : {1, 4, 8, 16})
       for (int dks : {1, 2}) {
+        // the decode caps the down k split at the card's 128-k groups (128 columns = one group)
+        const int dks_eff = std::min(dks, std::max(1, I / k::kW4Group));
         k::moe_decode(q, s, rows, d.x, d.w, d.sc, nullptr, 0, d.out, ks, dks);
         q.wait_and_throw();
         k::MoeRoute rt;
@@ -2343,7 +2346,7 @@ void test_w8_exact(xenithium::Fabric &f, const Model &m0, const char *tag, bool 
           for (int r = 0; r < rows; ++r)
             if ((rt.mask[u] >> r) & 1u) q.memcpy(h_rows + static_cast<size_t>(r) * I, d.sc.h + (static_cast<size_t>(u) * M + r) * HW, static_cast<size_t>(I) * 2);
           q.wait();
-          k::dense_gemm(q, rows, h_rows, dn[i], y_one, dks);
+          k::dense_gemm(q, rows, h_rows, dn[i], y_one, dks_eff);
           std::vector<float> y(static_cast<size_t>(rows) * H);
           q.memcpy(y.data(), y_one, y.size() * 4).wait();
           for (int r = 0; r < rows; ++r) {
@@ -2572,12 +2575,111 @@ void test_w8_rows(xenithium::Fabric &f, const Model &m0, const char *tag, int C)
   }
 }
 
-// The int8-row expert sections (W8A16, MoeWFmt::w8r1): inter 256 on one card = a TP2 card's slice of Qwen4's experts.
+// W8 experts on four cards (Qwen4's 512 columns / 4 = 128 per card): the W8 block prefill kernels at TI = 8 and
+// down_w8_blk's run-time single group, the four-card decode (quad wire, shared expert split by columns) and the
+// prefill-vs-decode closeness; every card holds the same rows; a rerun identical; no mailbox timeout.
+void test_w8_tp4(xenithium::Fabric &f) {
+  constexpr int C = k::kWireCardsMax, kM = 37;
+  Model m = make_model_w8(2048, 512, 512, 256, 8, 8, 47u, false);
+  m.s.tp = true;
+  test_cards(f, m, "qwen4 dims, W8, TP");  // decode on four cards against the host reference
+  Model pf = m;
+  pf.s.down_bf16 = true;  // as test_rows_quad: the four-card rows-vs-decode bound
+  const int H = pf.s.hidden;
+  std::vector<Card> d;
+  std::vector<k::MoeShape> s(C, pf.s);
+  std::vector<k::MoeRowsScratch> rs(C);
+  std::vector<k::MoeRowsWire> rw(C);
+  std::vector<bf16 *> x(C), orow(C), odec(C);
+  std::vector<std::vector<void *>> mem(C);
+  std::mt19937 rng(4949u);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  std::vector<float> xv(static_cast<size_t>(kM + 4) * H);
+  for (auto &v : xv) v = k::bf16_value(k::bf16_bits(nd(rng)));
+  const auto xb = bits_of(xv);
+  k::WireQuad dq, rq;
+  for (int c = 0; c < C; ++c) {
+    d.push_back(make_card(f, c, pf, C));
+    s[c].cards = C, s[c].card = c;
+    auto dev = [&](size_t bytes) {
+      void *p = f.alloc(c, std::max<size_t>(bytes, 64));
+      mem[c].push_back(p);
+      return p;
+    };
+    dq.inbox[c] = static_cast<uint32_t *>(f.alloc_mailbox(c, k::moe_wire_words(s[c]) * 4));
+    mem[c].push_back(dq.inbox[c]);
+    k::moe_wire_init(f.compute(c), s[c], dq.inbox[c]).wait();
+    d[c].wire.error = static_cast<uint32_t *>(dev(4096));
+    f.compute(c).memset(d[c].wire.error, 0, 4).wait();
+    rq.inbox[c] = static_cast<uint32_t *>(f.alloc_mailbox(c, k::moe_rows_wire_words(s[c], kM) * 4));
+    mem[c].push_back(rq.inbox[c]);
+    k::moe_rows_wire_init(f.compute(c), s[c], kM, rq.inbox[c]).wait();
+    rs[c] = rows_scratch(f, c, s[c], kM, pf.router_n, mem[c]);
+    rows_blocks(f, c, s[c], kM, pf.router_n, mem[c], rs[c]);  // the W8 blocks read the block list
+    x[c] = static_cast<bf16 *>(dev(xb.size() * 2));
+    f.compute(c).memcpy(x[c], xb.data(), xb.size() * 2).wait();
+    orow[c] = static_cast<bf16 *>(dev(xb.size() * 2));
+    odec[c] = static_cast<bf16 *>(dev(xb.size() * 2));
+  }
+  {
+    k::MoeShape bad = s[0];
+    bad.inter = 256;  // 64 columns per card
+    expect(k::moe_rows_w8_blk_shape(s[0]) && !k::moe_rows_w8_blk_shape(bad),
+           "qwen4 dims, W8, TP four cards: moe_rows_w8_blk_shape takes 128 columns per card (TI = 8); 64 columns refused");
+  }
+  for (int c = 0; c < C; ++c) {
+    d[c].wire.quad = dq, d[c].wire.quad.card = c;
+    rw[c].error = d[c].wire.error, rw[c].rows_max = kM, rw[c].quad = rq, rw[c].quad.card = c;
+  }
+  for (int sl = 0; sl * 4 < kM; ++sl) {
+    const int rows = std::min(4, kM - 4 * sl);
+    for (int c = 0; c < C; ++c)
+      k::moe_decode(f.compute(c), s[c], rows, x[c] + static_cast<size_t>(sl) * 4 * H, d[c].w, d[c].sc, &d[c].wire, sl, odec[c] + static_cast<size_t>(sl) * 4 * H);
+  }
+  for (int c = 0; c < C; ++c) f.compute(c).wait_and_throw();
+  auto run_rows = [&](int parity) {
+    for (int c = 0; c < C; ++c) k::moe_rows(f.compute(c), s[c], kM, x[c], d[c].w, rs[c], &rw[c], parity, orow[c]);
+    for (int c = 0; c < C; ++c) f.compute(c).wait_and_throw();
+    return read16(f.compute(0), orow[0], static_cast<size_t>(kM) * H);
+  };
+  const auto a = run_rows(0);
+  bool same = true, dec_same = true;
+  for (int c = 1; c < C; ++c) same &= read16(f.compute(c), orow[c], a.size()) == a;
+  const auto dec16 = read16(f.compute(0), odec[0], static_cast<size_t>(kM) * H);
+  for (int c = 1; c < C; ++c) dec_same &= read16(f.compute(c), odec[c], dec16.size()) == dec16;
+  std::vector<float> dec(dec16.size());
+  for (size_t i = 0; i < dec.size(); ++i) dec[i] = k::bf16_value(dec16[i]);
+  const Cmp cmp = compare(a, dec, H);
+  const bool again = run_rows(1) == a;
+  uint32_t err = 0;
+  for (int c = 0; c < C; ++c) {
+    uint32_t e = 0;
+    f.compute(c).memcpy(&e, d[c].wire.error, 4).wait();
+    err |= e;
+  }
+  const bool close = cmp.scaled <= 2.0 / 128 && cmp.off * 100 <= cmp.n;
+  char what[280];
+  std::snprintf(what, sizeof what,
+                "qwen4 dims, W8, TP four cards, moe_rows %d rows vs moe_decode's 4-row slices (<= 4 ulps) %s; every card the same rows, decode too; a rerun identical; no timeout",
+                kM, cmp_text(cmp).c_str());
+  expect(close && same && dec_same && again && err == 0, what);
+  for (int c = 0; c < C; ++c) {
+    for (void *p : mem[c]) f.release(p);
+    free_card(f, d[c]);
+  }
+}
+
+// The int8-row expert sections (W8A16, MoeWFmt::w8r1): inter 128 on one card = a TP4 card's slice of Qwen4's experts,
+// inter 256 = a TP2 card's slice; 512 = the whole expert.
 void test_w8_all(xenithium::Fabric &f, bool two) {
   const Model w8x = make_model_w8(2048, 256, 512, 256, 8, 6, 23u, true);
   test_w8_exact(f, w8x, "qwen4 TP2 slice, exact data", true);
   const Model w8h = make_model_w8(2048, 256, 512, 256, 8, 6, 29u, false);
   test_w8_exact(f, w8h, "qwen4 TP2 slice", false);
+  const Model w8t4x = make_model_w8(2048, 128, 512, 256, 8, 6, 37u, true);
+  test_w8_exact(f, w8t4x, "qwen4 TP4 slice, exact data", true);
+  const Model w8t4 = make_model_w8(2048, 128, 512, 256, 8, 6, 41u, false);
+  test_w8_exact(f, w8t4, "qwen4 TP4 slice", false);
   const Model w8 = make_model_w8(2048, 512, 512, 256, 8, 12, 31u, false);
   test_w8_exact(f, w8, "qwen4 whole experts", false);
   Model tp = w8;
@@ -2921,6 +3023,12 @@ int main() {
     // XEN_TEST_MOE_W8_ONLY=1: the int8-row sections alone (a short card window); unset: every section, as before
     if (const char *w8o = std::getenv("XEN_TEST_MOE_W8_ONLY"); w8o && std::string(w8o) == "1") {
       test_w8_all(f, two);
+      if (loader.size() >= static_cast<size_t>(k::kWireCardsMax)) {
+        xenithium::Fabric f4(loader, {0, 1, 2, 3});
+        test_w8_tp4(f4);
+      } else {
+        std::printf("[SKIP] four-card W8: %zu card(s) visible\n", loader.size());
+      }
       std::printf("%s: %d failure(s) (W8 sections only)\n", g_failures ? "FAILED" : "OK", g_failures);
       return g_failures ? 1 : 0;
     }
@@ -3004,6 +3112,7 @@ int main() {
       test_cards(f4, tp4_wide, "model dims, TP4, 128-row scratch");
       for (int M : {1, 37, 300}) test_rows_quad(f4, tp4, "model dims, TP4", M);
       test_moe_peer_vs_host(loader, tp4, k::kWireCardsMax, "model dims, TP4");
+      test_w8_tp4(f4);
     } else {
       std::printf("[SKIP] four-card MoE: %zu card(s) visible\n", loader.size());
     }

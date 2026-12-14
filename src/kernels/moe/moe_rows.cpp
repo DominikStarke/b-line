@@ -667,7 +667,7 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
   const bool w8 = s.wfmt == MoeWFmt::w8r1;  // the W8A16 blocks only
   if (w8 && (a8 || s.rot || s.w4_bias)) throw std::invalid_argument("moe_rows: int8 experts (w8r1) take bf16 activations only (no a8, rot or w4_bias)");
   if (w8 && (!sc.blk || !sc.blk_n || !moe_rows_w8_blk_shape(s)))
-    throw std::invalid_argument("moe_rows: int8 experts (w8r1) run the block kernels only: give MoeRowsScratch::blk (256 or 512 columns per card)");
+    throw std::invalid_argument("moe_rows: int8 experts (w8r1) run the block kernels only: give MoeRowsScratch::blk (128, 256 or 512 columns per card)");
   if (s.rot && !sc.xr) throw std::invalid_argument("moe_rows: rot without sc.xr");
   if (wire && m > wire->rows_max) throw std::invalid_argument("moe_rows: more rows than the wire holds");
   if (wire && wire->split && !sc.part) throw std::invalid_argument("moe_rows: split mode without its partial buffer");

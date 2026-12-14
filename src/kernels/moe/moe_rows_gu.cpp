@@ -1030,16 +1030,19 @@ sycl::event moe_rows_down8_blk(sycl::queue &q, const MoeShape &s, int max_blks, 
 
 bool moe_rows_w8_blk_shape(const MoeShape &s) {
   const int I = s.inter_local(), ti = I / kW;
-  return s.wfmt == MoeWFmt::w8r1 && I % kGroup == 0 && (ti == 16 || ti == 32) && I / kGroup <= 4 && s.hidden % kGroup == 0 && s.hidden % 32 == 0;
+  // ti = 8: 128 columns per card (Qwen4's 512 on four cards); 16: 256 (two cards); 32: 512 (one card).
+  return s.wfmt == MoeWFmt::w8r1 && I % kGroup == 0 && (ti == 8 || ti == 16 || ti == 32) && I / kGroup <= 4 && s.hidden % kGroup == 0 && s.hidden % 32 == 0;
 }
 sycl::event moe_rows_gate_up_w8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc) {
-  if (!moe_rows_w8_blk_shape(s)) throw std::invalid_argument("moe_rows_gate_up_w8_blk: int8 experts with 256 or 512 columns per card");
+  if (!moe_rows_w8_blk_shape(s)) throw std::invalid_argument("moe_rows_gate_up_w8_blk: int8 experts with 128, 256 or 512 columns per card");
   const bool even = (s.hidden / kGroup) % 2 == 0;
+  if (s.inter_local() / kW == 8) return even ? gate_up_w8_blk<8, 2>(q, s, max_blks, x, w, sc) : gate_up_w8_blk<8, 1>(q, s, max_blks, x, w, sc);
   if (s.inter_local() / kW == 16) return even ? gate_up_w8_blk<16, 2>(q, s, max_blks, x, w, sc) : gate_up_w8_blk<16, 1>(q, s, max_blks, x, w, sc);
   return even ? gate_up_w8_blk<32, 2>(q, s, max_blks, x, w, sc) : gate_up_w8_blk<32, 1>(q, s, max_blks, x, w, sc);
 }
 sycl::event moe_rows_down_w8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc) {
-  if (!moe_rows_w8_blk_shape(s)) throw std::invalid_argument("moe_rows_down_w8_blk: int8 experts with 256 or 512 columns per card");
+  if (!moe_rows_w8_blk_shape(s)) throw std::invalid_argument("moe_rows_down_w8_blk: int8 experts with 128, 256 or 512 columns per card");
+  // NGMAX: the most 128-k groups per card; 128 columns = one group (the run-time NG loop of down_w8_blk<2>)
   return s.inter_local() / kGroup <= 2 ? down_w8_blk<2>(q, s, max_blks, w, sc) : down_w8_blk<4>(q, s, max_blks, w, sc);
 }
 

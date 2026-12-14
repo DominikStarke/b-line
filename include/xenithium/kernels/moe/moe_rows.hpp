@@ -175,8 +175,8 @@ int moe_rows_blk8_hsegs(const MoeShape &s);
 sycl::event moe_rows_gate_up8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc);
 sycl::event moe_rows_down8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc);
 // The work-group-per-block W8A16 gate_up and down (MoeShape:wfmt w8r1, moe_rows_gu.cpp, 256 GRF): int8 rows widened to
-// bf16 exactly, one fp32 DPAS chain per (row, column) over the card's k, the row scale once. moe_rows_w8_blk_shape: 256
-// (TP2) or 512 (TP1) columns per card, hidden % 128. moe_rows runs W8 experts on these only (no segment kernels).
+// bf16 exactly, one fp32 DPAS chain per (row, column) over the card's k, the row scale once. moe_rows_w8_blk_shape: 128
+// (TP4), 256 (TP2) or 512 (TP1) columns per card, hidden % 128. moe_rows runs W8 experts on these only (no segment kernels).
 bool moe_rows_w8_blk_shape(const MoeShape &s);
 sycl::event moe_rows_gate_up_w8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const moe_bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc);
 sycl::event moe_rows_down_w8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc);
