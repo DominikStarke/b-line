@@ -686,7 +686,7 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
   constexpr bool V4 = KV == QsaKv::i8v4;  // V as int4 codes, two per byte
   constexpr int kI = 16, kE = I8 ? 1 : 2;
   constexpr int kTokOff = 0, kKsOff = kTokOff + kTile, kVsOff = kKsOff + kTile;            // floats / ints
-  constexpr bool kLines = I8 && (G == 6 || G == 8 || SPLIT);  // the scores' K by cache lines (above): decode steps and the prefill's tile groups
+  constexpr bool kLines = I8 && (G == 4 || G == 6 || G == 8 || SPLIT);  // the scores' K by cache lines (above): decode steps and the prefill's tile groups
   constexpr int kLq = 4;                               // kLines: an item = 1 / kLq of the dims x 1 / kLq of the tile's tokens
   constexpr int kSubs = kTile / 16;
   static_assert(kI == kLq * kLq && kD == kLq * 64 && kSubs == kLq, "kLines: 16 items = 4 dim quarters (a 64-byte line each) x 4 x 16 tokens");
@@ -703,6 +703,9 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
   const int aq = s.attn_hq(), hkv = s.hkv();
   const int side = s.kv_side(), tree_row0 = c.tree_row0;  // SPLIT
   if (kWhole && (s.hq() != kOwn || hkv != 1)) throw std::invalid_argument("qsa attention: the split's prefill instance takes one kv head and half its q heads per card");
+  if (s.attn_grp() != G)  // the dispatch (attn_kv) picks the instance by the shape's head group; never launch another one
+    throw std::invalid_argument("qsa attention: the kernel instance's " + std::to_string(G) + " q heads per kv head do not match the shape's " +
+                                std::to_string(s.attn_grp()));
   [[maybe_unused]] float *pend = sc.pend;  // kWhole: the pair's states
   [[maybe_unused]] uint32_t *peer_inbox = sc.pair.peer_inbox;
   [[maybe_unused]] const int pair_rows = sc.pair.rows_max, pair_parity = sc.pair_parity;
@@ -738,9 +741,9 @@ sycl::event attn(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c,
         if (!kWhole && tg * TPW * kTile >= ntok) return;
         auto so = [](int f) SYCL_ESIMD_FUNCTION { return static_cast<uint32_t>(f * 4); };
         // the DPAS split: 12 heads = 8 + 4 rows; 8 heads (qwen4_moe: 16 q / 2 kv, one or two cards) = one full 8-row
-        // call; 6 heads (TP4) = one 8-row call, rows 6-7 zero (a DPAS row's sums do not depend on the other rows: each
-        // head's bits are the 12-head kernel's)
-        static_assert(G == 12 || G == 8 || G == 6, "attention DPAS split: 8 + 4 heads, 8 in one call, or 6 in 8 rows");
+        // call; 6 heads (TP4 qwen4_exp) or 4 (TP4 qwen4_moe, its kv head whole on two cards) = one 8-row call, rows 6-7 /
+        // 4-7 zero (a DPAS row's sums do not depend on the other rows: each head's bits are the 12-head kernel's)
+        static_assert(G == 12 || G == 8 || G == 6 || G == 4, "attention DPAS split: 8 + 4 heads, 8 in one call, or 6 / 4 in 8 rows");
         constexpr int kQA = G > 8 ? G : 8;  // A operand rows
         // q of this item's dims, [head][dims]: its 16-dim group, or (kLines) its quarter of the dims = four groups
         constexpr int kQd = kLines ? kD / kLq : 16;
@@ -1304,12 +1307,15 @@ sycl::event attn_kv_g(sycl::queue &q, const QsaShape &s, int rows, const QsaCach
     default: return attn<QsaKv::bf16, G, 1, TREE, SPLIT>(q, s, rows, c, sw, sc);
   }
 }
-// the attention's q heads per kv head: 12 (one / two cards, or four with the split by tokens), 6 (four cards), 8 (qwen4_moe's
-// 16 q / 2 kv heads on one or two cards; check_heads admits no other)
+// the attention's q heads per kv head: 12 (one / two cards, or four with the split by tokens), 6 (four cards, qwen4_exp),
+// 8 (qwen4_moe's 16 q / 2 kv heads on one or two cards, or four with the split by tokens), 4 (four cards, qwen4_moe's heads
+// split: the kv head whole on two cards, each with 4 of its q heads; check_heads admits no other)
 template <bool TREE = false>
 sycl::event attn_kv(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c, const SegW &sw, const QsaScratch &sc, int tpw = 1) {
-  if (s.kv_ways() > 1) return attn_kv_g<12, TREE, true>(q, s, rows, c, sw, sc, tpw);
+  if (s.kv_ways() > 1)  // the split runs every q head of the kv head (grp(): 12 qwen4_exp, 8 qwen4_moe)
+    return s.attn_grp() == 8 ? attn_kv_g<8, TREE, true>(q, s, rows, c, sw, sc, tpw) : attn_kv_g<12, TREE, true>(q, s, rows, c, sw, sc, tpw);
   if (s.lgrp() == 8) return attn_kv_g<8, TREE>(q, s, rows, c, sw, sc, tpw);
+  if (s.lgrp() == 4) return attn_kv_g<4, TREE>(q, s, rows, c, sw, sc, tpw);
   return s.lgrp() == 6 ? attn_kv_g<6, TREE>(q, s, rows, c, sw, sc, tpw) : attn_kv_g<12, TREE>(q, s, rows, c, sw, sc, tpw);
 }
 // XEN_DEC_PROFILE: the stage's stamp word (QsaScratch::stamps), when the caller asked for stamps (stamp_stage)
@@ -1366,7 +1372,8 @@ void decode_middle(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights
 void check_heads(const QsaShape &s, const char *who) {
   if (!qsa_heads_built(s))
     throw std::invalid_argument(std::string(who) + ": heads must split over the cards (whole kv heads per card, or a kv head's q heads over its cards); "
-                                "the attention kernel is built for 12 q heads per kv head (12 or 6 per card) and 8 (8 per card: one or two cards)");
+                                "the attention kernel is built for 12 q heads per kv head (12 or 6 per card) and 8 (8 per card on one or two cards "
+                                "or four cards with the KV split by tokens; 4 per card on four cards)");
 }
 // The split by tokens' scratch and mailbox (rows: the call's rows).
 void check_pair(const QsaShape &s, const float *pend, const QsaPairMail &pm, int rows, const char *who) {
@@ -1377,14 +1384,6 @@ void check_pair(const QsaShape &s, const float *pend, const QsaPairMail &pm, int
 }
 
 }  // namespace
-
-// (qsa.hpp; check_heads above refuses the rest)
-bool qsa_heads_built(const QsaShape &s) {
-  if (!s.split_ok()) return false;
-  if (s.grp() == 12) return s.lgrp() == 12 || s.lgrp() == 6;
-  if (s.grp() == 8) return s.lgrp() == 8 && s.kv_ways() == 1;
-  return false;
-}
 
 const char *qsa_stage_name(QsaStage s) {
   static const char *n[] = {"projections", "prep", "score", "select", "attention", "o_proj + sum"};

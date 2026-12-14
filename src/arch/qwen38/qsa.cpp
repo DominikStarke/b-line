@@ -27,7 +27,8 @@ QsaSet QsaSet::from(const load::DenseStore &dense, const Config &cfg, int cards,
     if (!kernels::qsa_heads_built(g.shape_of(c)))
       throw std::runtime_error("qwen38 qsa: " + std::to_string(cfg.q_heads) + " q / " + std::to_string(cfg.kv_heads) + " kv heads on " +
                                std::to_string(cards) + " card(s)" + (split == kernels::QsaKvSplit::tokens ? " with the KV split by tokens" : "") +
-                               ": no attention kernel instance (built: 12 q per kv head on 1 / 2 / 4 cards, 8 q per kv head on 1 / 2 cards)");
+                               ": no attention kernel instance (built: 12 q per kv head on 1 / 2 / 4 cards, 8 q per kv head on 1 / 2 cards or on "
+                               "4 cards (4 per card: heads split, or the KV split by tokens))");
   g.w.assign(static_cast<size_t>(cards), std::vector<kernels::QsaWeights>(static_cast<size_t>(cfg.layers)));
   for (int l = 0; l < cfg.layers; ++l) {
     if (!cfg.full_attention[l]) continue;

@@ -1,8 +1,8 @@
 // Xenithium · qwen38 QSA (full attention) weights per (card, layer) for kernels::qsa_decode.
 //
 // Dense plan (heads split): q_proj (q | gate per head) with k_proj and v_proj appended (int8, one
-// GEMM: [12 heads x 512 | k 256 | v 256] per card; TP4 with the KV split by tokens: [6 heads x 512 | the partner's 6 q
-// heads x 256 | k 256 | v 256]), o_proj split along k (int8), the indexer
+// GEMM: [hq heads x 512 | k 256 | v 256] per card; TP4 with the KV split by tokens: [hq heads x 512 | the partner's hq q
+// heads x 256 | k 256 | v 256]; hq = 6 for qwen4_exp, 4 for qwen4_moe), o_proj split along k (int8), the indexer
 // projection replicated (bf16), q/k norms and the indexer norms replicated (raw bf16).
 #pragma once
 

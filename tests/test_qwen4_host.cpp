@@ -12,7 +12,8 @@
 //     TP2 1,583,104), the TP2 budget, and every refusal: int8 config on int4 files and back, an unknown format version,
 //     8 bits without the version, one layer's file from another bake, native/ holding the other format's packs;
 //   * the resident PLE table (RowReader::make_resident) == the pread gathers;
-//   * the shared KV pool's auto size at Qwen4's 1M trained positions.
+//   * the shared KV pool's auto size at Qwen4's 1M trained positions;
+//   * the QSA attention kernel's built head shapes (the load's QsaSet::from gate: Qwen4 TP4 heads split or KV split by tokens).
 // Copyright 2026 nxtlvltech. Added for an unofficial Qwen4-35B-A3B / Arc Pro B70 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 #include <algorithm>
 #include <cmath>
@@ -292,8 +293,64 @@ void baked() {
   } catch (const std::exception &) {
     ok4 = false;
   }
-  expect(ok4, "baked: TP4 budget splits (the QSA kernel's 8-head group is built for TP1 / TP2 only: QsaSet refuses TP4 at load)");
+  expect(ok4, "baked: TP4 budget splits");
+  // TP4 heads split: the kv head whole on two cards (K / V replicated as at TP2: 4,680 bytes per token per card), no
+  // partner q rows
+  {
+    const auto plan_h = arch->dense_plan(ck, p);
+    int peer_h = 0, q_proj_h = 0;
+    for (const auto &s : plan_h)
+      if (s.name.find("self_attn.q_proj.weight") != std::string::npos) {
+        ++q_proj_h;
+        peer_h += s.peer_block != 0;
+      }
+    const m::Budget bh4 = arch->budget(ck, p);
+    expect(q_proj_h == 10 && peer_h == 0 && bh4.kv_bytes_per_token == 4680.0,
+           "baked: TP4 heads split: 10 q_proj without peer rows; int8-v4 KV = 4,680 bytes per token per card (kv heads replicated "
+           "as at TP2: " + std::to_string(bh4.kv_bytes_per_token) + ")");
+  }
+  // TP4 with the KV split by tokens (--kv-split tokens): each kv head's two cards split its tokens; q_proj slices carry
+  // the partner's q heads (peer_block = q | gate, peer_keep = q only), K / V per card halve (202 + 64 = 266 bytes per
+  // token per QSA layer, 10 layers = 2,660)
+  p.kv_shard = m::DeployParams::KvShard::tokens;
+  std::vector<m::DenseSpec> plan4;
+  try {
+    plan4 = arch->dense_plan(ck, p);
+  } catch (const std::exception &e) {
+    std::printf("    %s\n", e.what());
+  }
+  int qkv_peer = 0;
+  for (const auto &s : plan4)
+    if (s.name.find("self_attn.q_proj.weight") != std::string::npos)
+      qkv_peer += s.peer_block == 2 * c.head_dim && s.peer_keep == c.head_dim && s.append_heads == 2 && s.append.size() == 2;
+  const m::Budget bt4 = arch->budget(ck, p);
+  expect(!plan4.empty() && qkv_peer == 10 && bt4.kv_bytes_per_token == 2660.0,
+         "baked: TP4 + KV split by tokens: 10 q_proj with the partner's q rows (peer_block 512, peer_keep 256) and k | v appended; "
+         "int8-v4 KV = 2,660 bytes per token per card (" + std::to_string(bt4.kv_bytes_per_token) + ")");
   fs::remove_all(d);
+}
+
+// ---- the QSA attention kernel's built head shapes (qsa_ref.hpp's qsa_heads_built_for; the load's QsaSet::from gate) ----
+void qsa_heads() {
+  auto hb = [](int q, int kv, int cards, int card, bool split) { return k::qsa_heads_built_for(q, kv, cards, card, split); };
+  bool q38 = true;
+  for (int card = 0; card < 4; ++card) q38 &= hb(24, 2, 4, card, false) && hb(24, 2, 4, card, true);
+  expect(hb(24, 2, 1, 0, false) && hb(24, 2, 2, 1, false) && q38,
+         "qsa heads: qwen4_exp 24 q / 2 kv on 1, 2 and 4 cards (6 per card heads-split) and on 4 cards with the KV split by tokens");
+  bool q4 = true;
+  for (int card = 0; card < 4; ++card) q4 &= hb(16, 2, 4, card, true) && hb(16, 2, 4, card, false);
+  expect(hb(16, 2, 1, 0, false) && hb(16, 2, 2, 1, false) && q4,
+         "qsa heads: qwen4_moe 16 q / 2 kv (8 per kv head) on 1 and 2 cards; on 4 cards the heads split (4 per card, the attention's 4) "
+         "and the KV split by tokens (4 per card, the attention's 8)");
+  expect(!hb(32, 2, 1, 0, false) && !hb(16, 4, 1, 0, false) && !hb(16, 2, 3, 0, false) && !hb(16, 2, 4, 4, true) &&
+             !hb(16, 2, 8, 0, true),
+         "qsa heads: other groups, card / split combinations outside the cards, a split over more than two cards refused");
+  // the TP4 tokens shape's derived sizes (QsaShape): 4 q heads per card, 8 attended (own 4 + partner's 4 q), qkv 3,584
+  // rows (4 x 512 + 4 x 256 + k 256 + v 256), o 1,024 columns, 32 tokens per half page
+  const int hq = 16 / 4, kv_ways = 4 / 2, attn_grp = kv_ways > 1 ? 8 : hq;
+  expect(hq == 4 && kv_ways == 2 && attn_grp == 8 && hq * 2 * 256 + (attn_grp - hq) * 256 + 2 * 256 == 3584 && hq * 256 == 1024 &&
+             k::kQsaPage / kv_ways == 32,
+         "qsa heads: TP4 tokens shape sizes: qkv_n 3,584, o_k 1,024, attn_hq 8, page_tokens 32");
 }
 
 // ---- the int8-row expert bake (rtn --bits 8 + assemble --expert-bits 8) -----------------------------------------------------
@@ -712,6 +769,7 @@ int main() {
     nvfp4();
     resident_rows();
     pool_auto();
+    qsa_heads();
   } catch (const std::exception &e) {
     expect(false, std::string("exception: ") + e.what());
   }

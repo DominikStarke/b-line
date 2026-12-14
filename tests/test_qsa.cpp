@@ -1084,8 +1084,8 @@ void test_rows(xenithium::Fabric &f, const Model &m, k::QsaKv kv, int p0, int M,
 // split: the KV split by tokens (the two-level merge: attn held to a bound; each card's half pages == one card's rows at
 // the positions it owns); its prefill instance walks a row's whole half and sends the states itself (p0 0: a row
 // without a token on one side).
-void test_rows_cards(xenithium::Fabric &f, k::QsaKv kv, int p0, int M, bool split = false) {
-  const Model m = make_int_model(2560, 29);
+void test_rows_cards(xenithium::Fabric &f, k::QsaKv kv, int p0, int M, bool split = false, int hidden = 2560, int q_heads = 24) {
+  const Model m = make_int_model(hidden, 29, q_heads);
   const int C = static_cast<int>(f.size()), H = m.s.hidden, B = k::kQsaRowsBatch, R4 = M + 4;
   std::mt19937 rng(7300u + p0 + M);
   std::uniform_int_distribution<int> xi(-4, 4);
@@ -1230,7 +1230,7 @@ void test_rows_cards(xenithium::Fabric &f, k::QsaKv kv, int p0, int M, bool spli
       for (int c = 0; c < C; ++c) {
         const auto kc = rd(*d[c].d.q, d[c].d.c.k, P * k::qsa_page_kv_bytes(d[c].d.s)), vc = rd(*d[c].d.q, d[c].d.c.v, P * k::qsa_page_v_bytes(d[c].d.s));
         for (int t = d[c].d.s.kv_side(); t < p0 + M; t += 2) {
-          const size_t s1l = (static_cast<size_t>(one.d.pages[t / 64]) * 2 + d[c].d.s.kv0()) * 64 + t % 64;
+          const size_t s1l = (static_cast<size_t>(one.d.pages[t / 64]) * one.d.s.hkv() + d[c].d.s.kv0()) * 64 + t % 64;
           const size_t scl = static_cast<size_t>(d[c].d.pages[t / 64]) * 32 + t % 64 / 2;
           kv_eq &= std::equal(kc.begin() + scl * krow, kc.begin() + (scl + 1) * krow, k1.begin() + s1l * krow) &&
                    std::equal(vc.begin() + scl * vrow, vc.begin() + (scl + 1) * vrow, v1.begin() + s1l * vrow);
@@ -1253,9 +1253,9 @@ void test_rows_cards(xenithium::Fabric &f, k::QsaKv kv, int p0, int M, bool spli
   char what[480];
   if (split) {
     std::snprintf(what, sizeof what,
-                  "integer data, %s KV, four cards, KV split by tokens, qsa_rows %d rows at %d (decode tiling and the whole-half prefill instance): each card's o_proj input vs the "
+                  "integer data, %s KV, %d q / 2 kv heads, four cards, KV split by tokens, qsa_rows %d rows at %d (decode tiling and the whole-half prefill instance): each card's o_proj input vs the "
                   "one-card rows of its heads: %s; every card's out identical; each card's half pages == one card's K / V at its positions; no mailbox timeout",
-                  kv_name(kv), M, p0, split_cmp.text().c_str());
+                  kv_name(kv), q_heads, M, p0, split_cmp.text().c_str());
     expect(split_cmp.ok(1.0 / 64, 0.02) && out_eq && kv_eq && err == 0, what);
   } else {
     std::snprintf(what, sizeof what,
@@ -1941,8 +1941,10 @@ void test_heads_built() {
   };
   expect(shape(24, 2, 1) && shape(24, 2, 2) && shape(24, 2, 4) && shape(24, 2, 4, k::QsaKvSplit::tokens),
          "heads built: qwen4_exp 24 q / 2 kv on 1, 2, 4 cards and the four-card split by tokens");
-  expect(shape(16, 2, 1) && shape(16, 2, 2) && !shape(16, 2, 4) && !shape(16, 2, 4, k::QsaKvSplit::tokens) && !shape(32, 2, 1) && !shape(16, 4, 1),
-         "heads built: qwen4_moe 16 q / 2 kv (8 per kv head) on 1 and 2 cards only; other groups refused");
+  expect(shape(16, 2, 1) && shape(16, 2, 2) && shape(16, 2, 4) && shape(16, 2, 4, k::QsaKvSplit::tokens) && !shape(32, 2, 1) && !shape(16, 4, 1) &&
+             !shape(16, 2, 8, k::QsaKvSplit::tokens),
+         "heads built: qwen4_moe 16 q / 2 kv (8 per kv head) on 1 and 2 cards, and on 4 cards with the heads split (4 per card, the attention's "
+         "4) or the KV split by tokens (4 per card, the attention's 8); other groups and a split over more than two cards refused");
 }
 
 int main() {
@@ -1970,6 +1972,25 @@ int main() {
     }
     if (loader.size() >= 4) {  // TP4 (a kv head on two cards, 6 q heads per card)
       xenithium::Fabric f4(loader, {0, 1, 2, 3});
+      const Model q4s = make_model(2048, 31, 16);  // qwen4_moe: 16 q / 2 kv heads, 4 per card on four cards
+      // heads split (the kernel's G = 4 instance: the kv head whole on two cards, each with 4 q heads; bit-identical per
+      // head to one card's rows)
+      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) {
+        const std::string t = std::string("qwen4 dims, ") + kv_name(kv);
+        test_cards(f4, q4s, kv, t.c_str());
+      }
+      test_rows_cards(f4, k::QsaKv::i8, 2000, 300, false, 2048, 16);
+      test_rows_cards(f4, k::QsaKv::i8v4, 2000, 300, false, 2048, 16);
+      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::i8v4}) test_trees(f4, 4, q4s, kv, {3000, 16400}, "qwen4 trees", false);
+      // KV split by tokens (the kernel's G = 8 instance with the split: decode, prefill's whole-half instance, trees)
+      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) {
+        const std::string t = std::string("qwen4 dims, ") + kv_name(kv);
+        test_cards_split(f4, q4s, kv, t.c_str());
+      }
+      test_rows_cards(f4, k::QsaKv::i8, 2000, 300, true, 2048, 16);
+      test_rows_cards(f4, k::QsaKv::i8v4, 2000, 300, true, 2048, 16);
+      test_rows_cards(f4, k::QsaKv::i8, 0, 300, true, 2048, 16);  // position 0 on side 1: empty states still cross
+      for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::i8v4}) test_trees(f4, 4, q4s, kv, {3000, 16400}, "qwen4 trees, KV split by tokens", true);
       test_cards(f4, model, k::QsaKv::i8, "int8 KV");
       test_cards(f4, model, k::QsaKv::bf16, "bf16 KV");
       test_cards(f4, model, k::QsaKv::i8v4, "int8-v4 KV");

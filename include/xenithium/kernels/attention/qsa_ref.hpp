@@ -111,4 +111,22 @@ void qsa_ref_attend(const float *q, int ntok, const float *K, const float *V, do
 // gated output of one head: bf16(bf16(o) bf16(sigmoid(gate))).
 void qsa_ref_gate(const double *o, const float *gate, float *out);
 
+// Which head shapes the attention kernel is built for (qsa.hpp's QsaShape / qsa_heads_built; here on plain ints so a
+// host gate can check it without the SYCL headers): q_heads / kv_heads over `cards` cards, card `card`, split_tokens =
+// QsaShape::split == tokens. qwen4_exp: 12 q heads per kv head (12 or 6 per card, or 12 with the split by tokens);
+// qwen4_moe: 8 (8 per card on 1 or 2 cards; on 4 cards 4 per card, the kv head whole on two cards by the heads split or
+// its tokens split, where the attention runs the group's 8). Anything else is refused.
+inline bool qsa_heads_built_for(int q_heads, int kv_heads, int cards, int card, bool split_tokens) {
+  if (cards < 1 || card < 0 || card >= cards || kv_heads <= 0 || q_heads % kv_heads || q_heads % cards) return false;
+  const int grp = q_heads / kv_heads, hq = q_heads / cards;
+  const int hkv = kv_heads >= cards ? kv_heads / cards : 1;
+  const int lgrp = hq / hkv;
+  const int ways = split_tokens && kv_heads < cards ? cards / kv_heads : 1;
+  if (ways > 2) return false;
+  if (kv_heads % cards != 0 && !(cards % kv_heads == 0 && grp % (cards / kv_heads) == 0)) return false;
+  if (grp == 12) return lgrp == 12 || lgrp == 6;
+  if (grp == 8) return lgrp == 8 || lgrp == 4;
+  return false;
+}
+
 }  // namespace xenithium::kernels

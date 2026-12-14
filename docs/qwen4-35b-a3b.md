@@ -24,9 +24,14 @@ arch. All sizes are read from `config.json` at run time.
 `describe()` names it.
 
 **QSA attention, group 8.** `qsa.cpp`: a `G = 8` instance of the attention kernel (one full 8-row DPAS call, no padding
-rows) for decode, tree rows and the prefill tile groups, on the int8-K cache-line path. `qsa_heads_built()` says which
-head shapes have a kernel: 12 per kv head (Qwen3.8) on 1, 2 or 4 cards; 8 per kv head (Qwen4) on 1 or 2 cards.
-`QsaSet::from` refuses anything else at load with a message; Qwen4 on four cards is refused (not built).
+rows) for decode, tree rows and the prefill tile groups, on the int8-K cache-line path, and a `G = 4` instance for four
+cards with the heads split (the kv head whole on two cards, each with 4 of its q heads; the 8-row DPAS call with rows 4-7
+zero, per head bit-identical to one card's), plus the KV-split-by-tokens form of `G = 8` (`SPLIT`: four cards, each with
+4 of the kv head's 8 q heads and half its tokens). `qsa_heads_built()` says which head shapes have a kernel: 12 per kv
+head (Qwen3.8) on 1, 2 or 4 cards; 8 per kv head (Qwen4) on 1, 2 or 4 cards — on four cards with the default heads split
+(4 q heads per card) or with `--kv-split tokens` (`XEN_KV_SPLIT=tokens`, KV halved per card, the pair's softmax merge;
+a numerics change). `QsaSet::from` refuses anything else at load with a message. On four cards the `G = 8` prefill XMX
+path (`XEN_QSA_PF_XMX`) does not apply to the heads split (the 4-head instance runs the bf16 DPAS prefill tiles).
 
 **hc norm.** `hc_fused.cpp`: the register norm `norm_reg<…,256>` for hidden 2048, same arithmetic as the generic path.
 
@@ -165,10 +170,12 @@ XEN_MODEL_ENV=qwen4-35b-a3b scripts/start-server.sh                # add XEN_OTH
    404 B (int8 K 260 B + int4 V 144 B), about 1.4x the tokens. Needs the store in prep, the K / V
    loads in the score / attention kernels, `budget()`, the spill record sizes and the option. The reference quantiser
    and its tests are in place.
-2. **Faster paths not added yet**: router `topk<16>` / decode `P16` for 256 experts, W4A8 block prefill instances for
-   256-wide experts, a GDN ABI instance for hidden 2048, `hc_sum_combine_norm` at 2048 (TP4 only).
-3. **Four cards**: needs a 4-head QSA instance or the split by tokens at 8 heads, and kv-head replication for the
-   DFlash 2 drafter's 2 kv heads.
+2. **Faster paths open**: W4A8 block prefill instances for 256-wide experts (workaround `--prefill-moe w4a16`), router
+   `topk<16>` and decode `P16` for 256 experts. Done: the GDN ABI instance for hidden 2048 and `hc_sum_combine_norm` at
+   2048 (TP4 only).
+3. **Four cards**: done. The target runs with the heads split (the 4-head QSA instance, kv heads replicated as at TP2) or
+   with `--kv-split tokens` (the 8-head instance with the split by tokens, KV per card halved); the DFlash 2 drafter's
+   2 kv heads are replicated.
 4. **Tools still sized for Qwen3.8**: `tools/mtp_ref`, `xenithium-probe`'s default layer lists (pass `--layers`) and
    `head` floors, launcher labels.
 5. **AutoRound W4A8 `tune`** on two cards for quality over RTN, and `mtp-tune`.

@@ -18,8 +18,9 @@
 //             ascending, then the open block's tail tokens 4 nblk .. p: <= 2,051 tokens
 //   attn      softmax(q . K_sel / 16) . V_sel per q head (fp32; q head h reads kv head h / G, G = q / kv heads: 12 for
 //             qwen4_exp, 8 for qwen4_moe); a card's work-group takes its q heads of one kv head: 12 (one or two cards),
-//             6 (four cards: the kv head on two cards, each with 6 of its q heads; the same bits per head), 8 (qwen4_moe,
-//             one or two cards)
+//             6 (four cards: the kv head on two cards, each with 6 of its q heads; the same bits per head; with the KV split
+//             by tokens 12), 8 (qwen4_moe, one or two cards; with the KV split by tokens on four cards, 4 per card), 4 (qwen4_moe
+//             on four cards, the heads split: the kv head whole on two cards, 4 q heads per card; bit-identical per head)
 //   out       bf16(bf16(attn) bf16(sigmoid(gate))) . Wo^T: per card a k slice -> fp32 partials,
 //             two-card sum (wire.hpp).
 //
@@ -40,8 +41,9 @@
 // (cards 2k and 2k + 1, kv_ways() 2) split its tokens instead of both storing all of them. The card with kv_side() s
 // stores the positions p with p % 2 == s: a page keeps its 64-token id and page table, and holds page_tokens() = 32 of
 // them per card, at row (p % 64) / 2. The compressed index keys stay on every card (the indexer is replicated, so the
-// selection is the same on all four). The attention runs all 12 q heads of the kv head (attn_hq(): the card's own 6
-// with their gates, the partner's 6 q heads from replicated rows) over the card's half of the selection; the merge
+// selection is the same on all four). The attention runs every q head of the kv head (attn_hq() = grp(): 12 for
+// qwen4_exp, 8 for qwen4_moe; the card's own grp() / 2 with their gates, the partner's grp() / 2 q heads from
+// replicated rows) over the card's half of the selection; the merge
 // sends the partner's heads' partial softmax state (max, sum, o) over this half to the partner through the pair's
 // mailbox (QsaScratch::pair) and combines its own heads' two halves, side 0's first, before the gate. Draft-tree rows
 // keep their K / V in a step area on both cards (QsaCache::tree_row0) and qsa_kv_move writes the accepted path into the
@@ -142,9 +144,12 @@ struct QsaShape {
 };
 
 // The attention kernel's built head groups: qwen4_exp's 12 q heads per kv head (12 or 6 per card, or 12 with the split by
-// tokens) and qwen4_moe's 8 (8 per card: one or two cards; four cards would need a 4-head or a split-by-tokens 8-head
-// instance, not built). qsa_decode / qsa_rows refuse any other shape.
-bool qsa_heads_built(const QsaShape &s);
+// tokens) and qwen4_moe's 8 (8 per card: one or two cards; on four cards 4 per card, either with the heads split, the
+// attention's 4, or with the KV split by tokens, the attention's 8). qsa_decode / qsa_rows refuse any other shape. The
+// predicate is qsa_heads_built_for (qsa_ref.hpp), host-testable.
+inline bool qsa_heads_built(const QsaShape &s) {
+  return qsa_heads_built_for(s.q_heads, s.kv_heads, s.cards, s.card, s.split == QsaKvSplit::tokens);
+}
 
 struct QsaWeights {
   DenseWeights qkv;  // int8 [q|gate of each head | the partner's q heads (the split) | k | v] of this card's heads x hidden
