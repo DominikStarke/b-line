@@ -10,6 +10,7 @@
 #include <sycl/ext/intel/experimental/esimd/math.hpp>
 
 #include "xenithium/kernels/residual/hc.hpp"
+#include "xenithium/kernels/residual/hc_shape.hpp"
 #include "xenithium/kernels/residual/hc_up_mix_body.hpp"
 #include "xenithium/rt/card.hpp"
 
@@ -180,19 +181,21 @@ sycl::event norm_reg(sycl::queue &q, const HcShape &s, int rows, bf16 *res, cons
 // split::wait_flag_line_quad: every work-group waits for itself), then every item sums its kSumCols-column chunks of the
 // row (split::owner_value: pair_split_finish's arithmetic, the copied rows read past L2), writes them to the sum's rows
 // and to SLM, and after a barrier each (stream, part) item runs norm_reg's body with its block values from SLM.
-constexpr int kSumNormHidden = 2560, kSumNormPer = kSumNormHidden / kNormParts;  // norm_reg's 320 values per item
+// H is a compile-time shape: 2560 (qwen38) and 2048 (qwen4_moe, TP4 only).
 constexpr int kSumNormItems = kStreams * kNormParts;
-constexpr int kSumCols = split::kCols, kSumChunks = kSumNormHidden / kSumCols;
-constexpr uint32_t kSumNormBlockBytes = kSumNormHidden * sizeof(bf16);  // SLM: the row's block, then the partials
-static_assert(kSumNormHidden % kSumCols == 0 && kSumNormPer % kNormChunk == 0 && kSumCols % kNormChunk == 0, "whole chunks");
+constexpr int kSumCols = split::kCols;
 
-template <bool ADD, bool B16>
+template <bool ADD, bool B16, int H>
 class HcSumNorm;
 
-template <bool ADD, bool B16>
+template <bool ADD, bool B16, int H>
 sycl::event sum_norm(sycl::queue &q, const HcShape &s, const QuadOwnerSum &os, bf16 *res, const float *inj, int inj_ld, int inj_col, const bf16 *w,
                      bf16 *xn) {
-  constexpr int S = kStreams, H = kSumNormHidden;
+  constexpr int S = kStreams;
+  constexpr int kSumNormPer = H / kNormParts;  // norm_reg's 320 (2560) or 256 (2048) values per item
+  constexpr int kSumChunks = H / kSumCols;
+  constexpr uint32_t kSumNormBlockBytes = static_cast<uint32_t>(H * sizeof(bf16));  // SLM: the row's block, then the partials
+  static_assert(H % kSumCols == 0 && kSumNormPer % kNormChunk == 0 && kSumCols % kNormChunk == 0, "whole chunks");
   const float eps = s.eps;
   const float *own = os.own, *b0 = os.slot[0], *b1 = os.slot[1], *b2 = os.slot[2], *b3 = os.slot[3], *ap = os.add_p, *as = os.add_scale;
   const uint32_t *flags = os.recv_flags;
@@ -205,7 +208,7 @@ sycl::event sum_norm(sycl::queue &q, const HcShape &s, const QuadOwnerSum &os, b
   uint64_t *span = os.wait_span;
   bf16 *out = os.out;
   const uint32_t zero = static_cast<uint32_t>(os.rows < 0);  // 0: a kernel argument, unknown to the compiler (mail::opaque)
-  return q.parallel_for<HcSumNorm<ADD, B16>>(
+  return q.parallel_for<HcSumNorm<ADD, B16, H>>(
       sycl::nd_range<1>(static_cast<size_t>(os.rows) * kSumNormItems, kSumNormItems), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSumNormBlockBytes + kSumNormItems * sizeof(float)>();
         const int row = static_cast<int>(it.get_group(0)), lid = static_cast<int>(it.get_local_id(0));
@@ -797,22 +800,26 @@ sycl::event hc_combine_norm_fast(sycl::queue &q, const HcShape &s, int rows, hc_
 }
 
 bool hc_pair_norm_supported(const HcShape &s, const PairWire *wire) {
-  if (!hc_fast_supported(s) || s.streams != kStreams || !wire || !wire->error || wire->i8 || wire->owner.on()) return false;
-  if (wire->quad.on()) return wire->quad.complete() && s.hidden == 2560;
-  return wire->inbox != nullptr && wire->peer_inbox != nullptr && (s.hidden == 2048 || s.hidden == 2560);
+  if (!hc_fast_supported(s) || !hc_pair_norm_shape_ok(s.streams, s.hidden) || !wire || !wire->error || wire->i8 || wire->owner.on()) return false;
+  if (wire->quad.on()) return wire->quad.complete();
+  return wire->inbox != nullptr && wire->peer_inbox != nullptr;
 }
 
 sycl::event hc_pair_combine_norm(sycl::queue &q, const HcShape &s, int rows, const HcPairSum &sum, hc_bf16 *res, const float *inj, int inj_ld,
                                  int inj_col, const hc_bf16 *norm_w, hc_bf16 *xn) {
   if (!hc_pair_norm_supported(s, sum.wire))
-    throw std::invalid_argument("hc_pair_combine_norm: 4 streams of 2560 (TP2/TP4) or 2048 (TP2) on a plain pair or quad wire");
+    throw std::invalid_argument("hc_pair_combine_norm: 4 streams of hidden 2560 or 2048 on a plain pair (TP2) or quad (TP4) wire");
   const int max_rows = sum.wire->quad.on() ? kPairNormMaxRowsTp4 : kPairNormMaxRowsTp2;
   if (rows < 1 || rows > max_rows || !sum.part || !sum.out || !inj || !res || !norm_w || !xn)
     throw std::invalid_argument("hc_pair_combine_norm: rows 1.." + std::to_string(max_rows) +
                                 ", the sum's partial and rows, the injection logits, res, the norm weights and xn");
-  if (sum.wire->quad.on())
-    return sum.wire->bf16 ? quad_norm<true, 2560>(q, s, rows, sum, res, inj, inj_ld, inj_col, norm_w, xn)
-                          : quad_norm<false, 2560>(q, s, rows, sum, res, inj, inj_ld, inj_col, norm_w, xn);
+  if (sum.wire->quad.on()) {
+    if (s.hidden == 2560)
+      return sum.wire->bf16 ? quad_norm<true, 2560>(q, s, rows, sum, res, inj, inj_ld, inj_col, norm_w, xn)
+                            : quad_norm<false, 2560>(q, s, rows, sum, res, inj, inj_ld, inj_col, norm_w, xn);
+    return sum.wire->bf16 ? quad_norm<true, 2048>(q, s, rows, sum, res, inj, inj_ld, inj_col, norm_w, xn)
+                          : quad_norm<false, 2048>(q, s, rows, sum, res, inj, inj_ld, inj_col, norm_w, xn);
+  }
   if (s.hidden == 2560)
     return sum.wire->bf16 ? pair_norm<true, 2560>(q, s, rows, sum, res, inj, inj_ld, inj_col, norm_w, xn)
                           : pair_norm<false, 2560>(q, s, rows, sum, res, inj, inj_ld, inj_col, norm_w, xn);
@@ -820,19 +827,23 @@ sycl::event hc_pair_combine_norm(sycl::queue &q, const HcShape &s, int rows, con
                         : pair_norm<false, 2048>(q, s, rows, sum, res, inj, inj_ld, inj_col, norm_w, xn);
 }
 
-bool hc_sum_norm_supported(const HcShape &s) { return s.streams == kStreams && s.hidden == kSumNormHidden; }
+bool hc_sum_norm_supported(const HcShape &s) { return hc_sum_norm_shape_ok(s.streams, s.hidden); }
 
 sycl::event hc_sum_combine_norm(sycl::queue &q, const HcShape &s, const QuadOwnerSum &sum, hc_bf16 *res, const float *inj, int inj_ld, int inj_col,
                                 const hc_bf16 *norm_w, hc_bf16 *xn) {
-  if (!hc_sum_norm_supported(s) || sum.n != s.hidden) throw std::invalid_argument("hc_sum_combine_norm: 4 streams of 2560, the sum over hidden");
+  if (!hc_sum_norm_supported(s) || sum.n != s.hidden) throw std::invalid_argument("hc_sum_combine_norm: 4 streams of hidden 2560 or 2048, the sum over hidden");
   if (sum.rows < 1 || !sum.own || !sum.out || !sum.recv_flags || !sum.error || !inj || !res || !norm_w || !xn)
     throw std::invalid_argument("hc_sum_combine_norm: rows, the sum's buffers, the injection logits, res, the norm weights and xn");
   for (int c = 0; c < kWireCardsMax; ++c)
     if (c != sum.card && !sum.slot[c]) throw std::invalid_argument("hc_sum_combine_norm: every source card's slot");
   const bool add = sum.add_p != nullptr;
   if (add != (sum.add_scale != nullptr)) throw std::invalid_argument("hc_sum_combine_norm: the shared term's rows and scales together");
-  if (add) return sum.bf16 ? sum_norm<true, true>(q, s, sum, res, inj, inj_ld, inj_col, norm_w, xn) : sum_norm<true, false>(q, s, sum, res, inj, inj_ld, inj_col, norm_w, xn);
-  return sum.bf16 ? sum_norm<false, true>(q, s, sum, res, inj, inj_ld, inj_col, norm_w, xn) : sum_norm<false, false>(q, s, sum, res, inj, inj_ld, inj_col, norm_w, xn);
+  if (s.hidden == 2560) {
+    if (add) return sum.bf16 ? sum_norm<true, true, 2560>(q, s, sum, res, inj, inj_ld, inj_col, norm_w, xn) : sum_norm<true, false, 2560>(q, s, sum, res, inj, inj_ld, inj_col, norm_w, xn);
+    return sum.bf16 ? sum_norm<false, true, 2560>(q, s, sum, res, inj, inj_ld, inj_col, norm_w, xn) : sum_norm<false, false, 2560>(q, s, sum, res, inj, inj_ld, inj_col, norm_w, xn);
+  }
+  if (add) return sum.bf16 ? sum_norm<true, true, 2048>(q, s, sum, res, inj, inj_ld, inj_col, norm_w, xn) : sum_norm<true, false, 2048>(q, s, sum, res, inj, inj_ld, inj_col, norm_w, xn);
+  return sum.bf16 ? sum_norm<false, true, 2048>(q, s, sum, res, inj, inj_ld, inj_col, norm_w, xn) : sum_norm<false, false, 2048>(q, s, sum, res, inj, inj_ld, inj_col, norm_w, xn);
 }
 
 sycl::event hc_up_mix(sycl::queue &q, const HcShape &s, int rows, const float *lora, int lora_ld, const DenseWeights &up, const hc_bf16 *xn,

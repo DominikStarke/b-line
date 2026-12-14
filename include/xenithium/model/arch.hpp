@@ -133,6 +133,10 @@ struct DenseSpec {
   // QSA k / v: 2 kv heads); with fewer heads than cards, card c takes head c x append_heads / cards whole (TP4: cards
   // 2h and 2h + 1 hold kv head h), else its own 1/cards. 0 = the plain split.
   int append_heads = 0;
+  // qwen4 DFlash 2 drafter TP4: under a rows split, the tensor itself is `base_heads` heads of rows (its kv heads:
+  // 2); with fewer heads than cards, card c takes head c x base_heads / cards whole (cards 2h and 2h + 1 hold kv head
+  // h: the kv-head replication), else its own 1/cards. 0 = the plain split. Not with sections / row_ranges / peer_block.
+  int base_heads = 0;
   // qwen38 TP4 with the KV split by tokens (kernels/attention/qsa.hpp): under a rows split, after this card's own rows
   // and before the appended ones, the first `peer_keep` rows of every `peer_block` rows of the partner's (card ^ 1) slice
   // (the partner's q heads without their gates: blocks of q | gate = 512 rows, keep 256). 0 = none.
@@ -155,6 +159,11 @@ struct DenseSpec {
 // of the ranges taken in order as one matrix). Throws when a range is empty or outside [0, d0) or the total does not
 // divide by the cards.
 std::vector<std::pair<int64_t, int64_t>> slice_row_ranges(int64_t d0, const std::vector<std::pair<int64_t, int64_t>> &ranges, int card, int cards);
+
+// DenseSpec:base_heads / append_heads under a rows split: the source rows card `card` of `cards` holds of a tensor
+// with `heads` heads (each d0 / heads rows). With fewer heads than cards, card c takes head c x heads / cards whole
+// (the cards of one head hold the same rows: kv-head replication); with heads >= cards, its contiguous 1/cards.
+std::vector<std::pair<int64_t, int64_t>> slice_rows_heads(int64_t d0, int heads, int card, int cards);
 
 class Arch {
  public:

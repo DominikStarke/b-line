@@ -266,7 +266,11 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
       it.esize = es;
       switch (sp.split) {
         case DenseSpec::Split::rows:
-          if (!sp.row_ranges.empty()) {  // a row subset as one matrix, then its contiguous 1/C
+          if (sp.base_heads > 0) {  // kv-head replication: this card's head whole (fewer heads than cards) or 1/C
+            if (!sp.sections.empty() || !sp.row_ranges.empty() || sp.peer_block > 0)
+              throw std::runtime_error("dense store: " + sp.name + ": base_heads takes no sections / row_ranges / peer rows");
+            it.src_rows = model::slice_rows_heads(d0, sp.base_heads, c, C);
+          } else if (!sp.row_ranges.empty()) {  // a row subset as one matrix, then its contiguous 1/C
             if (!sp.sections.empty() || !sp.append.empty()) throw std::runtime_error("dense store: " + sp.name + ": row_ranges take no sections / append");
             it.src_rows = model::slice_row_ranges(d0, sp.row_ranges, c, C);
           } else {
@@ -320,11 +324,9 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
             if (layout == W4L::gptq) it.src_z.push_back(&ck.at(w4_zeros_name(an)));
             if (layout == W4L::ct_zp || layout == W4L::mlx) it.src_z.push_back(&ck.at(w4_zeros_name(an, layout)));
           }
-          if (sp.split == DenseSpec::Split::rows && sp.append_heads > 0 && sp.append_heads < C) {
-            // fewer heads than cards: this card's head whole
-            if (C % sp.append_heads || a_n % sp.append_heads) throw std::runtime_error("dense store: " + an + ": heads do not divide over the cards");
-            const int64_t hr = a_n / sp.append_heads, h = static_cast<int64_t>(c) * sp.append_heads / C;
-            it.src_rows.push_back({h * hr, (h + 1) * hr});
+          if (sp.split == DenseSpec::Split::rows && sp.append_heads > 0) {
+            // fewer heads than cards: this card's head whole (the pair of a kv head holds it alike)
+            for (const auto &r : model::slice_rows_heads(a_n, sp.append_heads, c, C)) it.src_rows.push_back(r);
           } else if (sp.split == DenseSpec::Split::rows) {
             for (const auto &r : slice_rows(a_n, {}, c, C)) it.src_rows.push_back(r);  // its own 1/C
           } else {

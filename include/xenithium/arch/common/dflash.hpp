@@ -378,8 +378,8 @@ class DFlash {
 // The drafter's tensors with their placement (see above). dense_bytes 1 = int8 per row, 2 = bf16, 4 = int4 by RTN (q, o,
 // gate | up, down; the rest int8). A GPTQ `.qweight` Linear is packed as w4 (when the path would RTN) or dequantised
 // to the dense precision (fc and the other dense-only mats); the store is keyed as the canonical `.weight` name.
-inline std::vector<model::DenseSpec> dflash_dense_plan(const model::Checkpoint &ck, const DFlashConfig &cfg, int dense_bytes) {
-  return dflash_dense_plan(ck, cfg.layers, dense_bytes, cfg.kind == DFlashConfig::Kind::dspine);
+inline std::vector<model::DenseSpec> dflash_dense_plan(const model::Checkpoint &ck, const DFlashConfig &cfg, int dense_bytes, int cards = 1) {
+  return dflash_dense_plan(ck, cfg.layers, dense_bytes, cfg.kind == DFlashConfig::Kind::dspine, cfg.kv_heads, cards);
 }
 
 }  // namespace xenithium::arch

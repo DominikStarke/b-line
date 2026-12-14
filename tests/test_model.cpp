@@ -940,6 +940,38 @@ void dflash_gptq_plan() {
                o->store == m::DenseSpec::Store::w4r && q && q->store == m::DenseSpec::Store::w4r && gu && gu->append == std::vector<std::string>{"layers.0.mlp.up_proj.weight"},
            "dflash plan: an all-bf16 drafter still uses .weight (fc int8, q / o / gate|up / down w4r) at dense_bytes 4");
   }
+  {  // kv-head replication (Qwen4 drafter: 2 kv heads on 4 cards): base_heads / append_heads on k | v; slice_rows_heads
+    const auto ck = shard(names(false));
+    const auto rep = xenithium::arch::dflash_dense_plan(ck, 1, 1, false, 2, 4);
+    const auto *q = by_key(rep, "layers.0.self_attn.q_proj.weight");
+    const auto *kv = by_key(rep, "layers.0.self_attn.k_proj.weight");
+    const auto plain = xenithium::arch::dflash_dense_plan(ck, 1, 1, false, 8, 4);
+    const auto *kvp = by_key(plain, "layers.0.self_attn.k_proj.weight");
+    expect(q && q->base_heads == 0 && kv && kv->base_heads == 2 && kv->append_heads == 2 && kvp && kvp->base_heads == 0 && kvp->append_heads == 0,
+           "dflash plan: fewer kv heads than cards replicate (k | v base_heads / append_heads = 2 on 4 cards); 8 kv heads on 4 cards stay a plain split");
+    const auto c0 = m::slice_rows_heads(256, 2, 0, 4), c1 = m::slice_rows_heads(256, 2, 1, 4);
+    const auto c2 = m::slice_rows_heads(256, 2, 2, 4), c3 = m::slice_rows_heads(256, 2, 3, 4);
+    const auto p0 = m::slice_rows_heads(256, 8, 0, 4);
+    expect(c0 == std::vector<std::pair<int64_t, int64_t>>{{0, 128}} && c1 == c0 && c2 == std::vector<std::pair<int64_t, int64_t>>{{128, 256}} && c3 == c2 &&
+               p0 == std::vector<std::pair<int64_t, int64_t>>{{0, 64}},
+           "slice_rows_heads: fewer heads than cards hold cards 2h and 2h + 1 the same head whole; heads >= cards split 1/cards");
+    bool bad = false;
+    try {
+      (void)m::slice_rows_heads(256, 3, 0, 4);
+    } catch (const std::runtime_error &) {
+      bad = true;
+    }
+    expect(bad, "slice_rows_heads: heads that do not divide the cards throw");
+    // dflash_split_ok: Qwen4's drafter (16 q / 2 kv, inter 6144, 5 x hidden 2048 features) on 1, 2 and 4 cards;
+    // kv heads that do not divide the cards, features that do not split by 128 a card, a group past max_group refused
+    const int64_t feat = int64_t{5} * 2048;
+    const bool q4ok = xenithium::arch::dflash_split_ok(16, 2, 6144, 1, feat) && xenithium::arch::dflash_split_ok(16, 2, 6144, 2, feat) &&
+                      xenithium::arch::dflash_split_ok(16, 2, 6144, 4, feat) && xenithium::arch::dflash_split_ok(32, 8, 17408, 4, int64_t{5} * 5120);
+    const bool q4bad = !xenithium::arch::dflash_split_ok(16, 3, 6144, 4, feat) && !xenithium::arch::dflash_split_ok(16, 2, 6144, 4, feat + 256) &&
+                       !xenithium::arch::dflash_split_ok(16, 2, 6144, 4, feat, 3) && !xenithium::arch::dflash_split_ok(16, 2, 6146, 4, feat);
+    expect(q4ok && q4bad,
+           "dflash_split_ok: Qwen4's 16 q / 2 kv on 1 / 2 / 4 cards (kv-head replication on 4); other kv counts, feature blocks or group past the kernel's refused");
+  }
   fs::remove_all(dir);
 
   const char *env = std::getenv("XEN_TEST_MODEL_DFLASH2_GPTQ");

@@ -690,9 +690,11 @@ void test_qwen4_config(const std::string &dir, const std::string &label) {
     // target attention mixer after it in Qwen4's 40 layers (the feature is captured there: qwen38 Model, shift 0)
     bool tp2 = c.q_heads % 2 == 0 && c.kv_heads % 2 == 0 && c.inter % 2 == 0 && (static_cast<int64_t>(c.target_layers.size()) * c.hidden) % (2 * 128) == 0 &&
                c.q_heads / c.kv_heads <= k::kDfMaxGroup;
+    // TP4: 2 kv heads on 4 cards replicate (cards 2h and 2h + 1 hold kv head h; 4 q heads of it per card)
+    const bool tp4 = xenithium::arch::dflash_split_ok(c.q_heads, c.kv_heads, c.inter, 4, static_cast<int64_t>(c.target_layers.size()) * c.hidden, k::kDfMaxGroup);
     for (int l : c.target_layers) tp2 &= l >= 0 && l + 1 < 40;
-    expect(sizes && blk && taps && c.causal && tp2,
-           "DFlashConfig::load Qwen4-35B-A3B DFlash 2 (" + label + "): sizes, block 8, taps 19..35 with num_target_layers null (0), causal, TP2 splits");
+    expect(sizes && blk && taps && c.causal && tp2 && tp4,
+           "DFlashConfig::load Qwen4-35B-A3B DFlash 2 (" + label + "): sizes, block 8, taps 19..35 with num_target_layers null (0), causal, TP2 splits + TP4 kv-head replication");
   } catch (const std::exception &e) {
     expect(false, "DFlashConfig::load Qwen4-35B-A3B DFlash 2 (" + label + "): " + e.what());
   }
@@ -730,6 +732,9 @@ int main() {
     test_prep_attn(dev, {9, 2600}, 4, 14u, true, 2048, 8, 1);
     test_prep_attn(dev, {3000}, 16, 15u, true, 2048, 8, 1);
     test_prep_attn(dev, {3000}, 8, 16u, true, 2048, 16, 2);  // TP1: 16 q / 2 kv heads
+    // TP4: 4 q heads of one kv head per card (the kv head replicated on cards 2h and 2h + 1: same bits per head)
+    test_prep_attn(dev, {5000}, 8, 17u, true, 2048, 4, 1);
+    test_prep_attn(dev, {5000}, 8, 18u, false, 2048, 4, 1);
     test_dspine(dev, 1, 8, 0);
     test_dspine(dev, 2, 4, 96);
     test_dspine(dev, 1, 16, 96);  // DSpine's whole 16-row block, trees of up to 15 nodes

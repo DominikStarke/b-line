@@ -185,11 +185,14 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
   for (int l : cfg_.target_layers)
     if (l < 0 || l + 1 >= tcfg.layers) throw std::runtime_error("dflash: a target layer id past the target's layers - 1");
   const int H = cfg_.hidden, L = cfg_.layers, D = k::kDfDim;
-  if ((cfg_.q_heads % C) || (cfg_.kv_heads % C) || (cfg_.inter % C) || (static_cast<int64_t>(cfg_.target_layers.size()) * H) % (C * 128))
-    throw std::runtime_error("dflash: heads / intermediate / features must split over the cards");
+  // Fewer kv heads than cards (Qwen4's 2 on 4 cards): kv-head replication (dflash_split_ok, dflash_plan base_heads /
+  // append_heads): cards 2h and 2h + 1 hold kv head h whole, each with its share of that head's q heads. Each card
+  // attends its q heads with its kv head whole (the same K / V on both cards; the bits per head are unchanged).
+  if (!dflash_split_ok(cfg_.q_heads, cfg_.kv_heads, cfg_.inter, C, static_cast<int64_t>(cfg_.target_layers.size()) * H, k::kDfMaxGroup))
+    throw std::runtime_error("dflash: heads / intermediate / features must split over the cards (or the kv heads replicate: fewer kv heads than cards over cards / kv heads cards)");
   cap_ = capacity;
   hq_ = cfg_.q_heads / C;
-  hkv_ = cfg_.kv_heads / C;
+  hkv_ = cfg_.kv_heads >= C ? cfg_.kv_heads / C : 1;
   ipc_ = cfg_.inter / C;
   fcols_ = static_cast<int>(cfg_.target_layers.size()) * H / C;
   // The window + a block and a verify segment's rows (<= 16 each; capped at 2 x 64 = 128 tokens past the window so
@@ -197,7 +200,7 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
   ring_ = (cfg_.window + 2 * k::kStepRows64 + 127) / 128 * 128;
   const model::Checkpoint ck = model::Checkpoint::open(dir);
   dense_ = std::make_unique<load::DenseStore>(fab);
-  dense_->load(ck, dflash_dense_plan(ck, cfg_, opt.dense_bytes), opt.threads);
+  dense_->load(ck, dflash_dense_plan(ck, cfg_, opt.dense_bytes, C), opt.threads);
   if (opt.vocab > 0) {  // the draft vocabulary: ids [0, K) + 128 rows at the first eos rounded down to 64 (MtpOptions::vocab)
     if (opt.vocab % 32 || tcfg.eos.empty()) throw std::invalid_argument("dflash: draft vocabulary K a multiple of 32, and an eos id");
     if (opt.vocab % (16 * C)) throw std::invalid_argument("dflash: draft vocabulary K a multiple of 64 at four cards (16 rows per card)");

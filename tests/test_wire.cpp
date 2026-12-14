@@ -302,8 +302,10 @@ static void test_quad_split(const xenithium::l0::Loader &loader) {
 // card the sum's own rows, the combined residual and the normalised streams byte-equal, the other rows of the sum
 // untouched (a sentinel), no timeout. The fp32, bf16 and fp32 + shared-term sums; owner row counts equal and unequal.
 // The last card's partials leave only after the other cards' consumers are queued, so their in-kernel waits spin.
-static void test_quad_sum_norm(const xenithium::l0::Loader &loader) {
-  constexpr int kC = 4, kRowsMax = 1040, kH = 2560, kS = 4, kW = kS * kH, kLora = 352, kInjCol = 320;
+// h 2560 (qwen38) and 2048 (qwen4_moe: its own instance)
+static void test_quad_sum_norm_h(const xenithium::l0::Loader &loader, const int kH) {
+  constexpr int kC = 4, kRowsMax = 1040, kS = 4, kLora = 352, kInjCol = 320;
+  const int kW = kS * kH;
   const k::HcShape hs{kS, kH, kInjCol, 1e-6f};
   xenithium::Fabric f(loader, {0, 1, 2, 3}, false);
   float *part[kC], *addp[kC], *adds[kC], *inj[kC];
@@ -461,7 +463,7 @@ static void test_quad_sum_norm(const xenithium::l0::Loader &loader) {
         f.compute(c).memcpy(&x, sp[c].error, 4).wait();
         e |= x;
       }
-      expect(differ == 0 && touched == 0 && e == 0, std::string("hc_sum_combine_norm four cards, ") + md.name + ", " + std::to_string(rows) +
+      expect(differ == 0 && touched == 0 && e == 0, std::string("hc_sum_combine_norm four cards, h ") + std::to_string(kH) + ", " + md.name + ", " + std::to_string(rows) +
                                                         " rows: the sum's rows, res and xn == pair_split_finish (owner) + hc_combine_norm_fast" +
                                                         (differ ? " (" + std::to_string(differ) + " words differ)" : "") +
                                                         (touched ? " (" + std::to_string(touched) + " words of other owners' rows written)" : "") + (e ? " TIMEOUT" : ""));
@@ -472,6 +474,107 @@ static void test_quad_sum_norm(const xenithium::l0::Loader &loader) {
   }
   for (void *p : host_mem) f.release(p);
 }
+static void test_quad_sum_norm(const xenithium::l0::Loader &loader) { test_quad_sum_norm_h(loader, 2560); test_quad_sum_norm_h(loader, 2048); }
+
+// XEN_HC_PAIR_NORM on four cards: hc_pair_combine_norm over the quad wire == pair_reduce (quad wire) +
+// hc_combine_norm_fast, bit for bit: the sum's rows, res and xn on every card, fp32 and bf16 wire, rows 1..16
+// (kPairNormMaxRowsTp4), h 2560 (qwen38) and 2048 (qwen4_moe).
+static void test_quad_pair_sum_norm_h(const xenithium::l0::Loader &loader, const int kH) {
+  constexpr int kC = 4, kRowsMax = 16, kS = 4, kLora = 352, kInjCol = 320;
+  const int kW = kS * kH;
+  const k::HcShape hs{kS, kH, kInjCol, 1e-6f};
+  xenithium::Fabric f(loader, {0, 1, 2, 3}, false);
+  float *part[kC], *inj[kC];
+  bf16 *out[kC], *res[kC], *xn[kC], *normw[kC];
+  uint32_t *err[kC];
+  k::WireQuad qw;
+  for (int c = 0; c < kC; ++c) {
+    auto &q = f.compute(c);
+    part[c] = static_cast<float *>(f.alloc(c, size_t(kRowsMax) * kH * 4));
+    inj[c] = static_cast<float *>(f.alloc(c, size_t(kRowsMax) * kLora * 4));
+    out[c] = static_cast<bf16 *>(f.alloc(c, size_t(kRowsMax) * kH * 2));
+    res[c] = static_cast<bf16 *>(f.alloc(c, size_t(kRowsMax) * kW * 2));
+    xn[c] = static_cast<bf16 *>(f.alloc(c, size_t(kRowsMax) * kW * 2));
+    normw[c] = static_cast<bf16 *>(f.alloc(c, size_t(kW) * 2));
+    err[c] = static_cast<uint32_t *>(f.alloc(c, 4096));
+    q.memset(err[c], 0, 64).wait();
+    qw.inbox[c] = static_cast<uint32_t *>(f.alloc_mailbox(c, k::pair_wire_words(kH, kC) * 4));
+    k::pair_wire_init(q, kH, qw.inbox[c], kC).wait();
+  }
+  std::mt19937 rng(42);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  auto bf16_vec = [&](size_t n, float scale) {
+    std::vector<bf16> v(n);
+    for (auto &x : v) x = bf16(nd(rng) * scale);
+    return v;
+  };
+  {
+    const std::vector<bf16> w = bf16_vec(kW, 0.3f);
+    for (int c = 0; c < kC; ++c) f.compute(c).memcpy(normw[c], w.data(), w.size() * 2).wait();
+  }
+  int parity = 0;
+  for (const bool b16 : {false, true})
+    for (const int rows : {1, 2, 3, 4, 5, 7, 8, 12, 16}) {
+      size_t differ = 0;
+      std::vector<float> h[kC], lg(size_t(kRowsMax) * kLora);
+      for (int c = 0; c < kC; ++c) {
+        h[c].resize(size_t(rows) * kH);
+        for (auto &v : h[c]) v = nd(rng);
+      }
+      for (auto &v : lg) v = nd(rng) * 2.f;
+      const std::vector<bf16> r0 = bf16_vec(size_t(rows) * kW, 1.f);
+      std::vector<uint16_t> got[2][kC][3];
+      for (int form = 0; form < 2; ++form) {
+        for (int c = 0; c < kC; ++c) {
+          auto &q = f.compute(c);
+          q.memcpy(part[c], h[c].data(), h[c].size() * 4).wait();
+          q.memcpy(inj[c], lg.data(), lg.size() * 4).wait();
+          q.memcpy(res[c], r0.data(), r0.size() * 2).wait();
+        }
+        for (int c = 0; c < kC; ++c) {
+          k::PairWire w{nullptr, nullptr, err[c], 2800000000ull, b16};
+          w.quad = qw, w.quad.card = c;
+          if (form == 0) {
+            k::pair_reduce(f.compute(c), rows, kH, part[c], &w, parity, out[c]);
+            k::hc_combine_norm_fast(f.compute(c), hs, rows, res[c], out[c], inj[c], kLora, kInjCol, normw[c], xn[c]);
+          } else {
+            const k::HcPairSum ps{part[c], &w, parity, out[c]};
+            k::hc_pair_combine_norm(f.compute(c), hs, rows, ps, res[c], inj[c], kLora, kInjCol, normw[c], xn[c]);
+          }
+        }
+        parity ^= 1;
+        for (int c = 0; c < kC; ++c) {
+          f.compute(c).wait_and_throw();
+          std::vector<uint16_t> o(size_t(rows) * kH), r(size_t(rows) * kW), x(size_t(rows) * kW);
+          f.compute(c).memcpy(o.data(), out[c], o.size() * 2).wait();
+          f.compute(c).memcpy(r.data(), res[c], r.size() * 2).wait();
+          f.compute(c).memcpy(x.data(), xn[c], x.size() * 2).wait();
+          got[form][c][0] = std::move(o), got[form][c][1] = std::move(r), got[form][c][2] = std::move(x);
+        }
+      }
+      for (int c = 0; c < kC; ++c)
+        for (int t = 0; t < 3; ++t)
+          for (size_t e = 0; e < got[0][c][t].size(); ++e) differ += got[0][c][t][e] != got[1][c][t][e];
+      for (int t = 0; t < 3; ++t)
+        for (int c = 1; c < kC; ++c)
+          for (size_t e = 0; e < got[1][0][t].size(); ++e) differ += got[1][0][t][e] != got[1][c][t][e];
+      uint32_t e = 0;
+      for (int c = 0; c < kC; ++c) {
+        uint32_t x = 0;
+        f.compute(c).memcpy(&x, err[c], 4).wait();
+        e |= x;
+      }
+      expect(differ == 0 && e == 0, std::string("hc_pair_combine_norm four cards, h ") + std::to_string(kH) + ", " + (b16 ? "bf16" : "fp32") +
+                                        " wire, " + std::to_string(rows) + " rows: the sum's rows, res and xn == pair_reduce + hc_combine_norm_fast on all four cards" +
+                                        (differ ? " (" + std::to_string(differ) + " words differ)" : "") + (e ? " TIMEOUT" : ""));
+    }
+  for (int c = 0; c < kC; ++c) {
+    f.compute(c).wait();
+    for (void *p : {(void *)part[c], (void *)inj[c], (void *)out[c], (void *)res[c], (void *)xn[c], (void *)normw[c], (void *)err[c], (void *)qw.inbox[c]})
+      f.release(p);
+  }
+}
+static void test_quad_pair_sum_norm(const xenithium::l0::Loader &loader) { test_quad_pair_sum_norm_h(loader, 2560); test_quad_pair_sum_norm_h(loader, 2048); }
 
 // A decode step's rows by owner. pair_reduce on an owner wire: card c's own rows (owner_rows) of out ==
 // the four-card mailbox's bits, bf16((p0 + p1) + (p2 + p3)); its other rows stay as they were (a sentinel). owner_share
@@ -826,10 +929,11 @@ static void test_pair_sum_norm(xenithium::Fabric &f) {
   {
     k::PairWire w{inbox[0], inbox[1], err[0], 2800000000ull, true};
     w.i8 = true;
-    const k::HcShape h2560{kS, 2560, kInjCol, 1e-6f};
+    const k::HcShape h2560{kS, 2560, kInjCol, 1e-6f}, h4096{kS, 4096, kInjCol, 1e-6f};
     k::PairWire plain{inbox[0], inbox[1], err[0], 2800000000ull, false};
-    expect(!k::hc_pair_norm_supported(hs, &w) && !k::hc_pair_norm_supported(h2560, &plain) && k::hc_pair_norm_supported(hs, &plain),
-           "hc_pair_combine_norm: the int8 wire and hidden 2560 are not taken; the plain wire at 2048 is");
+    expect(!k::hc_pair_norm_supported(hs, &w) && !k::hc_pair_norm_supported(h4096, &plain) && k::hc_pair_norm_supported(hs, &plain) &&
+               k::hc_pair_norm_supported(h2560, &plain),
+           "hc_pair_combine_norm: the int8 wire and hidden 4096 are not taken; the plain wire takes 2048 and 2560");
   }
   for (int c = 0; c < kC; ++c) {
     f.compute(c).wait();
@@ -952,7 +1056,7 @@ int main() {
                                                                     (over ? " (" + std::to_string(over) + " over the bound)" : "") + (e[0] | e[1] ? " TIMEOUT" : ""));
     }
   test_pair_sum_norm(f);
-  if (loader.size() >= 4) test_quad(loader), test_quad_split(loader), test_quad_sum_norm(loader), test_owner(loader);
+  if (loader.size() >= 4) test_quad(loader), test_quad_split(loader), test_quad_sum_norm(loader), test_quad_pair_sum_norm(loader), test_owner(loader);
   else std::printf("[SKIP] four-card wires: %zu card(s) visible\n", loader.size());
   std::printf("wire: %d checks, %d failed\n", g_checks, g_fail);
   return g_fail ? 1 : 0;

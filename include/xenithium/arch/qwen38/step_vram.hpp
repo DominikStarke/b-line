@@ -298,7 +298,7 @@ inline StepVramBreakdown compute_step_vram(const StepVramSpec &sp) {
     const size_t Rd = static_cast<size_t>(sp.step_rows_cap);
     const size_t fcols = static_cast<size_t>(sp.dflash_target_layers) * H / static_cast<size_t>(C);
     const size_t hq = static_cast<size_t>(sp.dflash_q_heads / C);
-    const size_t hkv = static_cast<size_t>(sp.dflash_kv_heads / C);
+    const size_t hkv = static_cast<size_t>(sp.dflash_kv_heads >= static_cast<int>(C) ? sp.dflash_kv_heads / static_cast<int>(C) : 1);  // (fewer: replicated)
     const size_t ipc = static_cast<size_t>(sp.dflash_inter / C);
     const size_t D = 128;
     const size_t kvn = 2 * hkv * D;

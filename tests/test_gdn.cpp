@@ -1449,7 +1449,7 @@ int main() {
     test_tree8(f, make_model(2560, 8, 24, 31), "qwen38 TP2 card dims (h 2560, 8 key / 24 value heads)");
     test_tree8(f, make_model(2560, 4, 12, 32), "qwen38 TP4 card dims (h 2560, 4 key / 12 value heads)");
     test_tree8(f, make_model(2560, 4, 12, 32), "qwen38 TP4 card dims, every step's tree words", true);
-    {  // Qwen4-35B-A3B (qwen4_moe): hidden 2048 (the core's run-time a | b loop, no ABI instance), 16 key / 32 value
+    {  // Qwen4-35B-A3B (qwen4_moe): hidden 2048 (its own core instance: ABI = 4, hidden / 512), 16 key / 32 value
        // heads (2 value heads per key head, Qwen3.8 has 3), and its TP2 card (8 key / 16 value heads)
       const Model q4 = make_model(2048, 16, 32, 41);
       test_one(f, q4, "qwen4 dims (h 2048, 16 key / 32 value heads)");
@@ -1457,6 +1457,7 @@ int main() {
       test_segments(f, q4, "qwen4 dims");
       test_rows8(f, q4, "qwen4 dims");
       test_tree8(f, make_model(2048, 8, 16, 42), "qwen4 TP2 card dims (h 2048, 8 key / 16 value heads)");
+      test_tree8(f, make_model(2048, 4, 8, 43), "qwen4 TP4 card dims (h 2048, 4 key / 8 value heads)");
       for (int M : {64, 300}) test_rows(f, q4, "qwen4 dims", M);
     }
     for (int M : {1, 37, 300}) test_rows(f, small, "small", M);

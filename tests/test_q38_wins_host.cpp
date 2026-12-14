@@ -27,6 +27,7 @@
 #include "xenithium/arch/common/dflash_plan.hpp"
 #include "xenithium/arch/qwen38/decode_tuning.hpp"
 #include "xenithium/kernels/moe/moe_wire_ref.hpp"
+#include "xenithium/kernels/residual/hc_shape.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/serve/options.hpp"
 
@@ -222,6 +223,10 @@ void test_decode_tuning() {
 
   expect(q38::hc_pair_norm_max_rows(4) == 16 && q38::hc_pair_norm_max_rows(2) == 32,
          "decode_tuning: hc_pair_norm_max_rows returns 16 (TP4) and 32 (TP2)");
+  // the fused pair / quad norm and the four-card owner sum take 4 streams of hidden 2560 or 2048 only
+  expect(k::hc_pair_norm_shape_ok(4, 2560) && k::hc_pair_norm_shape_ok(4, 2048) && k::hc_sum_norm_shape_ok(4, 2560) && k::hc_sum_norm_shape_ok(4, 2048) &&
+             !k::hc_pair_norm_shape_ok(4, 4096) && !k::hc_pair_norm_shape_ok(3, 2048) && !k::hc_sum_norm_shape_ok(4, 5120) && !k::hc_sum_norm_shape_ok(2, 2048),
+         "hc_shape: hc_pair_norm / hc_sum_norm take 4 streams of hidden 2560 or 2048 (qwen38 / qwen4_moe), nothing else");
 }
 
 void test_cli_options() {

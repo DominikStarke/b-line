@@ -447,13 +447,15 @@ sycl::event core(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, con
       });
 }
 
-// The core's compile-time shape for this call: NR / NP 1 or kM, ABI = hidden / 512 when it is 8 or 10.
+// The core's compile-time shape for this call: NR / NP 1 or kM, ABI = hidden / 512 when it is 4, 8 or 10
+// (4: qwen4_moe's hidden 2048; 8: 4096; 10: the 27B's 5120).
 template <bool SWISH, int NR, int NP, int KM, bool TREE = false>
 sycl::event core_abi(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x, const GdnWeights &w, const GdnState &st, int parity, const float *ystep,
                      bf16 *core_out) {
   constexpr int kPerIter = (kD / kVR) * 16;  // a / b elements per iteration of the work-group
   if (s.hidden == 10 * kPerIter) return core<kVR, SWISH, NR, NP, 10, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out);
   if (s.hidden == 8 * kPerIter) return core<kVR, SWISH, NR, NP, 8, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out);
+  if (s.hidden == 4 * kPerIter) return core<kVR, SWISH, NR, NP, 4, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out);
   return core<kVR, SWISH, NR, NP, 0, KM, TREE>(q, s, rows, x, w, st, parity, ystep, core_out);
 }
 template <bool SWISH, int KM>

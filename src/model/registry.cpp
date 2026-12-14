@@ -28,6 +28,18 @@ std::vector<std::pair<int64_t, int64_t>> slice_row_ranges(int64_t d0, const std:
   return out;
 }
 
+std::vector<std::pair<int64_t, int64_t>> slice_rows_heads(int64_t d0, int heads, int card, int cards) {
+  if (heads < 1 || d0 % heads || cards < 1 || card < 0 || card >= cards) throw std::runtime_error("slice_rows_heads: heads / cards outside the tensor");
+  const int64_t hr = d0 / heads;
+  if (heads >= cards) {
+    if (d0 % cards) throw std::runtime_error("slice_rows_heads: the rows do not split over the cards");
+    return {{d0 / cards * card, d0 / cards * (card + 1)}};
+  }
+  if (cards % heads) throw std::runtime_error("slice_rows_heads: fewer heads than cards need cards % heads == 0");
+  const int64_t h = static_cast<int64_t>(card) * heads / cards;
+  return {{h * hr, (h + 1) * hr}};
+}
+
 std::string_view component_name(Component c) {
   switch (c) {
     case Component::embedding: return "embedding";

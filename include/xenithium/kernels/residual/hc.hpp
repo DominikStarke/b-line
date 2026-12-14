@@ -57,7 +57,7 @@ sycl::event hc_up_mix(sycl::queue &q, const HcShape &s, int rows, const float *l
 // non-i8): one launch exchanges the cards' partials over the pair or quad wire (pair_reduce's exact fp32 or bf16 bits,
 // respecting spin_backoff and hybrid intra-RC hop1_inbox), writes them to `out`, and combines + norms the streams from
 // SLM. Saves the separate pair_reduce launch and the global VRAM round-trip of `out`.
-// TP2: hidden 2048 or 2560, rows 1..kPairNormMaxRowsTp2 (32). TP4: hidden 2560, rows 1..kPairNormMaxRowsTp4 (16).
+// TP2: hidden 2048 or 2560, rows 1..kPairNormMaxRowsTp2 (32). TP4: hidden 2048 or 2560, rows 1..kPairNormMaxRowsTp4 (16).
 inline constexpr int kPairNormMaxRowsTp4 = 16;
 inline constexpr int kPairNormMaxRowsTp2 = 32;
 inline constexpr int hc_pair_norm_max_rows(int cards) { return cards == kWireCardsMax ? kPairNormMaxRowsTp4 : kPairNormMaxRowsTp2; }
@@ -73,7 +73,8 @@ sycl::event hc_pair_combine_norm(sycl::queue &q, const HcShape &s, int rows, con
 // hc_combine_norm_fast with a pending block whose rows are still a four-card owner sum (comm/wire.hpp QuadOwnerSum):
 // one launch waits for the other cards' partials, writes the sum's own rows (pair_split_finish's bits; its other readers
 // find them as before) and combines + norms those rows, the same bits as pair_split_finish + hc_combine_norm_fast on
-// res / inj / xn at the sum's first own row. Saves the sum's wait and sum launches. 4 streams of hidden 2560.
+// res / inj / xn at the sum's first own row. Saves the sum's wait and sum launches. 4 streams of hidden 2560 or 2048
+// (2048: qwen4_moe, TP4 only).
 bool hc_sum_norm_supported(const HcShape &s);
 sycl::event hc_sum_combine_norm(sycl::queue &q, const HcShape &s, const QuadOwnerSum &sum, hc_bf16 *res, const float *inj, int inj_ld, int inj_col,
                                 const hc_bf16 *norm_w, hc_bf16 *xn);

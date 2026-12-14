@@ -929,7 +929,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       df_feat_at_[static_cast<size_t>(at)] = j;
     }
     const auto &dc = dflash_->config();
-    const size_t R = static_cast<size_t>(opt.prefill_chunk), kvn = 2 * static_cast<size_t>(dc.kv_heads / nc_) * dc.head_dim;
+    // per card: its kv heads (fewer than cards: one, replicated on the cards of its head: dflash.hpp dflash_split_ok)
+    const size_t R = static_cast<size_t>(opt.prefill_chunk), kvn = 2 * static_cast<size_t>(dc.kv_heads >= nc_ ? dc.kv_heads / nc_ : 1) * dc.head_dim;
     for (int c = 0; c < nc_; ++c) {  // the prefill context pass's fp32 rows (its bf16 rows and wire are the chunk's)
       Card &K = *cards_[static_cast<size_t>(c)];
       df_part_[c] = static_cast<float *>(fab.alloc(c, std::max<size_t>(R * cfg_.hidden * 4, 4096)));
@@ -1234,7 +1235,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         std::fprintf(stderr, "qwen38: XEN_DEC_SKIP_FINAL_RES_SHARE=1 ignored (%s)\n", mtp_ ? "MTP drafter reads final residual" : "TP4 only");
     }
   }
-  {
+  {  // XEN_HC_PAIR_NORM: the GDN / QSA sum of a decode step goes into the MLP mixer's combine + norm launch
+     // (k::hc_pair_combine_norm) instead of its own pair_reduce: one launch fewer per layer and step, the same bits.
+     // TP2 plain pair wire or TP4 quad wire, hidden 2048 or 2560, rows up to hc_pair_norm_max_rows(cards).
     const bool want_pn = parse_dec_flag("XEN_HC_PAIR_NORM", std::getenv("XEN_HC_PAIR_NORM"));
     if (want_pn) {
       pair_norm_ = (nc_ == 2 || nc_ == kMaxCards);
@@ -1246,13 +1249,6 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     }
   }
   dsprof_ = util::env_flag("XEN_DEC_PROFILE");
-  // XEN_HC_PAIR_NORM: at TP2 the GDN / QSA sum of a decode step goes into the MLP mixer's combine + norm launch
-  // (k::hc_pair_combine_norm) instead of its own pair_reduce: 40 launches fewer per step, the same bits
-  if (util::env_flag("XEN_HC_PAIR_NORM")) {
-    pair_norm_ = nc_ == 2;
-    for (int c = 0; c < nc_ && pair_norm_; ++c) pair_norm_ = k::hc_pair_norm_supported(hs_.shape, &cards_[static_cast<size_t>(c)]->pw);
-    std::fprintf(stderr, "qwen38: XEN_HC_PAIR_NORM %s\n", pair_norm_ ? "on (decode sums of GDN / QSA taken into the MLP mixer's norm)" : "set but not applicable (TP2, hidden 2048, 4 streams, plain pair wire only): off");
-  }
   if (dsprof_)
     for (int c = 0; c < nc_; ++c) {
       dec_stamps_[c] = static_cast<uint64_t *>(fab.alloc(static_cast<size_t>(c), kDecStampWords * 8));
