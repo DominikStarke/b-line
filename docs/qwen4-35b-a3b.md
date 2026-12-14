@@ -87,7 +87,10 @@ ids are still bounds-checked. The drafter, the feature tap and the numbers with 
 **Scripts and presets.** `start-server.sh` and `make-hot-rank.sh` accept `qwen4_moe`. Presets
 `models/presets/qwen4-35b-a3b.env`, `.tp2.env` and `.tp4.env`: 1M context, int8-v4, no hot set, no CPU MoE, resident
 PLE, drafters and vision off. TP2 uses 16 slots on an explicit 1,048,576-token KV pool; TP4 uses 4 slots on a
-2,048,000-token KV pool and `--prefill-moe w4a16` (the 256-wide routed experts have no W4A8 block prefill instance yet).
+2,097,152-token KV pool and `--prefill-moe w4a16` (the 256-wide routed experts have no W4A8 block prefill instance yet).
+The 8-bit-experts bake has its own presets `swift-qwen4-w8.env` and `.tp4.env` (`XEN_MODEL=~/models/swift-qwen4-w8`,
+`XEN_MODEL_ENV=swift-qwen4-w8`): TP4 uses 4 slots x 524,288, `--kv-split heads` and 32-row steps (w8r1 has no 64-row
+shape); see [qwen4-quant.md](qwen4-quant.md) for the measurements.
 
 ## Flags (new or changed)
 
