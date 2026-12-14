@@ -8,7 +8,7 @@ only the kernel driver (`xe`, Linux 7.0+) and `/dev/dri`. This is also the suppo
 `glibc 2.39` cannot install the oneAPI 2026.2 apt packages directly. On Windows 11 under WSL2, see [wsl.md](wsl.md).
 
 **Status:** the recipe is prepared and tested offline (`tests/install/test-docker.py`); the image itself is published by
-the release CI (`.github/workflows/release-artifacts.yml`) at the release tags, from `v1.0.0` on. Nothing is published
+the release CI (`ci/release-artifacts.yml`, moving into `.github/workflows/` in a follow-up) once enabled on release tags. Nothing is published
 from a development checkout. Until a tag exists, `pull` has nothing to fetch: build locally instead (below).
 
 ## Pull and run
@@ -83,7 +83,7 @@ scripts/docker.sh up -d server
 - The image carries the OCI labels: title `B-Line`, description `B-Line, built on Niluthon's Xenithium`, source
   `https://github.com/nxtlvlyt/b-line`, license `Apache-2.0`, version = the release tag (the `XEN_BUILD_REV` build arg),
   and `org.xenithium=1` (the "containers hold the cards" checks skip them).
-- The release CI (`.github/workflows/release-artifacts.yml`, on `v*` tags) packs the two prebuilt engine tarballs
+- The release CI (`ci/release-artifacts.yml`, moving into `.github/workflows/` in a follow-up, on `v*` tags) packs the two prebuilt engine tarballs
   (`bmg`: e223,e222,e211 and `b60`: e211, with `SHA256SUMS` and the manifest check), uploads them to the release, builds
   this image and pushes `ghcr.io/nxtlvlyt/b-line:<tag>` (and `:latest` on non-prerelease tags) with the runner's own
   `GITHUB_TOKEN`. No secret is stored in the repository; see [releasing.md](releasing.md) for the engine tarballs.

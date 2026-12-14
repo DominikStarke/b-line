@@ -197,8 +197,10 @@ before anything is downloaded:
   validate` refuses it strictly (exit 1) and accepts it for shape only with `--allow-placeholder`, and a pin whose
   `git_describe` says `not-published` (a local test build) is refused the same way. `install.sh` then prints
   `engine: no prebuilt engine published yet (...): compiling from source` and compiles here, instead of starting a
-  download that would 404. The published v1.0.0 asset (built from the engine source with Intel's icpx) replaces this
-  pin at the release, by copying `dist/<tarball>.manifest.json` over it ([releasing.md](releasing.md) step 2).
+  download that would 404. The release CI workflow (`ci/release-artifacts.yml`) lands in `.github/workflows/` in a
+  follow-up; until prebuilt downloads are published, `install.sh` builds from source. Once published, a release asset
+  (built from the engine source with Intel's icpx) replaces this
+  pin by copying `dist/<tarball>.manifest.json` over it ([releasing.md](releasing.md) step 2).
   (rc7.1 pinned the engine built from the tag `bline-rc7`, release
   asset `bline-engine-v0.7.0-rc7-linux-x86_64-bmg-neo26.44.tar.gz`, NEO 26.44.40734.8, oneAPI 2026.2; that pin is kept
   as a test fixture, `tests/install/engine-release-rc7.json`.)

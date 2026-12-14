@@ -162,9 +162,10 @@ default path, answers match rc9.
   `scripts/docker.sh build` builds locally right away. `scripts/docker.sh --profile ui up -d` adds the hardened `ui`
   profile service (loopback-only port, read-only API key, `devices: []`, `python3` in runtime deps, `./.bline-home`
   pre-created owned by your user). `docker/Dockerfile` ships `LICENSE` and `NOTICE` plus OCI labels
-  (`org.xenithium=1` kept) and runs all host tests as a hard gate. `.github/workflows/release-artifacts.yml` packs
+  (`org.xenithium=1` kept) and runs all host tests as a hard gate. `ci/release-artifacts.yml` (staged under
+  `ci/` for 1.0.0; it lands in `.github/workflows/` in a follow-up alongside prebuilt downloads) packs
   `bmg` and `b60` tarballs, verifies `SHA256SUMS` and manifests, builds the image, and pushes GHCR images on `v*`
-  tags when CI is configured. Tests: `tests/install/test-docker.py`, `tests/install/test-prebuilt.py`,
+  tags when CI is enabled. Tests: `tests/install/test-docker.py`, `tests/install/test-prebuilt.py`,
   `tests/install/test-install.sh`.
 
 ### Unified TUI launcher and Chat tab

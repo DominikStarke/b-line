@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 nxtlvltech. B-Line, built on Niluthon's Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 # Gap 8 of the UX review: the prebuilt Docker image recipe (docker/Dockerfile, compose.yaml, scripts/docker.sh,
-# .github/workflows/release-artifacts.yml, docs/docker.md). Host only: no GPU, no docker daemon, no network, no sudo;
+# ci/release-artifacts.yml, docs/docker.md). Host only: no GPU, no docker daemon, no network, no sudo;
 # nothing outside WORKDIR is written. scripts/docker.sh is run against a fake `docker` binary in a temp PATH (it logs
 # the arguments and the environment it was given, then exits 0), so the checks are hermetic and deterministic.
 #   PYTHONDONTWRITEBYTECODE=1 python3 -I tests/install/test-docker.py [WORKDIR]
@@ -17,7 +17,7 @@
 #     /dev/dri, which WSL2 does not have);
 #   - scripts/install-deps.sh: python3 in common=(...), so the runtime image (and a host --runtime install) carries the
 #     interpreter the ui service runs bline-ui.py with;
-#   - .github/workflows/release-artifacts.yml: exists, triggers on v* tags and workflow_dispatch, references
+#   - ci/release-artifacts.yml: exists, triggers on v* tags and workflow_dispatch, references
 #     ghcr.io/nxtlvlyt/b-line, build-release.sh and the runner GITHUB_TOKEN, packs bmg (e223,e222,e211) and b60
 #     (e211), checks SHA256SUMS + bline-engine-fetch.py validate, builds --target runtime with XEN_BUILD_REV, checks
 #     the labels and LICENSE/NOTICE, checks python3 + bline-ui.py inside the built image, pushes :<tag> (and
@@ -60,7 +60,7 @@ def read(rel):
 df = read("docker/Dockerfile")
 cy = read("compose.yaml")
 ds = read("scripts/docker.sh")
-wf_path = os.path.join(REPO, ".github", "workflows", "release-artifacts.yml")
+wf_path = os.path.join(REPO, "ci", "release-artifacts.yml")
 wf = open(wf_path).read() if os.path.isfile(wf_path) else ""
 
 # ---- docker/Dockerfile ---------------------------------------------------------------------------------------------
@@ -124,7 +124,7 @@ check("install-deps.sh: python3 is in common=(...) (the ui service runs python3 
 check("install-deps.sh: python3 comes from Ubuntu's archive, so it is NOT pinned in docker/deps.lock",
       not re.search(r"(?m)^python3\s", read("docker/deps.lock")), read("docker/deps.lock"))
 
-# ---- .github/workflows/release-artifacts.yml ----------------------------------------------------------------------
+# ---- ci/release-artifacts.yml -------------------------------------------------------------------------------------
 check("release-artifacts.yml exists", os.path.isfile(wf_path), wf_path)
 check("workflow: triggers on push tags v* and workflow_dispatch",
       "tags: ['v*']" in wf and "workflow_dispatch:" in wf, wf)
