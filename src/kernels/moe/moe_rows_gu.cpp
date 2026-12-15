@@ -316,8 +316,7 @@ inline void gate_up_blk_body(int j, int n, int p0, int H, int I, int G, const ui
 template <int TI, int NRB, bool BIAS, int KG>
 inline void gate_up_blk_body_split(int j, int proj, int n, int p0, int H, int I, int G, const uint8_t *codes, const sycl::half *scales,
                                    const int32_t *row, const bf16 *x, bf16 *hbuf) SYCL_ESIMD_FUNCTION {
-  constexpr int R = NRB * 8, WG = 2 * TI, kMine = (R + WG - 1) / WG, kTile = 8 * w4::kKPerCall;
-  constexpr int kABytes = R * kGroup * 2, kSlot = kABytes + (BIAS ? R * 4 : 0);  // this block's A tiles + BIAS sums
+  constexpr int R = NRB * 8, WG = 2 * TI, kMine = (R + WG - 1) / WG, kTile = 8 * w4::kKPerCall, kSlot = kGuSlot<BIAS>;
   const int lid = proj * TI + j;
   int rr[kMine];
 #pragma unroll
@@ -337,7 +336,7 @@ inline void gate_up_blk_body_split(int j, int proj, int n, int p0, int H, int I,
         esimd::slm_block_store<bf16, w4::kKPerCall>(static_cast<uint32_t>(slot * kSlot + (((jc * NRB + rb) * 8 + rl) * w4::kKPerCall) * 2),
                                                      a.template select<w4::kKPerCall, 1>(jc * w4::kKPerCall));
       if constexpr (BIAS)
-        esimd::slm_scalar_store<float>(static_cast<uint32_t>(slot * kSlot + kABytes + r * 4), esimd::reduce<float>(esimd::simd<float, kGroup>(a), std::plus<>()));
+        esimd::slm_scalar_store<float>(static_cast<uint32_t>(slot * kSlot + kGuABytes + r * 4), esimd::reduce<float>(esimd::simd<float, kGroup>(a), std::plus<>()));
     }
   };
   esimd::simd<float, R * kW> acc(0.f);
@@ -355,7 +354,7 @@ inline void gate_up_blk_body_split(int j, int proj, int n, int p0, int H, int I,
     if constexpr (BIAS) {
 #pragma unroll
       for (int rb = 0; rb < NRB; ++rb) {
-        const esimd::simd<float, 8> sb = esimd::slm_block_load<float, 8>(base + kABytes + rb * 32) * kW4Bias;
+        const esimd::simd<float, 8> sb = esimd::slm_block_load<float, 8>(base + kGuABytes + rb * 32) * kW4Bias;
 #pragma unroll
         for (int r = 0; r < 8; ++r) pg.template select<kW, 1>((rb * 8 + r) * kW) = sb[r];
       }
@@ -418,56 +417,28 @@ sycl::event gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks, const b
   const int32_t *blk = sc.blk, *blk_n = sc.blk_n, *row = sc.row;
   bf16 *hbuf = sc.h;
   constexpr int WG = TI == 8 ? 2 * TI : TI;  // TI = 8: 8 tiles x (gate | up) lanes fill the 16-wide SIMD
-  constexpr size_t kSlot4 = static_cast<size_t>(kGuSlot<BIAS>);
-  constexpr size_t kSlm0 = static_cast<size_t>(2 * KG) * kSlot4;
-  constexpr size_t kSlm8 = TI == 8 ? static_cast<size_t>(2 * 2 * kSlot4) : 0;  // paired 2 x 32-row blocks (NRB = 8, KG = 1)
-  constexpr size_t kExch = TI == 8 ? static_cast<size_t>(2 * TI * 2 * kMoeBlkRows * kW) * sizeof(bf16) : 0;
-  constexpr size_t kAB = kSlm0 > kSlm8 ? kSlm0 : kSlm8;
-  constexpr size_t kSlm = kAB > kExch ? kAB : kExch;
-  const int ngroups = TI == 8 ? (max_blks + 1) / 2 : max_blks;  // TI = 8: one work-group per block pair
+  constexpr size_t kExch = static_cast<size_t>(2 * TI * kMoeBlkRows * kW) * sizeof(bf16);
+  constexpr size_t kSlm0 = static_cast<size_t>(2 * KG * kGuSlot<BIAS>);
+  constexpr size_t kSlm = kSlm0 > kExch ? kSlm0 : kExch;
   return q.submit([&](sycl::handler &cgh) {
-    cgh.parallel_for<MrGateUpBlkT<TI, BIAS, KG>>(sycl::nd_range<1>(static_cast<size_t>(ngroups) * WG, WG), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    cgh.parallel_for<MrGateUpBlkT<TI, BIAS, KG>>(sycl::nd_range<1>(static_cast<size_t>(max_blks) * WG, WG), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
       esimd::slm_init<kSlm>();
       const int b = static_cast<int>(it.get_group(0)), lid = static_cast<int>(it.get_local_id(0));
-      if constexpr (TI == 8) {  // two consecutive full 32-row blocks of one expert share the weight pass (NRB = 8, KG = 1)
-        const int b0 = 2 * b;
-        if (b0 >= blk_n[0]) return;  // the whole work-group
+      if (b >= blk_n[0]) return;  // the whole work-group
+      const esimd::simd<int32_t, 4> bp = esimd::block_load<int32_t, 4>(blk + static_cast<size_t>(b) * 4);
+      const int e = bp[0], p0 = bp[1], n = bp[2];
+      const uint8_t *blob = blobs[e];
+      const uint8_t *codes = blob + lay.gu_codes;
+      const sycl::half *scales = reinterpret_cast<const sycl::half *>(blob + lay.gu_scales);
+      if constexpr (TI == 8) {
         const int j = lid >> 1, proj = lid & 1;
-        const esimd::simd<int32_t, 4> bp0 = esimd::block_load<int32_t, 4>(blk + static_cast<size_t>(b0) * 4);
-        const bool has1 = b0 + 1 < blk_n[0];
-        esimd::simd<int32_t, 4> bp1(0);
-        if (has1) bp1 = esimd::block_load<int32_t, 4>(blk + static_cast<size_t>(b0 + 1) * 4);
-        const int e0 = bp0[0], p00 = bp0[1], n0 = bp0[2], e1 = bp1[0], p01 = bp1[1], n1 = bp1[2];
-        auto single = [&](int e, int p0, int n) SYCL_ESIMD_FUNCTION {
-          const uint8_t *blob = blobs[e];
-          const uint8_t *codes = blob + lay.gu_codes;
-          const sycl::half *scales = reinterpret_cast<const sycl::half *>(blob + lay.gu_scales);
-          switch ((n + 7) / 8) {  // uniform over the work-group
-            case 1: gate_up_blk_body_split<TI, 1, BIAS, KG>(j, proj, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
-            case 2: gate_up_blk_body_split<TI, 2, BIAS, KG>(j, proj, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
-            case 3: gate_up_blk_body_split<TI, 3, BIAS, KG>(j, proj, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
-            default: gate_up_blk_body_split<TI, 4, BIAS, KG>(j, proj, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
-          }
-        };
-        if (has1 && e0 == e1 && p01 == p00 + n0 && n0 == kMoeBlkRows && n1 == kMoeBlkRows) {
-          const uint8_t *blob = blobs[e0];
-          const uint8_t *codes = blob + lay.gu_codes;
-          const sycl::half *scales = reinterpret_cast<const sycl::half *>(blob + lay.gu_scales);
-          gate_up_blk_body_split<TI, 8, BIAS, 1>(j, proj, 2 * kMoeBlkRows, p00, H, I, G, codes, scales, row, x, hbuf);
-        } else {
-          single(e0, p00, n0);
-          if (has1) {
-            esimd::barrier();  // the first body's epilogue readers (gate lanes) before the second stages
-            single(e1, p01, n1);
-          }
+        switch ((n + 7) / 8) {  // uniform over the work-group
+          case 1: gate_up_blk_body_split<TI, 1, BIAS, KG>(j, proj, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
+          case 2: gate_up_blk_body_split<TI, 2, BIAS, KG>(j, proj, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
+          case 3: gate_up_blk_body_split<TI, 3, BIAS, KG>(j, proj, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
+          default: gate_up_blk_body_split<TI, 4, BIAS, KG>(j, proj, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
         }
       } else {
-        if (b >= blk_n[0]) return;  // the whole work-group
-        const esimd::simd<int32_t, 4> bp = esimd::block_load<int32_t, 4>(blk + static_cast<size_t>(b) * 4);
-        const int e = bp[0], p0 = bp[1], n = bp[2];
-        const uint8_t *blob = blobs[e];
-        const uint8_t *codes = blob + lay.gu_codes;
-        const sycl::half *scales = reinterpret_cast<const sycl::half *>(blob + lay.gu_scales);
         switch ((n + 7) / 8) {  // uniform over the work-group
           case 1: gate_up_blk_body<TI, 1, BIAS, KG>(lid, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
           case 2: gate_up_blk_body<TI, 2, BIAS, KG>(lid, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
@@ -732,7 +703,6 @@ template <int TI, int NRB, int KG>
 inline void gate_up8_blk_body_split(int j, int proj, int n, int p0, int H, int I, int G, int k0, int NS, const uint8_t *codes,
                                     const sycl::half *scales, const int32_t *row, const int8_t *xq, const float *xs, int8_t *hq, float *hs) SYCL_ESIMD_FUNCTION {
   constexpr int R = NRB * 8, WG = 2 * TI, kMine = (R + WG - 1) / WG, kTile = 8 * kK8, kC8 = kGroup / kK8;
-  constexpr int kABytes = R * kGroup, kSlot = kABytes + R * 4;  // this block's A tiles (int8) + rows' group scales
   const int lid = proj * TI + j;
   int rr[kMine];
 #pragma unroll
@@ -749,8 +719,8 @@ inline void gate_up8_blk_body_split(int j, int proj, int n, int p0, int H, int I
       const int rb = r / 8, rl = r % 8;
 #pragma unroll
       for (int jc = 0; jc < kC8; ++jc)
-        esimd::slm_block_store<int8_t, kK8>(static_cast<uint32_t>(slot * kSlot + ((jc * NRB + rb) * 8 + rl) * kK8), a.template select<kK8, 1>(jc * kK8));
-      esimd::slm_scalar_store<float>(static_cast<uint32_t>(slot * kSlot + kABytes + r * 4), xs[static_cast<size_t>(rr[i]) * G + g]);
+        esimd::slm_block_store<int8_t, kK8>(static_cast<uint32_t>(slot * kGu8Slot + ((jc * NRB + rb) * 8 + rl) * kK8), a.template select<kK8, 1>(jc * kK8));
+      esimd::slm_scalar_store<float>(static_cast<uint32_t>(slot * kGu8Slot + kGu8ABytes + r * 4), xs[static_cast<size_t>(rr[i]) * G + g]);
     }
   };
   esimd::simd<float, R * kW> acc(0.f);
@@ -763,7 +733,7 @@ inline void gate_up8_blk_body_split(int j, int proj, int n, int p0, int H, int I
       for (int gi = 0; gi < KG; ++gi) stage(g + KG + gi, ((g / KG + 1) & 1) * KG + gi);
     esimd::simd<uint8_t, kW4BlockBytes> bw = w4::load_block(codes + (static_cast<size_t>(g) * 2 * TI + proj * TI + j) * kW4BlockBytes);
     const esimd::simd<float, kW> sc = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g) * 2 * I + proj * I + j * kW);
-    const uint32_t base = static_cast<uint32_t>((((g / KG) & 1) * KG + g % KG) * kSlot);
+    const uint32_t base = static_cast<uint32_t>((((g / KG) & 1) * KG + g % KG) * kGu8Slot);
     esimd::simd<int32_t, R * kW> pg(0);
 #pragma unroll
     for (int jc = 0; jc < kC8; ++jc) {
@@ -777,79 +747,66 @@ inline void gate_up8_blk_body_split(int j, int proj, int n, int p0, int H, int I
         pg.template select<8 * kW, 1>(rb * 8 * kW) = c;
       }
     }
-    const esimd::simd<float, R> sa = esimd::slm_block_load<float, R>(base + kABytes);
+    const esimd::simd<float, R> sa = esimd::slm_block_load<float, R>(base + kGu8ABytes);
 #pragma unroll
     for (int r = 0; r < R; ++r)
       acc.template select<kW, 1>(r * kW) += esimd::simd<float, kW>(pg.template select<kW, 1>(r * kW)) * (sc * static_cast<float>(sa[r]));
     if ((g + 1) % KG == 0) esimd::barrier();  // the last group ends on one: the SLM is free for the epilogue
   }
-  // Epilogue in chunks of up to 32 rows (exchange 2 TI 32 16 bf16 = 16 KiB, within the slots' SLM): write the bf16-rounded
-  // projection rows ([tile][proj][chunk row]), exchange barrier, gate lanes run the swiglu (8-row blocks, the single-lane
-  // body's expression), amax over the chunk's rows, then the segment quantisation as before. All 16 lanes reach every
-  // barrier; proj 1 lanes idle after the exchange.
-  constexpr int kCR = 4, kRT = kCR * 8, kNCh = (NRB + kCR - 1) / kCR;  // 32-row chunks
-  for (int ch = 0; ch < kNCh; ++ch) {
-    const int rb0 = ch * kCR, nch = NRB - rb0 < kCR ? NRB - rb0 : kCR;
+  // Epilogue: the bf16-rounded projection rows into the exchange area ([tile][proj][row]) at the slots' start.
 #pragma unroll
-    for (int k = 0; k < nch; ++k) {
-      esimd::simd<bf16, 8 * kW> bv = esimd::simd<bf16, 8 * kW>(acc.template select<8 * kW, 1>((rb0 + k) * 8 * kW));
+  for (int rb = 0; rb < NRB; ++rb) {
+    esimd::simd<bf16, 8 * kW> bv = esimd::simd<bf16, 8 * kW>(acc.template select<8 * kW, 1>(rb * 8 * kW));
+#pragma unroll
+    for (int r = 0; r < 8; ++r)
+      esimd::slm_block_store<bf16, kW>(static_cast<uint32_t>((((j * 2 + proj) * R) + rb * 8 + r) * kW * sizeof(bf16)), bv.template select<kW, 1>(r * kW));
+  }
+  esimd::barrier();
+  esimd::simd<bf16, R * kW> hvb;  // gate lanes: the bf16 h of this tile's columns
+  if (proj == 0) {
+#pragma unroll
+    for (int rb = 0; rb < NRB; ++rb) {
+      esimd::simd<bf16, 8 * kW> gv, uv;
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        gv.template select<kW, 1>(r * kW) = esimd::slm_block_load<bf16, kW>(static_cast<uint32_t>(((j * 2 + 0) * R + rb * 8 + r) * kW * sizeof(bf16)));
+        uv.template select<kW, 1>(r * kW) = esimd::slm_block_load<bf16, kW>(static_cast<uint32_t>(((j * 2 + 1) * R + rb * 8 + r) * kW * sizeof(bf16)));
+      }
+      const esimd::simd<float, 8 * kW> gb = gv, ub = uv;
+      hvb.template select<8 * kW, 1>(rb * 8 * kW) = gb * sigmoid_v<8 * kW>(gb) * ub;
+    }
+  }
+  esimd::barrier();  // every exchange read is done before the amax area overwrites the slots
+  if (proj == 0) {
+    esimd::simd<float, R> am;
+#pragma unroll
+    for (int rb = 0; rb < NRB; ++rb)
 #pragma unroll
       for (int r = 0; r < 8; ++r)
-        esimd::slm_block_store<bf16, kW>(static_cast<uint32_t>((((j * 2 + proj) * kRT + k * 8 + r) * kW * sizeof(bf16))), bv.template select<kW, 1>(r * kW));
+        am[rb * 8 + r] = esimd::hmax<float>(esimd::abs(esimd::simd<float, kW>(hvb.template select<kW, 1>((rb * 8 + r) * kW).read())));
+    esimd::slm_block_store<float, R>(static_cast<uint32_t>(j * R * 4), am);
+  }
+  esimd::barrier();
+  if (proj == 0) {
+    const int seg = (k0 + j * kW) / kGroup - k0 / kGroup;
+    esimd::simd<float, R> sm(0.f);
+#pragma unroll
+    for (int t = 0; t < TI; ++t)
+      if ((k0 + t * kW) / kGroup - k0 / kGroup == seg) sm = esimd::max(sm, esimd::slm_block_load<float, R>(static_cast<uint32_t>(t * R * 4)));
+    esimd::simd<float, R> inv(0.f), sv(0.f);
+    const esimd::simd_mask<R> nz = sm > 0.f;
+    inv.merge(esimd::div_ieee(esimd::simd<float, R>(127.f), sm), nz);
+    sv.merge(esimd::div_ieee(sm, esimd::simd<float, R>(127.f)), nz);
+    const bool first = j == 0 || (k0 + (j - 1) * kW) / kGroup - k0 / kGroup != seg;  // writes the segment's scales
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      if (r >= n) break;
+      const esimd::simd<float, kW> hf = esimd::simd<float, kW>(hvb.template select<kW, 1>(r * kW).read());
+      const esimd::simd<float, kW> t = esimd::rnde<float, kW>(hf * static_cast<float>(inv[r]));
+      const esimd::simd<int8_t, kW> qv = esimd::max(esimd::min(t, 127.f), -127.f);
+      esimd::block_store<int8_t, kW>(hq + static_cast<size_t>(p0 + r) * I + j * kW, qv);
+      if (first) hs[static_cast<size_t>(p0 + r) * NS + seg] = sv[r];
     }
-    esimd::barrier();
-    esimd::simd<bf16, kRT * kW> hvb;  // gate lanes: the chunk's bf16 h of this tile's columns
-    if (proj == 0) {
-#pragma unroll
-      for (int k = 0; k < nch; ++k) {
-        esimd::simd<bf16, 8 * kW> gv, uv;
-#pragma unroll
-        for (int r = 0; r < 8; ++r) {
-          gv.template select<kW, 1>(r * kW) = esimd::slm_block_load<bf16, kW>(static_cast<uint32_t>(((j * 2 + 0) * kRT + k * 8 + r) * kW * sizeof(bf16)));
-          uv.template select<kW, 1>(r * kW) = esimd::slm_block_load<bf16, kW>(static_cast<uint32_t>(((j * 2 + 1) * kRT + k * 8 + r) * kW * sizeof(bf16)));
-        }
-        const esimd::simd<float, 8 * kW> gb = gv, ub = uv;
-        hvb.template select<8 * kW, 1>(k * 8 * kW) = gb * sigmoid_v<8 * kW>(gb) * ub;
-      }
-    }
-    esimd::barrier();  // every exchange read is done before the amax area overwrites the slots
-    if (proj == 0) {
-      esimd::simd<float, kRT> am(0.f);
-#pragma unroll
-      for (int k = 0; k < nch; ++k)
-#pragma unroll
-        for (int r = 0; r < 8; ++r)
-          am[k * 8 + r] = esimd::hmax<float>(esimd::abs(esimd::simd<float, kW>(hvb.template select<kW, 1>((k * 8 + r) * kW).read())));
-      esimd::slm_block_store<float, kRT>(static_cast<uint32_t>(j * kRT * 4), am);
-    }
-    esimd::barrier();
-    if (proj == 0) {
-      const int seg = (k0 + j * kW) / kGroup - k0 / kGroup;
-      esimd::simd<float, kRT> sm(0.f);
-#pragma unroll
-      for (int t = 0; t < TI; ++t)
-        if ((k0 + t * kW) / kGroup - k0 / kGroup == seg) sm = esimd::max(sm, esimd::slm_block_load<float, kRT>(static_cast<uint32_t>(t * kRT * 4)));
-      esimd::simd<float, kRT> inv(0.f), sv(0.f);
-      const esimd::simd_mask<kRT> nz = sm > 0.f;
-      inv.merge(esimd::div_ieee(esimd::simd<float, kRT>(127.f), sm), nz);
-      sv.merge(esimd::div_ieee(sm, esimd::simd<float, kRT>(127.f)), nz);
-      const bool first = j == 0 || (k0 + (j - 1) * kW) / kGroup - k0 / kGroup != seg;  // writes the segment's scales
-#pragma unroll
-      for (int k = 0; k < nch; ++k) {
-        if (rb0 * 8 + k * 8 >= n) break;
-#pragma unroll
-        for (int r = 0; r < 8; ++r) {
-          const int ri = rb0 * 8 + k * 8 + r;
-          if (ri >= n) break;
-          const esimd::simd<float, kW> hf = esimd::simd<float, kW>(hvb.template select<kW, 1>((k * 8 + r) * kW).read());
-          const esimd::simd<float, kW> t = esimd::rnde<float, kW>(hf * static_cast<float>(inv[k * 8 + r]));
-          const esimd::simd<int8_t, kW> qv = esimd::max(esimd::min(t, 127.f), -127.f);
-          esimd::block_store<int8_t, kW>(hq + static_cast<size_t>(p0 + ri) * I + j * kW, qv);
-          if (first) hs[static_cast<size_t>(p0 + ri) * NS + seg] = sv[k * 8 + r];
-        }
-      }
-    }
-    esimd::barrier();  // the next chunk's exchange writes must not race this chunk's reads / quantisation
   }
 }
 
@@ -866,56 +823,28 @@ sycl::event gate_up8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const 
   int8_t *hq = sc.hq;
   float *hs = sc.hs;
   constexpr int WG = TI == 8 ? 2 * TI : TI;  // TI = 8: 8 tiles x (gate | up) lanes fill the 16-wide SIMD
-  constexpr size_t kSlot4 = static_cast<size_t>(kGu8Slot);
-  constexpr size_t kSlm0 = static_cast<size_t>(2 * KG) * kSlot4;
-  constexpr size_t kSlm8 = TI == 8 ? static_cast<size_t>(2 * 2 * kSlot4) : 0;  // paired 2 x 32-row blocks (NRB = 8, KG = 1)
-  constexpr size_t kExch = TI == 8 ? static_cast<size_t>(2 * TI * kMoeBlkRows * kW) * sizeof(bf16) : 0;  // a 32-row epilogue chunk
-  constexpr size_t kAB = kSlm0 > kSlm8 ? kSlm0 : kSlm8;
-  constexpr size_t kSlm = kAB > kExch ? kAB : kExch;
-  const int ngroups = TI == 8 ? (max_blks + 1) / 2 : max_blks;  // TI = 8: one work-group per block pair
+  constexpr size_t kExch = static_cast<size_t>(2 * TI * kMoeBlkRows * kW) * sizeof(bf16);
+  constexpr size_t kSlm0 = static_cast<size_t>(2 * KG * kGu8Slot);
+  constexpr size_t kSlm = kSlm0 > kExch ? kSlm0 : kExch;
   return q.submit([&](sycl::handler &cgh) {
-    cgh.parallel_for<MrGateUp8Blk<TI, KG>>(sycl::nd_range<1>(static_cast<size_t>(ngroups) * WG, WG), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    cgh.parallel_for<MrGateUp8Blk<TI, KG>>(sycl::nd_range<1>(static_cast<size_t>(max_blks) * WG, WG), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
       esimd::slm_init<kSlm>();
       const int b = static_cast<int>(it.get_group(0)), lid = static_cast<int>(it.get_local_id(0));
-      if constexpr (TI == 8) {  // two consecutive full 32-row blocks of one expert share the weight pass (NRB = 8, KG = 1)
-        const int b0 = 2 * b;
-        if (b0 >= blk_n[0]) return;
+      if (b >= blk_n[0]) return;
+      const esimd::simd<int32_t, 4> bp = esimd::block_load<int32_t, 4>(blk + static_cast<size_t>(b) * 4);
+      const int e = bp[0], p0 = bp[1], n = bp[2];
+      const uint8_t *blob = blobs[e];
+      const uint8_t *codes = blob + lay.gu_codes;
+      const sycl::half *scales = reinterpret_cast<const sycl::half *>(blob + lay.gu_scales);
+      if constexpr (TI == 8) {
         const int j = lid >> 1, proj = lid & 1;
-        const esimd::simd<int32_t, 4> bp0 = esimd::block_load<int32_t, 4>(blk + static_cast<size_t>(b0) * 4);
-        const bool has1 = b0 + 1 < blk_n[0];
-        esimd::simd<int32_t, 4> bp1(0);
-        if (has1) bp1 = esimd::block_load<int32_t, 4>(blk + static_cast<size_t>(b0 + 1) * 4);
-        const int e0 = bp0[0], p00 = bp0[1], n0 = bp0[2], e1 = bp1[0], p01 = bp1[1], n1 = bp1[2];
-        auto single = [&](int e, int p0, int n) SYCL_ESIMD_FUNCTION {
-          const uint8_t *blob = blobs[e];
-          const uint8_t *codes = blob + lay.gu_codes;
-          const sycl::half *scales = reinterpret_cast<const sycl::half *>(blob + lay.gu_scales);
-          switch ((n + 7) / 8) {  // uniform over the work-group
-            case 1: gate_up8_blk_body_split<TI, 1, KG>(j, proj, n, p0, H, I, G, k0, NS, codes, scales, row, xq, xs, hq, hs); break;
-            case 2: gate_up8_blk_body_split<TI, 2, KG>(j, proj, n, p0, H, I, G, k0, NS, codes, scales, row, xq, xs, hq, hs); break;
-            case 3: gate_up8_blk_body_split<TI, 3, KG>(j, proj, n, p0, H, I, G, k0, NS, codes, scales, row, xq, xs, hq, hs); break;
-            default: gate_up8_blk_body_split<TI, 4, KG>(j, proj, n, p0, H, I, G, k0, NS, codes, scales, row, xq, xs, hq, hs); break;
-          }
-        };
-        if (has1 && e0 == e1 && p01 == p00 + n0 && n0 == kMoeBlkRows && n1 == kMoeBlkRows) {
-          const uint8_t *blob = blobs[e0];
-          const uint8_t *codes = blob + lay.gu_codes;
-          const sycl::half *scales = reinterpret_cast<const sycl::half *>(blob + lay.gu_scales);
-          gate_up8_blk_body_split<TI, 8, 1>(j, proj, 2 * kMoeBlkRows, p00, H, I, G, k0, NS, codes, scales, row, xq, xs, hq, hs);
-        } else {
-          single(e0, p00, n0);
-          if (has1) {
-            esimd::barrier();  // the first body's epilogue readers before the second stages
-            single(e1, p01, n1);
-          }
+        switch ((n + 7) / 8) {  // uniform over the work-group
+          case 1: gate_up8_blk_body_split<TI, 1, KG>(j, proj, n, p0, H, I, G, k0, NS, codes, scales, row, xq, xs, hq, hs); break;
+          case 2: gate_up8_blk_body_split<TI, 2, KG>(j, proj, n, p0, H, I, G, k0, NS, codes, scales, row, xq, xs, hq, hs); break;
+          case 3: gate_up8_blk_body_split<TI, 3, KG>(j, proj, n, p0, H, I, G, k0, NS, codes, scales, row, xq, xs, hq, hs); break;
+          default: gate_up8_blk_body_split<TI, 4, KG>(j, proj, n, p0, H, I, G, k0, NS, codes, scales, row, xq, xs, hq, hs); break;
         }
       } else {
-        if (b >= blk_n[0]) return;
-        const esimd::simd<int32_t, 4> bp = esimd::block_load<int32_t, 4>(blk + static_cast<size_t>(b) * 4);
-        const int e = bp[0], p0 = bp[1], n = bp[2];
-        const uint8_t *blob = blobs[e];
-        const uint8_t *codes = blob + lay.gu_codes;
-        const sycl::half *scales = reinterpret_cast<const sycl::half *>(blob + lay.gu_scales);
         switch ((n + 7) / 8) {  // uniform over the work-group
           case 1: gate_up8_blk_body<TI, 1, KG>(lid, n, p0, H, I, G, k0, NS, codes, scales, row, xq, xs, hq, hs); break;
           case 2: gate_up8_blk_body<TI, 2, KG>(lid, n, p0, H, I, G, k0, NS, codes, scales, row, xq, xs, hq, hs); break;
@@ -1035,85 +964,11 @@ inline void down8_blk_body(int j, int n, int p0, int H, int I, const uint8_t *co
   }
 }
 
-// A paired 64-row block (two consecutive full 32-row blocks of one expert, NP <= 5): the tile's 32-k codes are loaded
-// once and kept in registers while its two 32-row halves run one after the other (RH = 32 rows of accumulators at a
-// time). 16 items = one output tile each (tile pairs at 64 rows doubled the accumulators out of the register file).
-template <int NP, int P1, int PK>
-inline void down8_blk_body_pairrows(int j, int n, int p0, int H, int I, const uint8_t *codes, const sycl::half *scales, const int8_t *hq,
-                                    const float *hs, bf16 *y) SYCL_ESIMD_FUNCTION {
-  constexpr int NS = blk8_segments(NP, P1), SUB = PK / kK8, NRB = 8, R = NRB * 8, T = 16, NH = 4, RH = NH * 8;
-  constexpr int kTile = 8 * kK8, kPB = kOp8, kSOff = R * NP * kK8;
-  const int tiles = H / kW;
-  for (int r = j; r < R; r += T) {
-    const size_t lr = static_cast<size_t>(p0 + (r < n ? r : n - 1));
-    const int rb = r / 8, rl = r % 8;
-#pragma unroll
-    for (int g = 0; g < NP; ++g)
-      esimd::slm_block_store<int8_t, kK8>(static_cast<uint32_t>(((g * NRB + rb) * 8 + rl) * kK8), esimd::block_load<int8_t, kK8>(hq + lr * I + g * kK8));
-#pragma unroll
-    for (int sg = 0; sg < NS; ++sg) esimd::slm_scalar_store<float>(kSOff + static_cast<uint32_t>((sg * R + r) * 4), hs[lr * NS + sg]);
-  }
-  esimd::barrier();
-  constexpr auto hint = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::streaming>, esimd::cache_hint_L2<esimd::cache_hint::write_back>, esimd::alignment<32>};
-  const size_t tstride = static_cast<size_t>(SUB) * kPB, pstride = static_cast<size_t>(tiles) * tstride;
-  for (int t = j; t < tiles; t += T) {
-    esimd::simd<uint8_t, NP * kPB> raw;
-#pragma unroll
-    for (int g = 0; g < NP; ++g)
-      raw.template select<kPB, 1>(g * kPB) = esimd::block_load<uint8_t, kPB>(codes + static_cast<size_t>(g / SUB) * pstride + static_cast<size_t>(t) * tstride +
-                                                                                   static_cast<size_t>(g % SUB) * kPB);
-#pragma unroll
-    for (int half = 0; half < 2; ++half) {
-      esimd::simd<float, RH * kW> acc;
-#pragma unroll
-      for (int sg = 0; sg < NS; ++sg) {
-        const int g0 = sg == 0 ? 0 : P1 + (sg - 1) * kSegPieces8, g1 = sg == 0 ? P1 : std::min(NP, P1 + sg * kSegPieces8);
-        const esimd::simd<float, RH> sa2 = esimd::slm_block_load<float, RH>(kSOff + static_cast<uint32_t>((sg * R + half * RH) * 4));
-        const esimd::simd<float, kW> sc = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(sg) * H + t * kW);
-        esimd::simd<int32_t, RH * kW> s;
-#pragma unroll
-        for (int g = g0; g < g1; ++g) {
-          const esimd::simd<uint8_t, kPB> b = w4a8::to_s4<1>(raw.template select<kPB, 1>(g * kPB));
-          esimd::simd<uint8_t, NH * kTile> at = esimd::slm_block_load<uint8_t, NH * kTile>(static_cast<uint32_t>(g * NRB * kTile + half * NH * kTile));
-          const bool first = g == g0;
-#pragma unroll
-          for (int rb = 0; rb < NH; ++rb) {
-            const esimd::simd<uint8_t, kTile> a = at.template select<kTile, 1>(rb * kTile);
-            if (first) {
-              s.template select<8 * kW, 1>(rb * 8 * kW) = xmx::dpas<8, 8, int32_t, uint8_t, uint8_t, xmx::dpas_argument_type::s4, xmx::dpas_argument_type::s8>(b, a);
-            } else {
-              esimd::simd<int32_t, 8 * kW> c = s.template select<8 * kW, 1>(rb * 8 * kW);
-              c = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, uint8_t, xmx::dpas_argument_type::s4, xmx::dpas_argument_type::s8, 8 * kW, kPB, kTile>(c, b, a);
-              s.template select<8 * kW, 1>(rb * 8 * kW) = c;
-            }
-          }
-        }
-#pragma unroll
-        for (int r = 0; r < RH; ++r) {
-          const float ra = sa2[r];
-          const esimd::simd<float, kW> f = s.template select<kW, 1>(r * kW).read();
-          if (sg == 0) acc.template select<kW, 1>(r * kW) = f * (sc * ra);
-          else acc.template select<kW, 1>(r * kW) += f * (sc * ra);
-        }
-      }
-#pragma unroll
-      for (int r = 0; r < RH; ++r) {
-        if (half * RH + r >= n) break;
-        esimd::simd<bf16, kW> v;
-        v.template select<kW, 1>(0) = acc.template select<kW, 1>(r * kW).read();
-        esimd::block_store<bf16, kW>(y + static_cast<size_t>(p0 + half * RH + r) * H + t * kW, v, hint);
-      }
-    }
-  }
-}
-
 template <int NP, int P1, int PK>
 class MrDown8Blk;
 template <int NP, int P1, int PK>
 sycl::event down8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc) {
   constexpr int T = 16, NS = blk8_segments(NP, P1);
-  constexpr bool kPair = NP <= 5;  // paired full pairs fit the register / SLM budget (NP <= 5: 128 and 160 columns)
-  constexpr size_t kA = static_cast<size_t>(kMoeBlkRows) * NP * kK8 + static_cast<size_t>(NS) * kMoeBlkRows * 4;
   const int H = s.hidden, I = s.inter_local();
   const MoeBlobLayout lay = w.blob;
   const uint8_t *const *blobs = w.blobs;
@@ -1121,46 +976,21 @@ sycl::event down8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const Moe
   const int8_t *hq = sc.hq;
   const float *hs = sc.hs;
   bf16 *y = sc.y;
-  const int ngroups = kPair ? (max_blks + 1) / 2 : max_blks;
   return q.submit([&](sycl::handler &cgh) {
-    cgh.parallel_for<MrDown8Blk<NP, P1, PK>>(sycl::nd_range<1>(static_cast<size_t>(ngroups) * T, T), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-      esimd::slm_init<kPair ? 2 * kA : kA>();
+    cgh.parallel_for<MrDown8Blk<NP, P1, PK>>(sycl::nd_range<1>(static_cast<size_t>(max_blks) * T, T), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+      esimd::slm_init<kMoeBlkRows * NP * kK8 + NS * kMoeBlkRows * 4>();
       const int b = static_cast<int>(it.get_group(0)), j = static_cast<int>(it.get_local_id(0));
-      auto single = [&](int e, int p0, int n) SYCL_ESIMD_FUNCTION {
-        const uint8_t *blob = blobs[e];
-        const uint8_t *codes = blob + lay.dn_codes;
-        const sycl::half *scales = reinterpret_cast<const sycl::half *>(blob + lay.dn_scales);
-        switch ((n + 7) / 8) {  // uniform over the work-group
-          case 1: down8_blk_body<NP, P1, PK, 1>(j, n, p0, H, I, codes, scales, hq, hs, y); break;
-          case 2: down8_blk_body<NP, P1, PK, 2>(j, n, p0, H, I, codes, scales, hq, hs, y); break;
-          case 3: down8_blk_body<NP, P1, PK, 3>(j, n, p0, H, I, codes, scales, hq, hs, y); break;
-          default: down8_blk_body<NP, P1, PK, 4>(j, n, p0, H, I, codes, scales, hq, hs, y); break;
-        }
-      };
-      if constexpr (kPair) {
-        const int b0 = 2 * b;
-        if (b0 >= blk_n[0]) return;
-        const esimd::simd<int32_t, 4> bp0 = esimd::block_load<int32_t, 4>(blk + static_cast<size_t>(b0) * 4);
-        const bool has1 = b0 + 1 < blk_n[0];
-        esimd::simd<int32_t, 4> bp1(0);
-        if (has1) bp1 = esimd::block_load<int32_t, 4>(blk + static_cast<size_t>(b0 + 1) * 4);
-        const int e0 = bp0[0], p00 = bp0[1], n0 = bp0[2], e1 = bp1[0], p01 = bp1[1], n1 = bp1[2];
-        if (has1 && e0 == e1 && p01 == p00 + n0 && n0 == kMoeBlkRows && n1 == kMoeBlkRows) {
-          const uint8_t *blob = blobs[e0];
-          const uint8_t *codes = blob + lay.dn_codes;
-          const sycl::half *scales = reinterpret_cast<const sycl::half *>(blob + lay.dn_scales);
-          down8_blk_body_pairrows<NP, P1, PK>(j, 2 * kMoeBlkRows, p00, H, I, codes, scales, hq, hs, y);
-        } else {
-          single(e0, p00, n0);
-          if (has1) {
-            esimd::barrier();  // the first block's readers before the second stages into the SLM
-            single(e1, p01, n1);
-          }
-        }
-      } else {
-        if (b >= blk_n[0]) return;
-        const esimd::simd<int32_t, 4> bp = esimd::block_load<int32_t, 4>(blk + static_cast<size_t>(b) * 4);
-        single(bp[0], bp[1], bp[2]);
+      if (b >= blk_n[0]) return;
+      const esimd::simd<int32_t, 4> bp = esimd::block_load<int32_t, 4>(blk + static_cast<size_t>(b) * 4);
+      const int e = bp[0], p0 = bp[1], n = bp[2];
+      const uint8_t *blob = blobs[e];
+      const uint8_t *codes = blob + lay.dn_codes;
+      const sycl::half *scales = reinterpret_cast<const sycl::half *>(blob + lay.dn_scales);
+      switch ((n + 7) / 8) {  // uniform over the work-group
+        case 1: down8_blk_body<NP, P1, PK, 1>(j, n, p0, H, I, codes, scales, hq, hs, y); break;
+        case 2: down8_blk_body<NP, P1, PK, 2>(j, n, p0, H, I, codes, scales, hq, hs, y); break;
+        case 3: down8_blk_body<NP, P1, PK, 3>(j, n, p0, H, I, codes, scales, hq, hs, y); break;
+        default: down8_blk_body<NP, P1, PK, 4>(j, n, p0, H, I, codes, scales, hq, hs, y); break;
       }
     });
   });
@@ -1275,8 +1105,7 @@ inline void gate_up_w8_blk_body(int j, int n, int p0, int H, int I, int G, const
 template <int TI, int NRB, int KG>
 inline void gate_up_w8_blk_body_split(int j, int proj, int n, int p0, int H, int I, int G, const uint8_t *codes, const float *scales,
                                       const int32_t *row, const bf16 *x, bf16 *hbuf) SYCL_ESIMD_FUNCTION {
-  constexpr int R = NRB * 8, WG = 2 * TI, kMine = (R + WG - 1) / WG, kTile = 8 * w4::kKPerCall, kSlot = kGuSlot<false> * NRB / 4,
-                kHalfB = kW8BlockBytes / 2;
+  constexpr int R = NRB * 8, WG = 2 * TI, kMine = (R + WG - 1) / WG, kTile = 8 * w4::kKPerCall, kSlot = kGuSlot<false>, kHalfB = kW8BlockBytes / 2;
   const int lid = proj * TI + j;
   int rr[kMine];
 #pragma unroll
@@ -1365,56 +1194,25 @@ sycl::event gate_up_w8_blk(sycl::queue &q, const MoeShape &s, int max_blks, cons
   const int32_t *blk = sc.blk, *blk_n = sc.blk_n, *row = sc.row;
   bf16 *hbuf = sc.h;
   constexpr int WG = TI == 8 ? 2 * TI : TI;  // TI = 8: 8 tiles x (gate | up) lanes fill the 16-wide SIMD
-  constexpr size_t kSlot4 = static_cast<size_t>(kGuSlot<false>);
-  constexpr size_t kSlm0 = static_cast<size_t>(2 * KG) * kSlot4;
-  constexpr size_t kSlm8 = TI == 8 ? static_cast<size_t>(2 * 2 * kSlot4) : 0;  // paired 2 x 32-row blocks (NRB = 8, KG = 1)
-  constexpr size_t kExch = TI == 8 ? static_cast<size_t>(2 * TI * 2 * kMoeBlkRows * kW) * sizeof(bf16) : 0;
-  constexpr size_t kAB = kSlm0 > kSlm8 ? kSlm0 : kSlm8;
-  constexpr size_t kSlm = kAB > kExch ? kAB : kExch;
-  const int ngroups = TI == 8 ? (max_blks + 1) / 2 : max_blks;  // TI = 8: one work-group per block pair
   return q.submit([&](sycl::handler &cgh) {
-    cgh.parallel_for<MrGateUpW8Blk<TI, KG>>(sycl::nd_range<1>(static_cast<size_t>(ngroups) * WG, WG), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-      esimd::slm_init<kSlm>();
+    cgh.parallel_for<MrGateUpW8Blk<TI, KG>>(sycl::nd_range<1>(static_cast<size_t>(max_blks) * WG, WG), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+      esimd::slm_init<2 * KG * kGuSlot<false>>();
       const int b = static_cast<int>(it.get_group(0)), lid = static_cast<int>(it.get_local_id(0));
-      if constexpr (TI == 8) {  // two consecutive full 32-row blocks of one expert share the weight pass (NRB = 8, KG = 1)
-        const int b0 = 2 * b;
-        if (b0 >= blk_n[0]) return;  // the whole work-group
+      if (b >= blk_n[0]) return;  // the whole work-group
+      const esimd::simd<int32_t, 4> bp = esimd::block_load<int32_t, 4>(blk + static_cast<size_t>(b) * 4);
+      const int e = bp[0], p0 = bp[1], n = bp[2];
+      const uint8_t *blob = blobs[e];
+      const uint8_t *codes = blob + lay.gu_codes;
+      const float *scales = reinterpret_cast<const float *>(blob + lay.gu_scales);
+      if constexpr (TI == 8) {
         const int j = lid >> 1, proj = lid & 1;
-        const esimd::simd<int32_t, 4> bp0 = esimd::block_load<int32_t, 4>(blk + static_cast<size_t>(b0) * 4);
-        const bool has1 = b0 + 1 < blk_n[0];
-        esimd::simd<int32_t, 4> bp1(0);
-        if (has1) bp1 = esimd::block_load<int32_t, 4>(blk + static_cast<size_t>(b0 + 1) * 4);
-        const int e0 = bp0[0], p00 = bp0[1], n0 = bp0[2], e1 = bp1[0], p01 = bp1[1], n1 = bp1[2];
-        auto single = [&](int e, int p0, int n) SYCL_ESIMD_FUNCTION {
-          const uint8_t *blob = blobs[e];
-          const uint8_t *codes = blob + lay.gu_codes;
-          const float *scales = reinterpret_cast<const float *>(blob + lay.gu_scales);
-          switch ((n + 7) / 8) {  // uniform over the work-group
-            case 1: gate_up_w8_blk_body_split<TI, 1, KG>(j, proj, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
-            case 2: gate_up_w8_blk_body_split<TI, 2, KG>(j, proj, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
-            case 3: gate_up_w8_blk_body_split<TI, 3, KG>(j, proj, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
-            default: gate_up_w8_blk_body_split<TI, 4, KG>(j, proj, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
-          }
-        };
-        if (has1 && e0 == e1 && p01 == p00 + n0 && n0 == kMoeBlkRows && n1 == kMoeBlkRows) {
-          const uint8_t *blob = blobs[e0];
-          const uint8_t *codes = blob + lay.gu_codes;
-          const float *scales = reinterpret_cast<const float *>(blob + lay.gu_scales);
-          gate_up_w8_blk_body_split<TI, 8, 1>(j, proj, 2 * kMoeBlkRows, p00, H, I, G, codes, scales, row, x, hbuf);
-        } else {
-          single(e0, p00, n0);
-          if (has1) {
-            esimd::barrier();  // the first body's epilogue readers (gate lanes) before the second stages
-            single(e1, p01, n1);
-          }
+        switch ((n + 7) / 8) {  // uniform over the work-group
+          case 1: gate_up_w8_blk_body_split<TI, 1, KG>(j, proj, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
+          case 2: gate_up_w8_blk_body_split<TI, 2, KG>(j, proj, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
+          case 3: gate_up_w8_blk_body_split<TI, 3, KG>(j, proj, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
+          default: gate_up_w8_blk_body_split<TI, 4, KG>(j, proj, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
         }
       } else {
-        if (b >= blk_n[0]) return;  // the whole work-group
-        const esimd::simd<int32_t, 4> bp = esimd::block_load<int32_t, 4>(blk + static_cast<size_t>(b) * 4);
-        const int e = bp[0], p0 = bp[1], n = bp[2];
-        const uint8_t *blob = blobs[e];
-        const uint8_t *codes = blob + lay.gu_codes;
-        const float *scales = reinterpret_cast<const float *>(blob + lay.gu_scales);
         switch ((n + 7) / 8) {  // uniform over the work-group
           case 1: gate_up_w8_blk_body<TI, 1, KG>(lid, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
           case 2: gate_up_w8_blk_body<TI, 2, KG>(lid, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
@@ -1486,160 +1284,33 @@ inline void down_w8_blk_body(int j, int n, int p0, int H, int I, int NG, const u
   }
 }
 
-// down, 32 items = one output tile each (the 16-item tile-pair body held two tiles x R rows of accumulators; at 64
-// rows that doubles out of the register file). One tile per item keeps the single-block shapes' registers; a pair of
-// full 32-row blocks (NRB = 8, NG = 1) keeps the tile's 2 KiB weight block in registers across its two row halves.
-template <int NGMAX, int NRB>
-inline void down_w8_blk_body_t32(int j, int n, int p0, int H, int I, int NG, const uint8_t *codes, const float *scales, const bf16 *hbuf,
-                                 bf16 *y) SYCL_ESIMD_FUNCTION {
-  constexpr int kKC = w4::kKPerCall, kJC = kGroup / kKC, R = NRB * 8, T = 32, kTile = 8 * kKC, kHalfB = kW8BlockBytes / 2;
-  const int tiles = H / kW;
-  for (int r = j; r < R; r += T) {
-    const bf16 *src = hbuf + static_cast<size_t>(p0 + (r < n ? r : n - 1)) * I;
-    const int rb = r / 8, rl = r % 8;
-    for (int g = 0; g < NG; ++g) {
-      esimd::simd<bf16, kGroup> a = esimd::block_load<bf16, kGroup>(src + g * kGroup);
-#pragma unroll
-      for (int jc = 0; jc < kJC; ++jc)
-        esimd::slm_block_store<bf16, kKC>(static_cast<uint32_t>((((g * kJC + jc) * NRB + rb) * 8 + rl) * kKC * 2), a.template select<kKC, 1>(jc * kKC));
-    }
-  }
-  esimd::barrier();
-  constexpr auto hint = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::streaming>, esimd::cache_hint_L2<esimd::cache_hint::write_back>, esimd::alignment<32>};
-  for (int t = j; t < tiles; t += T) {
-    esimd::simd<float, R * kW> acc(0.f);
-    for (int g = 0; g < NG; ++g) {
-      const uint8_t *p0b = codes + (static_cast<size_t>(g) * tiles + t) * kW8BlockBytes;
-#pragma unroll
-      for (int hb = 0; hb < 2; ++hb) {
-        esimd::simd<int8_t, kHalfB> rw = w8_load<kHalfB>(p0b + hb * kHalfB);
-#pragma unroll
-        for (int c = 0; c < 4; ++c) {
-          const int jc = hb * 4 + c;
-          const esimd::simd<bf16, kDenseCallElems> b = w8_call(rw.template select<kDenseCallElems, 1>(c * kDenseCallElems));
-          esimd::simd<bf16, NRB * kTile> at = esimd::slm_block_load<bf16, NRB * kTile>(static_cast<uint32_t>(((g * kJC + jc) * NRB) * kTile * 2));
-#pragma unroll
-          for (int rb = 0; rb < NRB; ++rb) {
-            esimd::simd<float, 8 * kW> c0 = acc.template select<8 * kW, 1>(rb * 8 * kW);
-            c0 = xmx::dpas<8, 8, float, float, bf16, bf16>(c0, b, at.template select<kTile, 1>(rb * kTile).read());
-            acc.template select<8 * kW, 1>(rb * 8 * kW) = c0;
-          }
-        }
-      }
-    }
-    const esimd::simd<float, kW> s0 = esimd::block_load<float, kW>(scales + static_cast<size_t>(t) * kW);
-#pragma unroll
-    for (int r = 0; r < R; ++r) {
-      if (r >= n) break;
-      const esimd::simd<bf16, kW> v = esimd::simd<bf16, kW>(acc.template select<kW, 1>(r * kW).read() * s0);
-      esimd::block_store<bf16, kW>(y + static_cast<size_t>(p0 + r) * H + t * kW, v, hint);
-    }
-  }
-}
-
-// A paired 64-row block (two consecutive full 32-row blocks of one expert) with NG = 1: the tile's whole weight block
-// stays in registers while its two 32-row halves run one after the other (RH = 32 rows of accumulators at a time).
-template <int NGMAX>
-inline void down_w8_blk_body_t32_pair1(int j, int n, int p0, int H, int I, const uint8_t *codes, const float *scales, const bf16 *hbuf,
-                                       bf16 *y) SYCL_ESIMD_FUNCTION {
-  constexpr int kKC = w4::kKPerCall, kJC = kGroup / kKC, NRB = 8, R = NRB * 8, T = 32, kTile = 8 * kKC, kHalfB = kW8BlockBytes / 2;
-  constexpr int NH = 4, RH = NH * 8;
-  const int tiles = H / kW;
-  for (int r = j; r < R; r += T) {
-    const bf16 *src = hbuf + static_cast<size_t>(p0 + (r < n ? r : n - 1)) * I;
-    const int rb = r / 8, rl = r % 8;
-    esimd::simd<bf16, kGroup> a = esimd::block_load<bf16, kGroup>(src);
-#pragma unroll
-    for (int jc = 0; jc < kJC; ++jc)
-      esimd::slm_block_store<bf16, kKC>(static_cast<uint32_t>(((jc * NRB + rb) * 8 + rl) * kKC * 2), a.template select<kKC, 1>(jc * kKC));
-  }
-  esimd::barrier();
-  constexpr auto hint = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::streaming>, esimd::cache_hint_L2<esimd::cache_hint::write_back>, esimd::alignment<32>};
-  for (int t = j; t < tiles; t += T) {
-    esimd::simd<int8_t, kW8BlockBytes> raw = w8_load<kW8BlockBytes>(codes + static_cast<size_t>(t) * kW8BlockBytes);
-#pragma unroll
-    for (int half = 0; half < 2; ++half) {
-      esimd::simd<float, RH * kW> acc(0.f);
-#pragma unroll
-      for (int hb = 0; hb < 2; ++hb) {
-#pragma unroll
-        for (int c = 0; c < 4; ++c) {
-          const int jc = hb * 4 + c;
-          const esimd::simd<bf16, kDenseCallElems> b = w8_call(raw.template select<kDenseCallElems, 1>(hb * kHalfB + c * kDenseCallElems));
-          esimd::simd<bf16, NH * kTile> at = esimd::slm_block_load<bf16, NH * kTile>(static_cast<uint32_t>(((jc * NRB + half * NH) * kTile) * 2));
-#pragma unroll
-          for (int rb = 0; rb < NH; ++rb) {
-            esimd::simd<float, 8 * kW> c0 = acc.template select<8 * kW, 1>(rb * 8 * kW);
-            c0 = xmx::dpas<8, 8, float, float, bf16, bf16>(c0, b, at.template select<kTile, 1>(rb * kTile).read());
-            acc.template select<8 * kW, 1>(rb * 8 * kW) = c0;
-          }
-        }
-      }
-      const esimd::simd<float, kW> s0 = esimd::block_load<float, kW>(scales + static_cast<size_t>(t) * kW);
-#pragma unroll
-      for (int r = 0; r < RH; ++r) {
-        if (half * RH + r >= n) break;
-        const esimd::simd<bf16, kW> v = esimd::simd<bf16, kW>(acc.template select<kW, 1>(r * kW).read() * s0);
-        esimd::block_store<bf16, kW>(y + static_cast<size_t>(p0 + half * RH + r) * H + t * kW, v, hint);
-      }
-    }
-  }
-}
-
 template <int NGMAX>
 class MrDownW8Blk;
 template <int NGMAX>
 sycl::event down_w8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc) {
-  constexpr int T = 32;
-  constexpr bool kPair = NGMAX <= 2;  // pairs fit the 64 KiB SLM at NGMAX 2 (one 64-row block with NG = 1)
-  constexpr size_t kA1 = static_cast<size_t>(kMoeBlkRows) * kGroup * NGMAX * 2;
-  constexpr size_t kSlm = kPair ? 2 * kA1 : kA1;
+  constexpr int T = 16;
+  constexpr int kABytes = kMoeBlkRows * kGroup * NGMAX * 2;
   const int H = s.hidden, I = s.inter_local(), NG = I / kGroup;
   const MoeBlobLayout lay = w.blob;
   const uint8_t *const *blobs = w.blobs;
   const int32_t *blk = sc.blk, *blk_n = sc.blk_n;
   const bf16 *hbuf = sc.h;
   bf16 *y = sc.y;
-  const int ngroups = kPair ? (max_blks + 1) / 2 : max_blks;  // kPair: one work-group per block pair
   return q.submit([&](sycl::handler &cgh) {
-    cgh.parallel_for<MrDownW8Blk<NGMAX>>(sycl::nd_range<1>(static_cast<size_t>(ngroups) * T, T), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-      esimd::slm_init<kSlm>();
+    cgh.parallel_for<MrDownW8Blk<NGMAX>>(sycl::nd_range<1>(static_cast<size_t>(max_blks) * T, T), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+      esimd::slm_init<kABytes>();
       const int b = static_cast<int>(it.get_group(0)), j = static_cast<int>(it.get_local_id(0));
-      auto single = [&](int e, int p0, int n) SYCL_ESIMD_FUNCTION {
-        const uint8_t *blob = blobs[e];
-        const uint8_t *codes = blob + lay.dn_codes;
-        const float *scales = reinterpret_cast<const float *>(blob + lay.dn_scales);
-        switch ((n + 7) / 8) {  // uniform over the work-group
-          case 1: down_w8_blk_body_t32<NGMAX, 1>(j, n, p0, H, I, NG, codes, scales, hbuf, y); break;
-          case 2: down_w8_blk_body_t32<NGMAX, 2>(j, n, p0, H, I, NG, codes, scales, hbuf, y); break;
-          case 3: down_w8_blk_body_t32<NGMAX, 3>(j, n, p0, H, I, NG, codes, scales, hbuf, y); break;
-          default: down_w8_blk_body_t32<NGMAX, 4>(j, n, p0, H, I, NG, codes, scales, hbuf, y); break;
-        }
-      };
-      if constexpr (kPair) {
-        const int b0 = 2 * b;
-        if (b0 >= blk_n[0]) return;
-        const esimd::simd<int32_t, 4> bp0 = esimd::block_load<int32_t, 4>(blk + static_cast<size_t>(b0) * 4);
-        const bool has1 = b0 + 1 < blk_n[0];
-        esimd::simd<int32_t, 4> bp1(0);
-        if (has1) bp1 = esimd::block_load<int32_t, 4>(blk + static_cast<size_t>(b0 + 1) * 4);
-        const int e0 = bp0[0], p00 = bp0[1], n0 = bp0[2], e1 = bp1[0], p01 = bp1[1], n1 = bp1[2];
-        if (has1 && e0 == e1 && p01 == p00 + n0 && n0 == kMoeBlkRows && n1 == kMoeBlkRows && NG == 1) {
-          const uint8_t *blob = blobs[e0];
-          const uint8_t *codes = blob + lay.dn_codes;
-          const float *scales = reinterpret_cast<const float *>(blob + lay.dn_scales);
-          down_w8_blk_body_t32_pair1<NGMAX>(j, 2 * kMoeBlkRows, p00, H, I, codes, scales, hbuf, y);
-        } else {
-          single(e0, p00, n0);
-          if (has1) {
-            esimd::barrier();  // the first block's readers before the second stages into the SLM
-            single(e1, p01, n1);
-          }
-        }
-      } else {
-        if (b >= blk_n[0]) return;
-        const esimd::simd<int32_t, 4> bp = esimd::block_load<int32_t, 4>(blk + static_cast<size_t>(b) * 4);
-        single(bp[0], bp[1], bp[2]);
+      if (b >= blk_n[0]) return;
+      const esimd::simd<int32_t, 4> bp = esimd::block_load<int32_t, 4>(blk + static_cast<size_t>(b) * 4);
+      const int e = bp[0], p0 = bp[1], n = bp[2];
+      const uint8_t *blob = blobs[e];
+      const uint8_t *codes = blob + lay.dn_codes;
+      const float *scales = reinterpret_cast<const float *>(blob + lay.dn_scales);
+      switch ((n + 7) / 8) {  // uniform over the work-group
+        case 1: down_w8_blk_body<NGMAX, 1>(j, n, p0, H, I, NG, codes, scales, hbuf, y); break;
+        case 2: down_w8_blk_body<NGMAX, 2>(j, n, p0, H, I, NG, codes, scales, hbuf, y); break;
+        case 3: down_w8_blk_body<NGMAX, 3>(j, n, p0, H, I, NG, codes, scales, hbuf, y); break;
+        default: down_w8_blk_body<NGMAX, 4>(j, n, p0, H, I, NG, codes, scales, hbuf, y); break;
       }
     });
   });
