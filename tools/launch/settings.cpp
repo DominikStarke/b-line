@@ -1536,6 +1536,13 @@ const char *brief_of(std::string_view key) {
        "Gives (`1` / `2` in host-staged mode): + fewer per-layer host barriers and larger transfers on long prompts.\n"
        "Takes (`1` / `2`): - less lane overlap on direct-P2P links.\n"
        "Output: the same."},
+      {"XEN_PF_MOE_TWO_CALL_ROWS",
+       "qwen38 on four cards, prefill: the rows below which a chunk's MoE runs as one call over every owner lane; from this many rows it runs as two calls (default 2,560, `pf_moe_lanes` / `kPfMoeTwoCallRows`). Integer `1..65536`; empty / `0` = the default; anything else refused at load.\n"
+       "\n"
+       "`8192` (above a 4,096-row chunk's rows): one MoE call per chunk (the expert slices are read once instead of twice)\n"
+       "`1`  two calls always\n"
+       "\n"
+       "Output: the same (a row's MoE bits do not depend on the call)."},
       {"XEN_PF_COALESCE_MS",
        "Maximum hold window (integer 0..2000 ms) to coalesce staggered short mergeable prompts into one merged prefill call while other streams are decoding.\n"
        "\n"
@@ -2745,6 +2752,15 @@ std::vector<Spec> schema() {
     s.scope = Scope::Qwen38;
     s.choices = {"", "0", "1", "2", "3", "4"};
     s.names = {{"", "default (1/2/4)"}, {"0", "default (1/2/4)"}, {"1", "1 lane max"}, {"2", "2 lanes max"}, {"3", "3 lanes max"}, {"4", "4 lanes max"}};
+  }
+  {
+    auto &s = add("XEN_PF_MOE_TWO_CALL_ROWS", "TP4 prefill MoE one-call threshold (rows)", dg, Kind::Int);
+    s.diag = true;
+    s.scope = Scope::Qwen38;
+    s.lo = 1;
+    s.hi = 65536;
+    s.allow_empty = true;
+    s.unit = "rows";
   }
   {
     auto &s = add("XEN_PF_COALESCE_MS", "Short-prompt prefill coalesce window (ms)", dg, Kind::Int);
