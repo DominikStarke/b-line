@@ -30,8 +30,11 @@ zero, per head bit-identical to one card's), plus the KV-split-by-tokens form of
 4 of the kv head's 8 q heads and half its tokens). `qsa_heads_built()` says which head shapes have a kernel: 12 per kv
 head (Qwen3.8) on 1, 2 or 4 cards; 8 per kv head (Qwen4) on 1, 2 or 4 cards — on four cards with the default heads split
 (4 q heads per card) or with `--kv-split tokens` (`XEN_KV_SPLIT=tokens`, KV halved per card, the pair's softmax merge;
-a numerics change). `QsaSet::from` refuses anything else at load with a message. On four cards the `G = 8` prefill XMX
-path (`XEN_QSA_PF_XMX`) does not apply to the heads split (the 4-head instance runs the bf16 DPAS prefill tiles).
+a numerics change). `QsaSet::from` refuses anything else at load with a message. The prefill XMX path (`XEN_QSA_PF_XMX=2 /
+3`, opt-in, int8-v4 KV) also serves the four-card heads split: `qsa_pf2.cpp` is templated on the head group (a `G = 4`
+instance, rows 4-7 of the 8-row DPAS call zero); form 1 (`XMX=1`) stays `G = 8`. Measured on 4 x Arc Pro B60 (4,096-row
+chunks): +6.4 % prompt read with `XEN_QSA_PF_XMX=3` (`=2` -3.4 %); not bit-equal to the bf16 tiles (a 24-bit q code: the
+KL to the bf16 tiles is on par with the 8-tile / decode-tiling difference), so it stays off by default.
 
 **hc norm.** `hc_fused.cpp`: the register norm `norm_reg<…,256>` for hidden 2048, same arithmetic as the generic path.
 
@@ -89,8 +92,8 @@ ids are still bounds-checked. The drafter, the feature tap and the numbers with 
 PLE, drafters and vision off. TP2 uses 16 slots on an explicit 1,048,576-token KV pool; TP4 uses 4 slots on a
 2,097,152-token KV pool and `--prefill-moe w4a16` (the 256-wide routed experts have no W4A8 block prefill instance yet).
 The 8-bit-experts bake has its own presets `swift-qwen4-w8.env` and `.tp4.env` (`XEN_MODEL=~/models/swift-qwen4-w8`,
-`XEN_MODEL_ENV=swift-qwen4-w8`): TP4 uses 4 slots x 524,288, `--kv-split heads` and 32-row steps (w8r1 has no 64-row
-shape); see [qwen4-quant.md](qwen4-quant.md) for the measurements.
+`XEN_MODEL_ENV=swift-qwen4-w8`): TP4 uses 4 slots x 524,288, `--kv-split heads` and the 64-row default steps (the W8
+wide decode shapes, like int4); see [qwen4-quant.md](qwen4-quant.md) for the measurements.
 Both TP4 presets run the DFlash 2 drafter by default (`XEN_DRAFTER_MODEL=~/models/Qwen4-35B-A3B-Dflash2`, with
 `XEN_DRAFTER_FEAT_TAP=1`): measured on 4 x Arc Pro B60 +81 % single stream for int4 (171.6 -> 304.1 t/s; 941 t/s total
 at 16 streams) and 296.8 / 846 t/s for the int8 bake. They also carry the bit-exact TP4 prefill wins `XEN_QSA_PF_BATCH=1024`
@@ -104,6 +107,7 @@ first token and over the ring's rows only; not additive to PF_BATCH).
 | `XEN_MODEL_ENV=qwen4-35b-a3b` | | the presets above (`XEN_MODEL=~/models/qwen4-35b-a3b-w4`) |
 | `XEN_Q38_TP` | 2 (preset) | tensor-parallel card count: 1, 2 or 4 |
 | `XEN_KV_SPLIT` | `heads` (preset) | TP4 only: `heads` (kv head whole on two cards) or `tokens` (kv head's tokens split between the two cards, KV halved) |
+| `XEN_QSA_PF_XMX` | 0 (off) | int8-v4 prompt attention on integer XMX: `2` / `3` (P V on u8 x s4 DPAS) for 8 or 4 q heads per kv head (3 = the fast one, off by default: not bit-equal) |
 | `XEN_PLE_RESIDENT` | off (preset: 1) | the engram table in host RAM |
 | `XEN_KV_FP4_QAT` | off | QAT FP4 round trip of K / V before the store (qwen4_moe only) |
 | `XEN_KV` | preset `int8-v4` | `bf16` / `int8` / `int8-v4` all work |
