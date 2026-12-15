@@ -90,7 +90,8 @@ ids are still bounds-checked. The drafter, the feature tap and the numbers with 
 **Scripts and presets.** `start-server.sh` and `make-hot-rank.sh` accept `qwen4_moe`. Presets
 `models/presets/qwen4-35b-a3b.env`, `.tp2.env` and `.tp4.env`: 1M context, int8-v4, no hot set, no CPU MoE, resident
 PLE, drafters and vision off. TP2 uses 16 slots on an explicit 1,048,576-token KV pool; TP4 uses 4 slots on a
-2,097,152-token KV pool and `--prefill-moe w4a16` (the 256-wide routed experts have no W4A8 block prefill instance yet).
+2,097,152-token KV pool and `--prefill-moe auto` (on four cards the W4A8 block prefill with the 128-column instances:
+measured 7,842 vs 7,584 tok/s LOG-pooled prompt read over `w4a16`, +3.4 %).
 The 8-bit-experts bake has its own presets `swift-qwen4-w8.env` and `.tp4.env` (`XEN_MODEL=~/models/swift-qwen4-w8`,
 `XEN_MODEL_ENV=swift-qwen4-w8`): TP4 uses 4 slots x 524,288, `--kv-split heads` and the 64-row default steps (the W8
 wide decode shapes, like int4); see [qwen4-quant.md](qwen4-quant.md) for the measurements.
@@ -184,8 +185,9 @@ XEN_MODEL_ENV=qwen4-35b-a3b scripts/start-server.sh                # add XEN_OTH
 `XEN_KV_POOL_TOKENS` in `qwen4-35b-a3b.tp2.env` to what `SERVE_PLAN` shows fits, or try `auto`.
 
 **4. Four cards.** Use the TP4 preset. The default `--kv-split heads` keeps each kv head whole on two cards and is
-bit-identical to TP2; `--kv-split tokens` halves KV per card (a small numerics change). The preset forces
-`--prefill-moe w4a16` because W4A8 block prefill instances for the 256-wide routed experts are not built yet.
+bit-identical to TP2; `--kv-split tokens` halves KV per card (a small numerics change). The preset leaves
+`--prefill-moe auto`, which on four cards runs the W4A8 block prefill (128-column gate_up8_blk / down8_blk; measured
++3.4 % prompt read over w4a16).
 
 ```bash
 export ZE_AFFINITY_MASK=0,1,2,3 ZE_FLAT_DEVICE_HIERARCHY=FLAT
@@ -201,9 +203,8 @@ XEN_Q38_TP=4 XEN_MODEL_ENV=qwen4-35b-a3b scripts/start-server.sh --kv-split head
    404 B (int8 K 260 B + int4 V 144 B), about 1.4x the tokens. Needs the store in prep, the K / V
    loads in the score / attention kernels, `budget()`, the spill record sizes and the option. The reference quantiser
    and its tests are in place.
-2. **Faster paths open**: W4A8 block prefill instances for 256-wide experts (workaround `--prefill-moe w4a16`), router
-   `topk<16>` and decode `P16` for 256 experts. Done: the GDN ABI instance for hidden 2048 and `hc_sum_combine_norm` at
-   2048 (TP4 only).
+2. **Faster paths**: closed — the W4A8 block prefill for 128 / 256 columns per card, router `topk<16>` and decode `P16`
+   for 256 experts, the GDN ABI instance for hidden 2048 and `hc_sum_combine_norm` at 2048 (TP4 only).
 3. **Four cards**: done. The target runs with the heads split (the 4-head QSA instance, kv heads replicated as at TP2) or
    with `--kv-split tokens` (the 8-head instance with the split by tokens, KV per card halved); the DFlash 2 drafter's
    2 kv heads are replicated.
