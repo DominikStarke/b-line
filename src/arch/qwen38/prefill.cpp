@@ -1063,8 +1063,8 @@ void Model::pf_lanes_moe(int lane0, int count, int layer) {
     sc.logits += rows * ms_.w[c][layer].router.n;
     sc.ids += rows * cfg_.topk;
     sc.topw += rows * cfg_.topk;
-    sc.xq += at;
-    sc.xs += rows * (cfg_.hidden / k::kMoeXGroup);
+    if (sc.xq) sc.xq += at;  // W4A8 / W8A8 only (null for bf16 activations: no offset on a null pointer)
+    if (sc.xs) sc.xs += rows * (cfg_.hidden / k::kMoeXGroup);
     k::moe_rows(fab_.compute(c), ms_.shape_of(c), m, K.pf.xm + at, w, sc, wire_of(mw), pf_moe_parity_, K.pf.ym + at, opt_.prefill_moe_a8);
   }
   pf_moe_parity_ ^= 1;

@@ -677,8 +677,11 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
   if (a8 && (!sc.xq || !sc.xs || !sc.hq || !sc.hs)) throw std::invalid_argument("moe_rows: W4A8 without its scratch");
   const bool w8 = s.wfmt == MoeWFmt::w8r1;  // the W8A16 blocks only
   if (w8 && (a8 || s.rot || s.w4_bias)) throw std::invalid_argument("moe_rows: int8 experts (w8r1) take bf16 activations only (no a8, rot or w4_bias)");
-  if (w8 && (!sc.blk || !sc.blk_n || !moe_rows_w8_blk_shape(s)))
-    throw std::invalid_argument("moe_rows: int8 experts (w8r1) run the block kernels only: give MoeRowsScratch::blk (128, 256 or 512 columns per card)");
+  if (w8 && (!sc.blk || !sc.blk_n))
+    throw std::invalid_argument("moe_rows: int8 experts (w8r1) run the block kernels only: give MoeRowsScratch::blk and blk_n");
+  if (w8 && !moe_rows_w8_blk_shape(s))
+    throw std::invalid_argument("moe_rows: int8 experts (w8r1) run the block kernels only: 128, 256 or 512 columns per card (inter_local " +
+                                std::to_string(s.inter_local()) + ", hidden " + std::to_string(s.hidden) + ")");
   if (s.w8a8_gate_up && (!w8 || s.inter_local() / kW != 8 || !sc.xq || !sc.xs))
     throw std::invalid_argument("moe_rows: W8A8 gate_up prototype needs int8 experts with 128 columns per card (TI = 8) and the x scratch (xq / xs)");
   if (s.rot && !sc.xr) throw std::invalid_argument("moe_rows: rot without sc.xr");
