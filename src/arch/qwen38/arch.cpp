@@ -3,10 +3,13 @@
 #include "xenithium/arch/qwen38/experts.hpp"  // check_expert_files
 #include "xenithium/kernels/attention/qsa_ref.hpp"  // kQsaV4Scales (host-only constants)
 #include "xenithium/kernels/moe/moe_topk_norm.hpp"  // moe_topk_plan (pure C++)
+#include "xenithium/util/wsl.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <string_view>
 #include <map>
 #include <sstream>
 #include <stdexcept>
@@ -481,7 +484,9 @@ class Qwen38 final : public model::Arch {
       sp.layer = layer;
       out.push_back(std::move(sp));
     };
-    add(T("embed_tokens.weight"), S::Split::host, S::Store::raw, Component::embedding, -1);
+    const char *edev = std::getenv("XEN_EMBED_DEVICE");
+    const bool embed_dev = (edev && edev[0] != '\0') ? (std::string_view(edev) != "0") : util::wsl_mode();
+    add(T("embed_tokens.weight"), embed_dev ? S::Split::replicate : S::Split::host, S::Store::raw, Component::embedding, embed_dev ? -3 : -1);
     add("lm_head.weight", S::Split::rows, mat, Component::lm_head, -1);
     for (const char *t : {"hc_norm.weight", "input_mix_weight_down.weight", "input_mix_weight_up.weight"})
       add(T(std::string("hyper_connection_mixer.") + t), S::Split::replicate,

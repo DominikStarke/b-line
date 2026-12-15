@@ -295,6 +295,10 @@ void *Context::alloc(size_t bytes, MemKind kind, ze_device_handle_t device) cons
       rc = zeMemAllocHost(ctx_, &host_desc, bytes, kAllocAlign, &ptr);
       break;
   }
+  if (rc != ZE_RESULT_SUCCESS) {
+    std::fprintf(stderr, "l0: zeMemAlloc failed (rc=0x%x, kind=%d, bytes=%zu / %.2f MiB)\n",
+                 static_cast<unsigned>(rc), static_cast<int>(kind), bytes, static_cast<double>(bytes) / 1048576.0);
+  }
   check(rc, "zeMemAlloc");
   if (!ptr) throw std::runtime_error("level zero: zeMemAlloc returned null");
   if (device && (kind == MemKind::Device || kind == MemKind::DevicePeer || kind == MemKind::Shared)) {
