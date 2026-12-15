@@ -98,7 +98,10 @@ Both TP4 presets run the DFlash 2 drafter by default (`XEN_DRAFTER_MODEL=~/model
 `XEN_DRAFTER_FEAT_TAP=1`): measured on 4 x Arc Pro B60 +81 % single stream for int4 (171.6 -> 304.1 t/s; 941 t/s total
 at 16 streams) and 296.8 / 846 t/s for the int8 bake. They also carry the bit-exact TP4 prefill wins `XEN_QSA_PF_BATCH=1024`
 (+3.4 % prompt read, attention rows a launch) and `XEN_PF_DFLASH_CTX=3` (+3.2 %, the drafter's context pass after the
-first token and over the ring's rows only; not additive to PF_BATCH).
+first token and over the ring's rows only; not additive to PF_BATCH). They set `XEN_PREFIX_MARK_MIN=4096`: a chat
+request's prefix mark (the generation prompt's start) otherwise ends its prefill call ~64-128 tokens before the prompt's
+end (bit-identical, but a second pass over the experts: measured +12.2 % / +14.3 % / +3.6 % prompt read at 1.1k / 2.7k /
+4.1k with the mark only from 4,096 tokens; the prefix cache stays for longer prompts).
 
 ## Flags (new or changed)
 
