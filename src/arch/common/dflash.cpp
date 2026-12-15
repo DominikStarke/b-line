@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <set>
 #include <stdexcept>
 #include <string>
 
@@ -970,6 +971,115 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
   mark(9);
 }
 
+namespace {
+size_t draft_graph_cap() {
+  static const size_t cap = [] {
+    const char *e = std::getenv("XEN_DRAFT_GRAPHS");
+    if (e && *e) return static_cast<size_t>(std::max(4, std::atoi(e)));
+    // qwen35 decode step graphs (XEN_STEP_GRAPHS=1) share the same ~1 GiB per card: 72 pass graphs + 32 step graphs
+    const char *sg = std::getenv("XEN_STEP_GRAPHS");
+    return sg && sg[0] == '1' ? size_t{72} : size_t{128};
+  }();
+  return cap;
+}
+}  // namespace
+
+int DFlash::record_ahead() {
+  if (opt_.profile || graphs_.empty()) return 0;
+  namespace sx = sycl::ext::oneapi::experimental;
+  const size_t cap = draft_graph_cap();
+  const size_t C = cards_.size();
+  // keep room for the serving-time records and the KV pages: stop when free VRAM leaves below twice the graph room
+  // (or 384 MiB, whichever is larger)
+  const double room = opt_.graph_room_mib > 0 ? std::max(opt_.graph_room_mib * 2.0, 384.0) : 0.0;
+  struct Cand {
+    int ns, ctx, block, row0, par, tree;
+  };
+  auto tree_opts = [&](int ns, int block) {
+    std::vector<int> v{0};
+    if (opt_.tree > 0 && ns >= 1 && ns <= std::max(1, opt_.tree_seqs) && block >= 2) {
+      const int tv = std::min({block > k::kStepRows8 ? opt_.tree_wide : opt_.tree, k::kTreeRows - 1, block - 1});
+      if (tv > 0) v.push_back(tv);
+    }
+    return v;
+  };
+  std::set<std::tuple<int, int, int, int>> bases;  // ns, ctx, block, row0 (par / tree ignored)
+  for (const auto &[k, g] : graphs_) bases.emplace(std::get<0>(k), std::get<1>(k), std::get<2>(k), std::get<3>(k));
+  std::vector<Cand> cands;
+  // 1) the shapes already recorded, with the other parity and the other tree choice (chain / tree)
+  for (const auto &[ns, ctx, block, row0] : bases)
+    for (int tree : tree_opts(ns, block))
+      for (int par : {0, 1}) {
+        const GraphKey key{ns, ctx, block, row0, par, tree};
+        if (!graphs_.count(key)) cands.push_back({ns, ctx, block, row0, par, tree});
+      }
+  // 2) the other verify depths (block rows) at the same segments, context rows and first context row
+  for (const auto &[ns, ctx, block, row0] : bases) {
+    const int bmax = std::min(cfg_.block, rows_ / std::max(1, ns));
+    for (int b = 2; b <= bmax; ++b) {
+      if (b == block) continue;
+      for (int tree : tree_opts(ns, b))
+        for (int par : {0, 1}) {
+          const GraphKey key{ns, ctx, b, row0, par, tree};
+          if (!graphs_.count(key)) cands.push_back({ns, ctx, b, row0, par, tree});
+        }
+    }
+  }
+  const int p_keep = par_;
+  int n = 0;
+  const size_t ahead_max = cap / 4 * 3;  // leave a quarter of the cap for the shapes serving records on first use
+  for (const Cand &c : cands) {
+    if (graphs_.size() >= ahead_max) break;
+    if (opt_.vram_free_mib && opt_.graph_room_mib > 0) {
+      const double f = opt_.vram_free_mib();
+      if (f >= 0 && f < room) break;
+    }
+    const GraphKey key{c.ns, c.ctx, c.block, c.row0, c.par, c.tree};
+    if (graphs_.count(key)) continue;
+    par_ = c.par;
+    std::vector<sx::command_graph<sx::graph_state::modifiable>> g;
+    for (size_t k = 0; k < C; ++k) g.emplace_back(fab_.compute(k).get_context(), fab_.compute(k).get_device());
+    size_t rec = 0;
+    bool failed = false;
+    try {
+      for (; rec < C; ++rec) g[rec].begin_recording(fab_.compute(rec));
+      submit(c.ns, c.ctx, c.block, c.row0, c.tree);
+    } catch (...) {
+      for (size_t k = 0; k < rec; ++k) {
+        try {
+          g[k].end_recording();
+        } catch (...) {
+        }
+      }
+      failed = true;
+    }
+    if (failed) {
+      par_ = p_keep;
+      break;
+    }
+    for (size_t k = 0; k < C; ++k) g[k].end_recording();
+    Graph e;
+    e.end_par = par_;
+    par_ = c.par;
+    try {
+      for (size_t k = 0; k < C; ++k) e.exec.push_back(g[k].finalize());
+    } catch (const std::exception &) {
+      par_ = p_keep;
+      break;
+    }
+    e.used = ++graph_tick_;
+    graphs_.emplace(key, std::move(e));
+    ++graphs_n_;
+    ++n;
+  }
+  par_ = p_keep;
+  if (n > 0) {
+    const double f = opt_.vram_free_mib ? opt_.vram_free_mib() : -1.0;
+    std::fprintf(stderr, "dflash: pass graphs recorded ahead: %d (alive %zu, recorded %d, VRAM free %.0f MiB, cap %zu)\n", n, graphs_.size(), graphs_n_, f, cap);
+  }
+  return n;
+}
+
 std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int ctx_rows, int block_rows, int ctx_row0, int step_seqs) {
   const int ns = static_cast<int>(segs.size());
   if (ns < 1 || ns > k::kMaxSegs || ctx_rows < 0 || block_rows < 0 || block_rows == 1 || ctx_row0 < 0 || ctx_row0 + ns * ctx_rows > rows_ || ns * block_rows > rows_ ||
@@ -1027,13 +1137,7 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
       // Bounded: each pass graph holds ~10 MiB of device memory per card, and mixed concurrency with adaptive draft depths
       // keeps producing new keys (unbounded, multi-agent traffic filled 24 GB cards in 15-25 min). Every pass ends with
       // both cards drained (below), so an evicted graph is never in flight.
-      static const size_t cap = [] {
-        const char *e = std::getenv("XEN_DRAFT_GRAPHS");
-        if (e && *e) return static_cast<size_t>(std::max(4, std::atoi(e)));
-        // qwen35 decode step graphs (XEN_STEP_GRAPHS=1) share the same ~1 GiB per card: 72 pass graphs + 32 step graphs
-        const char *sg = std::getenv("XEN_STEP_GRAPHS");
-        return sg && sg[0] == '1' ? size_t{72} : size_t{96};
-      }();
+      const size_t cap = draft_graph_cap();
       auto evict_one = [&] {
         if (graphs_.empty()) return false;
         auto lru = graphs_.begin();

@@ -45,22 +45,44 @@ std::vector<std::vector<core::WarmRequest>> warm_plan(const text::Tokenizer &tok
   // small-grid scratches like ks_scratch) before the full-chunk prefill waves hit ccs.
   std::vector<std::vector<core::WarmRequest>> w(4);
   w[0].push_back(req(std::min(32, chunk), 2));
-  w[1].push_back(req(chunk, 16));
-  w[2].push_back(req(chunk, 16));
-  w[3].push_back(req(24, 28));
-  auto s = req(std::min(300, chunk), 20);  // sampled, with logprobs
-  s.params.temperature = 0.7f;
+  w[1].push_back(req(chunk, 24));
+  w[2].push_back(req(chunk, 24));
+  w[3].push_back(req(24, 32));
+  auto s = req(std::min(300, chunk), 24);  // sampled, with logprobs
+  s.params.temperature = 0.9f;
   s.params.top_p = 0.9f;
   s.params.has_seed = true;
   s.params.seed = 1;
   s.params.logprobs = 2;
   w[3].push_back(s);
-  auto l = req(std::min(100, chunk), 16);  // greedy with logprobs and prompt logprobs
+  auto l = req(std::min(100, chunk), 24);  // greedy with logprobs and prompt logprobs
   l.params.logprobs = 1;
   if (prompt_lps) l.params.prompt_logprobs = 1;
   w[3].push_back(l);
-  w[3].push_back(req(40, 12));
-  for (int i = 4; i < slots; ++i) w[3].push_back(req(32 + 4 * i, 10 + i));
+  w[3].push_back(req(40, 24));
+  for (int i = 4; i < slots; ++i) w[3].push_back(req(32 + 4 * i, 20 + i));
+  // The waves below exercise the decode layouts a serving run takes out of the warm-up's short wave: two streams with
+  // draft trees and unequal segments (their lengths differ, so the shorter one finishes first), an equal four-stream step,
+  // and a sampled single stream (its confidence cut varies the verify rows). The graphs and the kernels of those shapes
+  // are then recorded before the first real request instead of during it.
+  if (slots >= 2) {
+    w.emplace_back();
+    w.back().push_back(req(std::min(300, chunk), 48));
+    w.back().push_back(req(std::min(340, chunk), 48));
+  }
+  if (slots >= 2) {
+    w.emplace_back();
+    for (int i = 0; i < std::min(4, slots); ++i) w.back().push_back(req(64, 40));
+  }
+  {
+    w.emplace_back();
+    auto z = req(std::min(160, chunk), 64);  // sampled single stream: varying draft confidence -> verify rows 2..8
+    z.params.temperature = 1.0f;
+    z.params.top_p = 0.9f;
+    z.params.has_seed = true;
+    z.params.seed = 7;
+    w.back().push_back(z);
+  }
   // XEN_WARM_SWEEP=1: one more wave of `slots` short prompts whose lengths are staggered (8 + 3 i tokens), so the decode
   // steps run at every row count from `slots` down to 1 before the first request (the graphs are recorded at boot, not in rep 1)
   if (const char *sw = std::getenv("XEN_WARM_SWEEP"); sw && *sw && *sw != '0') {

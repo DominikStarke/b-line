@@ -2823,6 +2823,7 @@ int Model::record_bucket_graphs(int64_t max_bound) {
     set_step_start(sp0, pp0, mp0, hc0);
   }
   if (mtp_) mtp_record_buckets(buckets);
+  if (dflash_) dflash_->record_ahead();  // DFlash pass graphs have no bound bucket: fill the parity/tree/depth variants
   t_.record = 0;
   return graphs_n_ + mtp_graphs_recorded() - n0;
 }

@@ -252,6 +252,11 @@ class DFlash {
   int graphs_held() const { return static_cast<int>(graphs_.size()); }  // of them still held (at most XEN_DRAFT_GRAPHS)
   int graphs_evicted() const { return graphs_evicted_; }                // the least recently used, dropped at the cap
   double graphs_ms() const { return graphs_ms_; }                     // their recording time in all
+  // Record the missing parity / tree / verify-depth variants of the pass graphs recorded so far, while the
+  // XEN_DRAFT_GRAPHS cap and the VRAM headroom (graph_room_mib) allow; returns the count recorded. The graphs hold
+  // only launches and pinned-host pointers (read at replay), so this is bit-identical; called at the end of the warm-up
+  // (Model::record_bucket_graphs) so serving does not record them.
+  int record_ahead();
   void clear_stages() {
     for (double &x : stage_ms_) x = 0;
     stage_passes_ = 0;
@@ -363,7 +368,7 @@ class DFlash {
     int end_par = 0;
     uint64_t used = 0;  // the last replay (graph_tick_): the least recently used is evicted at the cap
   };
-  // at most XEN_DRAFT_GRAPHS (default 96) entries; each holds ~10 MiB of device memory per card
+  // at most XEN_DRAFT_GRAPHS (default 128) entries; each holds ~10 MiB of device memory per card
   std::map<GraphKey, Graph> graphs_;
   uint64_t graph_tick_ = 0;
   int graphs_n_ = 0, graphs_evicted_ = 0;
