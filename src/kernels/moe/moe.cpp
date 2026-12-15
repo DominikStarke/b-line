@@ -1879,21 +1879,25 @@ template <int kM>
 sycl::event route_shape(sycl::queue &q, const MoeShape &s, int rows, const float *logits, int ld, const uint8_t *const *blobs, MoeRoute *rt,
                         uint32_t *hits = nullptr, const bf16 *xin = nullptr, const uint8_t *cold = nullptr, const MoeCpuLink &cpu = {}) {
   // The CPU path and the key guards compiled only where needed; with the select-only ordered16 the 512-expert
+  // kBig instance is full too. P16: 16 keys a lane (256 experts: Qwen4) — half the keys, SLM tables and scans.
   constexpr int kBig = kMoeMaxExperts / kRouteLanes;
-  const bool full = s.experts == 32 * kRouteLanes || s.experts == kBig * kRouteLanes;
+  const bool full = s.experts == 16 * kRouteLanes || s.experts == 32 * kRouteLanes || s.experts == kBig * kRouteLanes;
   auto go = [&](auto per, auto cpu_t, auto full_t) {
     return route<kM, decltype(per)::value, decltype(cpu_t)::value, decltype(full_t)::value>(q, s, rows, logits, ld, blobs, rt, hits, xin, cold, cpu);
   };
   using T = std::true_type;
   using F = std::false_type;
+  using P16 = std::integral_constant<int, 16>;
   using P32 = std::integral_constant<int, 32>;
   using PB = std::integral_constant<int, kBig>;
   if constexpr (kM <= kMoeCpuRows) {  // the CPU path's launches
     if (cpu.mail) {
+      if (s.experts <= 16 * kRouteLanes) return full ? go(P16{}, T{}, T{}) : go(P16{}, T{}, F{});
       if (s.experts <= 32 * kRouteLanes) return full ? go(P32{}, T{}, T{}) : go(P32{}, T{}, F{});
       return full ? go(PB{}, T{}, T{}) : go(PB{}, T{}, F{});
     }
   }
+  if (s.experts <= 16 * kRouteLanes) return full ? go(P16{}, F{}, T{}) : go(P16{}, F{}, F{});
   if (s.experts <= 32 * kRouteLanes) return full ? go(P32{}, F{}, T{}) : go(P32{}, F{}, F{});
   return full ? go(PB{}, F{}, T{}) : go(PB{}, F{}, F{});
 }

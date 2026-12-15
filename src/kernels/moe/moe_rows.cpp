@@ -31,7 +31,9 @@ constexpr int kLanes = 16;  // top-k sub-group
 constexpr int kGroupItems = 1024;
 constexpr int kCombineCols = 64;
 
+template <int PER>
 class MrTopk;
+template <int PER>
 class MrTopkSwiglu;
 class MrGroup;
 template <int PK>
@@ -160,9 +162,15 @@ sycl::event topk(sycl::queue &q, const MoeShape &s, int m, const float *logits, 
   const int E = s.experts, K = s.topk;
   int32_t *ids = sc.ids;
   float *topw = sc.topw, *sgo = sc.sg;
-  return q.parallel_for<MrTopk>(sycl::nd_range<1>(static_cast<size_t>(m) * kLanes, kLanes), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kLanes)]] {
+  return q.parallel_for<MrTopk<PER>>(sycl::nd_range<1>(static_cast<size_t>(m) * kLanes, kLanes), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kLanes)]] {
     topk_row<PER>(it.get_sub_group(), static_cast<int>(it.get_group(0)), E, K, logits, ld, ids, topw, sgo);
   });
+}
+// The router top-k's experts-per-lane instance: P16 for a router of up to 256 experts (its 16 lanes cover E; 16 keys
+// a lane instead of 32, and topk_row's striped block load applies where the 32-key instance falls back to gathers),
+// P32 otherwise. The same keys, picks and weights (bit-identical).
+sycl::event topk_rows(sycl::queue &q, const MoeShape &s, int m, const float *logits, int ld, const MoeRowsScratch &sc) {
+  return s.experts <= 16 * kLanes ? topk<16>(q, s, m, logits, ld, sc) : topk<32>(q, s, m, logits, ld, sc);
 }
 
 // Topk and the shared swiglu in one launch, when the shared gate|up rode the router's launch
@@ -176,7 +184,7 @@ sycl::event topk_swiglu(sycl::queue &q, const MoeShape &s, int m, const float *l
   const float *sgu = sc.sgu;
   bf16 *sh = sc.sh;
   const size_t nsw = static_cast<size_t>(m) * SI, wsw = (nsw + kLanes - 1) / kLanes;
-  return q.parallel_for<MrTopkSwiglu>(sycl::nd_range<1>((static_cast<size_t>(m) + wsw) * kLanes, kLanes), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kLanes)]] {
+  return q.parallel_for<MrTopkSwiglu<PER>>(sycl::nd_range<1>((static_cast<size_t>(m) + wsw) * kLanes, kLanes), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kLanes)]] {
     const int g = static_cast<int>(it.get_group(0));
     if (g < m) {
       topk_row<PER>(it.get_sub_group(), g, E, K, logits, ld, ids, topw, sgo);
@@ -185,6 +193,9 @@ sycl::event topk_swiglu(sycl::queue &q, const MoeShape &s, int m, const float *l
     const size_t id = static_cast<size_t>(g - m) * kLanes + it.get_local_id(0);
     if (id < nsw) swiglu_item(sgu, sh, SI, id);
   });
+}
+sycl::event topk_swiglu_rows(sycl::queue &q, const MoeShape &s, int m, const float *logits, int ld, const MoeRowsScratch &sc) {
+  return s.experts <= 16 * kLanes ? topk_swiglu<16>(q, s, m, logits, ld, sc) : topk_swiglu<32>(q, s, m, logits, ld, sc);
 }
 
 // ---- 3: group by expert ---------------------------------------------------------------------------
@@ -714,7 +725,7 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
     ev.router = pf_dense(q, m, w.router, x, s.hidden, PfOut{sc.logits, nullptr, w.router.n});
   }
   const bool swiglu_early = shared_early && fuse && m > 0;
-  if (!routed) ev.topk = swiglu_early ? topk_swiglu<32>(q, s, m, sc.logits, w.router.n, sc) : topk<32>(q, s, m, sc.logits, w.router.n, sc);
+  if (!routed) ev.topk = swiglu_early ? topk_swiglu_rows(q, s, m, sc.logits, w.router.n, sc) : topk_rows(q, s, m, sc.logits, w.router.n, sc);
   ev.route = group(q, s, m, sc);
   // The multi-segment cold experts read from a VRAM copy (the same bytes)
   MoeWeights ws = w;
@@ -840,7 +851,7 @@ MoeEvents moe_rows_route(sycl::queue &q, const MoeShape &s, int lo, int hi, cons
                                PfRowQuant{xr, s.hidden, sc.xq + r * s.hidden, sc.xs + r * (s.hidden / kGroup)});
   else
     ev.router = pf_dense(q, m, w.router, xr, s.hidden, PfOut{at.logits, nullptr, w.router.n});
-  ev.topk = ev.route = topk<32>(q, s, m, at.logits, w.router.n, at);
+  ev.topk = ev.route = topk_rows(q, s, m, at.logits, w.router.n, at);
   return ev;
 }
 
