@@ -461,18 +461,19 @@ sycl::event down_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeW
 }
 
 
-// ---- W4A8 blocks at 160 (TP4) or 320 (TP2) columns per card -------------------------------------------------------
+// ---- W4A8 blocks at 128 (TP4 Qwen4), 160 (TP4 Qwen3.8), 256 (TP2 Qwen4) or 320 (TP2 Qwen3.8) columns per card ----------
 //
 // x: int8 rows with one scale per (row, 128-k group) (row_quant_item). h: int8 list rows with one scale per (row,
-// segment), a segment = this card's k range cut at the down scales' 128-k group bounds (160 columns: two segments,
-// 4 + 1 or 1 + 4 pieces of 32; 320 columns: three, 4 + 4 + 2 or 2 + 4 + 4), so down sums a segment's 32-k pieces in
-// int32 and scales once per segment. The int4 codes are not widened: gate_up loads its stored s4 operands as they are
-// (pack.hpp w4_blocks_to_s4), down reorders its nibble-order codes per use by w4a8::to_s4 (hidden under its y stores).
+// segment), a segment = this card's k range cut at the down scales' 128-k group bounds (128 / 256 columns: each card's
+// range is whole 128-k groups, one or two segments; 160 columns: two segments, 4 + 1 or 1 + 4 pieces of 32; 320
+// columns: three, 4 + 4 + 2 or 2 + 4 + 4), so down sums a segment's 32-k pieces in int32 and scales once per segment.
+// The int4 codes are not widened: gate_up loads its stored s4 operands as they are (pack.hpp w4_blocks_to_s4), down
+// reorders its nibble-order codes per use by w4a8::to_s4 (hidden under its y stores).
 constexpr int kK8 = w4a8::kK8, kOp8 = w4a8::kOp8;
 constexpr int kSegPieces8 = kGroup / kK8;  // 32-k pieces in a full segment (one 128-k scale group)
 
-// 32-k pieces per card: 5 (160 columns) or 10 (320)
-constexpr bool blk8_pieces_ok(int np) { return np == 5 || np == 10; }
+// 32-k pieces per card: 4 (128 columns), 5 (160), 8 (256) or 10 (320)
+constexpr bool blk8_pieces_ok(int np) { return np == 4 || np == 5 || np == 8 || np == 10; }
 // the first segment's pieces on card `card` (the next ones have kSegPieces8 each, the last the rest)
 inline int blk8_first_pieces(int I, int card) {
   const int k0 = card * I, e = std::min(k0 + I, (k0 / kGroup + 1) * kGroup);
@@ -854,6 +855,94 @@ inline void gate_up_w8_blk_body(int j, int n, int p0, int H, int I, int G, const
   }
 }
 
+// TI = 8 (128 columns per card, Qwen4 TP4): the body above would run a work-group of 8 items on 16-wide SIMD (half the
+// lanes idle) and hold gate + up accumulators in every lane. This body runs 16 items = 8 tiles x (gate | up lane):
+// each lane accumulates ONE projection over the block's R rows (half the registers and DPAS work, its projection's
+// weight blocks only - no weight duplicated), and the epilogue exchanges the bf16-rounded g / u rows through the SLM
+// A slots (free once the group loop's last barrier has passed): the gate lanes compute the swiglu for their tile. Same
+// arithmetic and rounding points as the single-lane body (bit-identical).
+template <int TI, int NRB, int KG>
+inline void gate_up_w8_blk_body_split(int j, int proj, int n, int p0, int H, int I, int G, const uint8_t *codes, const float *scales,
+                                      const int32_t *row, const bf16 *x, bf16 *hbuf) SYCL_ESIMD_FUNCTION {
+  constexpr int R = NRB * 8, WG = 2 * TI, kMine = (R + WG - 1) / WG, kTile = 8 * w4::kKPerCall, kSlot = kGuSlot<false>, kHalfB = kW8BlockBytes / 2;
+  const int lid = proj * TI + j;
+  int rr[kMine];
+#pragma unroll
+  for (int i = 0; i < kMine; ++i) {
+    const int r = lid + i * WG;
+    rr[i] = r < R ? row[p0 + (r < n ? r : n - 1)] : -1;
+  }
+  auto stage = [&](int g, int slot) SYCL_ESIMD_FUNCTION {
+#pragma unroll
+    for (int i = 0; i < kMine; ++i) {
+      const int r = lid + i * WG;
+      if (rr[i] < 0) break;
+      esimd::simd<bf16, kGroup> a = esimd::block_load<bf16, kGroup>(x + static_cast<size_t>(rr[i]) * H + g * kGroup);
+      const int rb = r / 8, rl = r % 8;
+#pragma unroll
+      for (int jc = 0; jc < w4::kCalls; ++jc)
+        esimd::slm_block_store<bf16, w4::kKPerCall>(static_cast<uint32_t>(slot * kSlot + (((jc * NRB + rb) * 8 + rl) * w4::kKPerCall) * 2),
+                                                     a.template select<w4::kKPerCall, 1>(jc * w4::kKPerCall));
+    }
+  };
+  esimd::simd<float, R * kW> acc(0.f);
+#pragma unroll
+  for (int gi = 0; gi < KG; ++gi) stage(gi, gi);
+  esimd::barrier();
+  for (int g = 0; g < G; ++g) {
+    if (g % KG == 0 && g + KG < G)  // the next KG groups into the other half of the slots
+#pragma unroll
+      for (int gi = 0; gi < KG; ++gi) stage(g + KG + gi, ((g / KG + 1) & 1) * KG + gi);
+    const uint8_t *p = codes + (static_cast<size_t>(g) * 2 * TI + proj * TI + j) * kW8BlockBytes;
+    const uint32_t base = static_cast<uint32_t>((((g / KG) & 1) * KG + g % KG) * kSlot);
+#pragma unroll
+    for (int hb = 0; hb < 2; ++hb) {
+      esimd::simd<int8_t, kHalfB> rw = w8_load<kHalfB>(p + hb * kHalfB);
+#pragma unroll
+      for (int c = 0; c < 4; ++c) {
+        const int jc = hb * 4 + c;
+        const esimd::simd<bf16, kDenseCallElems> b = w8_call(rw.template select<kDenseCallElems, 1>(c * kDenseCallElems));
+        esimd::simd<bf16, NRB * kTile> at = esimd::slm_block_load<bf16, NRB * kTile>(base + static_cast<uint32_t>(jc * NRB * kTile * 2));
+#pragma unroll
+        for (int rb = 0; rb < NRB; ++rb) {
+          esimd::simd<float, 8 * kW> cv = acc.template select<8 * kW, 1>(rb * 8 * kW);
+          cv = xmx::dpas<8, 8, float, float, bf16, bf16>(cv, b, at.template select<kTile, 1>(rb * kTile).read());
+          acc.template select<8 * kW, 1>(rb * 8 * kW) = cv;
+        }
+      }
+    }
+    if ((g + 1) % KG == 0) esimd::barrier();  // these KG groups' SLM reads are done and the next KG are staged
+  }
+  // Epilogue: this projection's row scale once, bf16 value, into the exchange area at the slots' start ([tile][proj][row]):
+  // 2 TI R kW bf16 = R kMoeBlkRows bytes (16 KiB at 32 rows; the group slots hold >= that).
+  const esimd::simd<float, kW> sc = esimd::block_load<float, kW>(scales + proj * I + j * kW);
+#pragma unroll
+  for (int rb = 0; rb < NRB; ++rb) {
+    esimd::simd<float, 8 * kW> a = acc.template select<8 * kW, 1>(rb * 8 * kW);
+#pragma unroll
+    for (int r = 0; r < 8; ++r) a.template select<kW, 1>(r * kW) *= sc;
+    esimd::simd<bf16, 8 * kW> bv = esimd::simd<bf16, 8 * kW>(a);
+#pragma unroll
+    for (int r = 0; r < 8; ++r)
+      esimd::slm_block_store<bf16, kW>(static_cast<uint32_t>((((j * 2 + proj) * R) + rb * 8 + r) * kW * sizeof(bf16)),
+                                bv.template select<kW, 1>(r * kW));
+  }
+  esimd::barrier();
+  if (proj != 0) return;
+#pragma unroll
+  for (int rb = 0; rb < NRB; ++rb) {
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      const int ri = rb * 8 + r;
+      if (ri >= n) break;
+      const esimd::simd<bf16, kW> gv = esimd::slm_block_load<bf16, kW>(static_cast<uint32_t>(((j * 2 + 0) * R + ri) * kW * sizeof(bf16)));
+      const esimd::simd<bf16, kW> uv = esimd::slm_block_load<bf16, kW>(static_cast<uint32_t>(((j * 2 + 1) * R + ri) * kW * sizeof(bf16)));
+      const esimd::simd<bf16, kW> hv = w8sw::swiglu<kW>(esimd::simd<float, kW>(gv), esimd::simd<float, kW>(uv));
+      hv.copy_to(hbuf + static_cast<size_t>(p0 + ri) * I + j * kW);
+    }
+  }
+}
+
 template <int TI, int KG>
 class MrGateUpW8Blk;
 template <int TI, int KG>
@@ -863,21 +952,32 @@ sycl::event gate_up_w8_blk(sycl::queue &q, const MoeShape &s, int max_blks, cons
   const uint8_t *const *blobs = w.blobs;
   const int32_t *blk = sc.blk, *blk_n = sc.blk_n, *row = sc.row;
   bf16 *hbuf = sc.h;
+  constexpr int WG = TI == 8 ? 2 * TI : TI;  // TI = 8: 8 tiles x (gate | up) lanes fill the 16-wide SIMD
   return q.submit([&](sycl::handler &cgh) {
-    cgh.parallel_for<MrGateUpW8Blk<TI, KG>>(sycl::nd_range<1>(static_cast<size_t>(max_blks) * TI, TI), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    cgh.parallel_for<MrGateUpW8Blk<TI, KG>>(sycl::nd_range<1>(static_cast<size_t>(max_blks) * WG, WG), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
       esimd::slm_init<2 * KG * kGuSlot<false>>();
-      const int b = static_cast<int>(it.get_group(0)), j = static_cast<int>(it.get_local_id(0));
+      const int b = static_cast<int>(it.get_group(0)), lid = static_cast<int>(it.get_local_id(0));
       if (b >= blk_n[0]) return;  // the whole work-group
       const esimd::simd<int32_t, 4> bp = esimd::block_load<int32_t, 4>(blk + static_cast<size_t>(b) * 4);
       const int e = bp[0], p0 = bp[1], n = bp[2];
       const uint8_t *blob = blobs[e];
       const uint8_t *codes = blob + lay.gu_codes;
       const float *scales = reinterpret_cast<const float *>(blob + lay.gu_scales);
-      switch ((n + 7) / 8) {  // uniform over the work-group
-        case 1: gate_up_w8_blk_body<TI, 1, KG>(j, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
-        case 2: gate_up_w8_blk_body<TI, 2, KG>(j, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
-        case 3: gate_up_w8_blk_body<TI, 3, KG>(j, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
-        default: gate_up_w8_blk_body<TI, 4, KG>(j, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
+      if constexpr (TI == 8) {
+        const int j = lid >> 1, proj = lid & 1;
+        switch ((n + 7) / 8) {  // uniform over the work-group
+          case 1: gate_up_w8_blk_body_split<TI, 1, KG>(j, proj, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
+          case 2: gate_up_w8_blk_body_split<TI, 2, KG>(j, proj, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
+          case 3: gate_up_w8_blk_body_split<TI, 3, KG>(j, proj, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
+          default: gate_up_w8_blk_body_split<TI, 4, KG>(j, proj, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
+        }
+      } else {
+        switch ((n + 7) / 8) {  // uniform over the work-group
+          case 1: gate_up_w8_blk_body<TI, 1, KG>(lid, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
+          case 2: gate_up_w8_blk_body<TI, 2, KG>(lid, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
+          case 3: gate_up_w8_blk_body<TI, 3, KG>(lid, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
+          default: gate_up_w8_blk_body<TI, 4, KG>(lid, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
+        }
       }
     });
   });
@@ -1006,15 +1106,25 @@ bool moe_rows_blk8_shape(const MoeShape &s) {
 }
 int moe_rows_blk8_hsegs(const MoeShape &s) { return blk8_segments_of(s.inter_local(), s.card); }
 sycl::event moe_rows_gate_up8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc) {
-  if (!moe_rows_blk8_shape(s)) throw std::invalid_argument("moe_rows_gate_up8_blk: 160 or 320 columns per card");
+  if (!moe_rows_blk8_shape(s)) throw std::invalid_argument("moe_rows_gate_up8_blk: 128, 160, 256 or 320 columns per card");
   const bool even = (s.hidden / kGroup) % 2 == 0;
+  if (s.inter_local() / kW == 8) return even ? gate_up8_blk<8, 2>(q, s, max_blks, w, sc) : gate_up8_blk<8, 1>(q, s, max_blks, w, sc);
   if (s.inter_local() / kW == 10) return even ? gate_up8_blk<10, 2>(q, s, max_blks, w, sc) : gate_up8_blk<10, 1>(q, s, max_blks, w, sc);
+  if (s.inter_local() / kW == 16) return even ? gate_up8_blk<16, 2>(q, s, max_blks, w, sc) : gate_up8_blk<16, 1>(q, s, max_blks, w, sc);
   return even ? gate_up8_blk<20, 2>(q, s, max_blks, w, sc) : gate_up8_blk<20, 1>(q, s, max_blks, w, sc);
 }
 sycl::event moe_rows_down8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc) {
-  if (!moe_rows_blk8_shape(s)) throw std::invalid_argument("moe_rows_down8_blk: 160 or 320 columns per card");
-  const int p1 = blk8_first_pieces(s.inter_local(), s.card);
-  if (s.inter_local() / kK8 == 10) {  // two cards: card 0 starts on a group bound (4 + 4 + 2), card 1 halfway in one (2 + 4 + 4)
+  if (!moe_rows_blk8_shape(s)) throw std::invalid_argument("moe_rows_down8_blk: 128, 160, 256 or 320 columns per card");
+  const int np = s.inter_local() / kK8, p1 = blk8_first_pieces(s.inter_local(), s.card);
+  if (np == 4) {  // 128 columns: a card's range is one whole 128-k group (p1 = 4 pieces, one segment)
+    if (p1 != 4) throw std::invalid_argument("moe_rows_down8_blk: a 128-column card does not start on a 128-k bound");
+    return down8_blk<4, 4, 2 * kK8>(q, s, max_blks, w, sc);
+  }
+  if (np == 8) {  // 256 columns: two whole groups (4 + 4 pieces)
+    if (p1 != 4) throw std::invalid_argument("moe_rows_down8_blk: a 256-column card does not start on a 128-k bound");
+    return down8_blk<8, 4, 2 * kK8>(q, s, max_blks, w, sc);
+  }
+  if (np == 10) {  // two cards, 320 columns: card 0 starts on a group bound (4 + 4 + 2), card 1 halfway in one (2 + 4 + 4)
     if (p1 == 4) return down8_blk<10, 4, 2 * kK8>(q, s, max_blks, w, sc);
     if (p1 == 2) return down8_blk<10, 2, 2 * kK8>(q, s, max_blks, w, sc);
     throw std::invalid_argument("moe_rows_down8_blk: a 320-column card starts on a 64-k bound");

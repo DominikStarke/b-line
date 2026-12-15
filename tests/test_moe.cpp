@@ -1727,8 +1727,12 @@ void test_rows_quad(xenithium::Fabric &f, const Model &m0, const char *tag, int 
   std::snprintf(what, sizeof what, "%s four cards, rows %d: moe_rows vs moe_decode's 4-row slices (four cards, <= 4 ulps) %s; every card the same rows, decode too; a rerun identical; no timeout",
                 tag, M, cmp_text(cmp).c_str());
   expect(close && same && dec_same && again && err == 0, what);
-  std::snprintf(what, sizeof what, "%s four cards: moe_rows refuses W4A8 without the block list and rot at 160 columns per card", tag);
-  expect(refused(true, false) && refused(false, true), what);
+  // 160 columns per card (not 64-aligned): W4A8 without the block list and rot are refused. 128 / 256 columns (whole
+  // 128-k groups per card): the segment W4A8 and rot paths stay legal without blocks (the block path is taken with blk).
+  const bool narrow_ok = s[0].inter_local() % 64 == 0;
+  std::snprintf(what, sizeof what, "%s four cards: moe_rows refuses W4A8 without the block list and rot at %d columns per card (%s)", tag, s[0].inter_local(),
+                narrow_ok ? "64-aligned: both paths stay legal" : "not 64-aligned: refused");
+  expect(narrow_ok || (refused(true, false) && refused(false, true)), what);
   for (int c = 0; c < C; ++c) {
     for (void *p : mem[c]) f.release(p);
     free_card(f, d[c]);
@@ -3196,6 +3200,11 @@ int main() {
       test_cards(f4, tp4_wide, "model dims, TP4, 128-row scratch");
       for (int M : {1, 37, 300}) test_rows_quad(f4, tp4, "model dims, TP4", M);
       test_moe_peer_vs_host(loader, tp4, k::kWireCardsMax, "model dims, TP4");
+      {  // Qwen4 on four cards (128 columns per card: the W4A8 block instances gate_up8_blk<8> / down8_blk<4, 4, 64>)
+        Model q4tp4 = make_model(2048, 512, 512, 256, 8, 12, 17u);
+        q4tp4.s.tp = true;
+        for (int M : {37, 300}) test_rows_quad(f4, q4tp4, "qwen4 dims, TP4", M);
+      }
       test_w8_tp4(f4);
     } else {
       std::printf("[SKIP] four-card MoE: %zu card(s) visible\n", loader.size());
