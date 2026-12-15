@@ -268,6 +268,9 @@ struct ModelOptions {
   // W4A16 prefill experts with the int4 widen's offset outside the DPAS operand (MoeShape:w4_bias): fewer instructions
   // in gate_up, not the same bits (a numerics change, opt-in). No effect with prefill_moe_a8.
   bool prefill_moe_bias = false;
+  // W8A8 gate_up prototype (w8r1, four cards): int8 prompt activations and s8 x s8 DPAS in the W8 gate_up blocks
+  // (MoeShape::w8a8_gate_up; down stays W8A16). Opt-in (--prefill-moe w8a8); not bit-identical to W8A16.
+  bool prefill_moe_w8a8 = false;
   // Prefill dense numerics: true = W8A8, every many-row int8 dense GEMM (HC down / up, GDN qkvz /
   // out, QSA qkv / o, the shared expert, PLE kv, the drafter's prefill pass; not the lm_head: prompt logprobs
   // must equal the 4-row head bit for bit) takes

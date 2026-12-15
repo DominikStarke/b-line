@@ -33,9 +33,11 @@ inline int q38_step_rows(const serve::Options &o, ExpertFormat wfmt) {
 // s8 x s4 DPAS (prompt read +3.1..3.4 % over w4a16 at 32K-128K, KL to the reference 0.038 against w4a16's 0.047). Two
 // cards keep w4a16: their W4A8 blocks read the prompt at the same speed (the cold experts' reads set the pace there) and
 // change the numerics. One card's W4A8 is the older per-segment form, slower than the W4A16 blocks.
-// int8-row experts (Config::wfmt w8r1) have one form, W8A16: auto, w8a16 and w4a16 (bf16 activations) all name it.
+// int8-row experts (Config::wfmt w8r1) run W8A16: auto, w8a16 and w4a16 (bf16 activations) all name it. --prefill-moe w8a8
+// is the opt-in gate_up-only W8A8 prototype on four cards (int8 prompt activations, s8 x s8 DPAS; down stays W8A16,
+// not bit-identical to W8A16).
 inline std::string_view prefill_moe_of(const serve::Options &o, const Config &c) {
-  if (c.wfmt == ExpertFormat::w8r1) return "w8a16";
+  if (c.wfmt == ExpertFormat::w8r1) return o.prefill_moe == "w8a8" ? "w8a8" : "w8a16";
   if (o.prefill_moe != "auto") return o.prefill_moe;
   return o.tp == 4 ? "w4a8" : "w4a16";
 }
@@ -49,11 +51,15 @@ inline void check_expert_forms(const serve::Options &o, const Config &c) {
   if (c.wfmt != ExpertFormat::w8r1) {
     if (o.decode_moe == "w8a16" || o.prefill_moe == "w8a16")
       throw serve::OptionError("--decode-moe / --prefill-moe w8a16: this checkpoint's experts are int4 (w4g128); w8a16 needs the int8 bake (xenithium-bake rtn --bits 8, scripts/b70/bake.sh BITS=8)");
+    if (o.prefill_moe == "w8a8")
+      throw serve::OptionError("--prefill-moe w8a8: this checkpoint's experts are int4 (w4g128); the W8A8 gate_up prototype needs the int8 bake (w8r1)");
     return;
   }
   if (o.decode_moe == "w4a8") throw serve::OptionError("--decode-moe w4a8: this checkpoint's experts are int8 rows (w8r1), which run W8A16 only (--decode-moe auto|w8a16|w4a16)");
   if (o.prefill_moe == "w4a8" || o.prefill_moe == "w4a16-fast")
-    throw serve::OptionError("--prefill-moe " + o.prefill_moe + ": this checkpoint's experts are int8 rows (w8r1), which run W8A16 only (--prefill-moe auto|w8a16|w4a16)");
+    throw serve::OptionError("--prefill-moe " + o.prefill_moe + ": this checkpoint's experts are int8 rows (w8r1), which run W8A16 only (--prefill-moe auto|w8a16|w4a16|w8a8)");
+  if (o.prefill_moe == "w8a8" && o.tp != 4)
+    throw serve::OptionError("--prefill-moe w8a8: the W8A8 gate_up prototype is built for four cards (128 columns per card); --prefill-moe w8a16 on one or two");
   if (o.moe_cpu != "off") throw serve::OptionError("--moe-cpu " + o.moe_cpu + ": the CPU path reads int4 experts; with int8 experts (w8r1) every expert stays on the cards (--moe-cpu off)");
   if (o.tp != 4 && o.step_rows > kernels::kStepRows32)
     throw serve::OptionError("--step-rows " + std::to_string(o.step_rows) + ": int8 experts (w8r1) run steps above 32 rows on four cards only (the 64 / 128-row shapes need "

@@ -178,7 +178,8 @@ sycl::event moe_rows_down8_blk(sycl::queue &q, const MoeShape &s, int max_blks, 
 // bf16 exactly, one fp32 DPAS chain per (row, column) over the card's k, the row scale once. moe_rows_w8_blk_shape: 128
 // (TP4), 256 (TP2) or 512 (TP1) columns per card, hidden % 128. moe_rows runs W8 experts on these only (no segment kernels).
 bool moe_rows_w8_blk_shape(const MoeShape &s);
-sycl::event moe_rows_gate_up_w8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const moe_bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc);
+sycl::event moe_rows_gate_up_w8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const moe_bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc,
+                                    bool a8 = false);  // a8: the W8A8 (s8 x s8 DPAS) gate_up prototype, 128 columns per card
 sycl::event moe_rows_down_w8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc);
 
 }  // namespace xenithium:kernels

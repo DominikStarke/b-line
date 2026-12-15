@@ -527,6 +527,35 @@ void baked_w8() {
     expect(tp4_ok && sr_ok && sr64_ok && sr128_ok && tp2_sr_ok && sr2_refused && tp1_refused,
            "w8 TP4 policy: four cards accepted; default step rows 64 (like int4); --step-rows 64 and 128 accepted on four cards; two cards "
            "default 16 and --step-rows 64 refused; one card still refused; prefill form w8a16");
+    // --prefill-moe w8a8: the opt-in W8A8 gate_up prototype, four cards only, int8 experts only; auto stays w8a16
+    o.tp = 4;
+    o.step_rows = 0;
+    o.prefill_moe = "w8a8";
+    bool w8a8_ok = true;
+    try {
+      q38::check_expert_forms(o, c);
+    } catch (const std::exception &) {
+      w8a8_ok = false;
+    }
+    const bool w8a8_form = q38::prefill_moe_of(o, c) == "w8a8" && q38::prefill_moe_of(xenithium::serve::Options{}, c) == "w8a16";
+    o.tp = 2;
+    bool w8a8_tp2_refused = false;
+    try {
+      q38::check_expert_forms(o, c);
+    } catch (const xenithium::serve::OptionError &e) {
+      w8a8_tp2_refused = std::string(e.what()).find("--prefill-moe w8a8") != std::string::npos;
+    }
+    q38::Config c4 = c;
+    c4.wfmt = q38::ExpertFormat::w4g128;
+    o.tp = 4;
+    bool w8a8_int4_refused = false;
+    try {
+      q38::check_expert_forms(o, c4);
+    } catch (const xenithium::serve::OptionError &e) {
+      w8a8_int4_refused = std::string(e.what()).find("--prefill-moe w8a8") != std::string::npos;
+    }
+    expect(w8a8_ok && w8a8_form && w8a8_tp2_refused && w8a8_int4_refused,
+           "w8 policy: --prefill-moe w8a8 accepted on four cards (form w8a8; auto still w8a16), refused on two cards and on int4 experts");
   }
   p.cards = 1;
   const m::Budget b1 = arch->budget(ck, p);

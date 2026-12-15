@@ -679,6 +679,8 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
   if (w8 && (a8 || s.rot || s.w4_bias)) throw std::invalid_argument("moe_rows: int8 experts (w8r1) take bf16 activations only (no a8, rot or w4_bias)");
   if (w8 && (!sc.blk || !sc.blk_n || !moe_rows_w8_blk_shape(s)))
     throw std::invalid_argument("moe_rows: int8 experts (w8r1) run the block kernels only: give MoeRowsScratch::blk (128, 256 or 512 columns per card)");
+  if (s.w8a8_gate_up && (!w8 || s.inter_local() / kW != 8 || !sc.xq || !sc.xs))
+    throw std::invalid_argument("moe_rows: W8A8 gate_up prototype needs int8 experts with 128 columns per card (TI = 8) and the x scratch (xq / xs)");
   if (s.rot && !sc.xr) throw std::invalid_argument("moe_rows: rot without sc.xr");
   if (wire && m > wire->rows_max) throw std::invalid_argument("moe_rows: more rows than the wire holds");
   if (wire && wire->split && !sc.part) throw std::invalid_argument("moe_rows: split mode without its partial buffer");
@@ -762,8 +764,9 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
     // the work-group-per-block kernels when the caller gave the block list
     const bool blocks = sc.blk && sc.blk_n && moe_rows_blk_shape(s);
     const int max_blks = moe_rows_max_blks(s, m);
-    if (w8) {  // W8A16 (checked above: the block list, no rot)
-      ev.gate_up = moe_rows_gate_up_w8_blk(q, s, max_blks, x, ws, sc);
+    if (w8) {  // W8A16 (checked above: the block list, no rot); w8a8_gate_up: the int8-activation gate_up prototype
+      if (s.w8a8_gate_up) quant_rows<kGroup>(q, m, s.hidden, x, sc.xq, sc.xs);
+      ev.gate_up = moe_rows_gate_up_w8_blk(q, s, max_blks, x, ws, sc, s.w8a8_gate_up);
       ev.down = moe_rows_down_w8_blk(q, s, max_blks, ws, sc);
     } else {
     ev.gate_up = blocks ? moe_rows_gate_up_blk(q, s, max_blks, xe, ws, sc) : moe_rows_gate_up(q, s, max_segs, xe, ws, sc);
