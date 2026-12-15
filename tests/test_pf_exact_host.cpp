@@ -208,6 +208,24 @@ void test_moe_and_gates() {
             }
   expect(!q38::pf_route_owner_bf16(q38::PfExact{}, 2, true, false, false) && q38::pf_route_owner_bf16(q38::PfExact{}, 4, true, false, false),
          "route gate: off by default on two cards, on by default on four (bf16-activation experts)");
+  expect(!q38::pf_route_owner_bf16(q38::PfExact{}, 4, true, false, false, false) && !q38::pf_route_owner_bf16(q38::PfExact{}, 4, true, false, true, false) &&
+             q38::pf_route_owner_bf16(q38::PfExact{}, 4, true, true, false, false) == false,
+         "route gate: four cards off with four_cards false (XEN_PF_ROUTE_OWNER_TP2=0), W4A8 stays with its blocks");
+  {
+    const auto raw = [](const char *v) { return [v](const char *) { return v; }; };
+    expect(q38::pf_route_owner_four_parse([](const char *) { return static_cast<const char *>(nullptr); }) &&
+               q38::pf_route_owner_four_parse(raw("")) && q38::pf_route_owner_four_parse(raw("1")),
+           "route owner four cards: unset / empty / 1 = on");
+    bool off = false, bad = true;
+    if (!q38::pf_route_owner_four_parse(raw("0"))) off = true;
+    for (const char *v : {"2", "on", "off", "x"})
+      try {
+        (void)q38::pf_route_owner_four_parse(raw(v));
+        bad = false;
+      } catch (const std::invalid_argument &) {
+      }
+    expect(off && bad, "route owner four cards: 0 = off, anything else refused");
+  }
   // XEN_PF_MOE_TWO_CALL_ROWS: 0 / empty = the default, 1..65536 parsed, anything else refused; above a chunk's rows
   // keeps the MoE one call
   const auto nget = [](const char *v) { return [v](const char *) { return v; }; };

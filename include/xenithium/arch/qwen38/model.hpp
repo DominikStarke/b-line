@@ -1275,6 +1275,7 @@ class Model {
   bool pf_fused_owner_ = false;              // XEN_QWEN38_PF_FUSED_OWNER=1 (with PF_FUSED): enable MoE/GDN owner routing on fused group lanes
   int pf_lanes_max_ = 0;                     // XEN_PF_LANES_MAX (0..4): cap TP4 prefill owner-lane count (0 = default)
   int pf_moe_two_call_rows_ = 0;             // XEN_PF_MOE_TWO_CALL_ROWS (1..65536): TP4 prefill MoE one-call threshold (0 = default 2560)
+  bool pf_route_owner4_ = true;              // XEN_PF_ROUTE_OWNER_TP2=0: four-card bf16-activation expert routing by owner off (default on)
   bool pf_merge_ = false;                    // XEN_QWEN38_PF_MERGE=1 on TP4 (the extra lanes' buffers exist)
   int pf_lane_bufs_ = kPfLanesMax;           // the lanes the cards' split buffers are wired for
   PfExact pfx_;                              // the exact switches in effect (pf_exact.hpp)

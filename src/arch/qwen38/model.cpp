@@ -960,6 +960,11 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
       std::fprintf(stderr, "qwen38 model: XEN_PF_MOE_TWO_CALL_ROWS=%d (TP4 prefill MoE: one call below %d rows, two from there; default %d)\n",
                    pf_moe_two_call_rows_, pf_moe_two_call_rows_, kPfMoeTwoCallRows);
   }
+  {  // XEN_PF_ROUTE_OWNER_TP2=0: four-card bf16-activation expert routing by owner off (default on; two cards in pfx_)
+    pf_route_owner4_ = pf_route_owner_four_parse([](const char *n) { return std::getenv(n); });
+    if (!pf_route_owner4_)
+      std::fprintf(stderr, "qwen38 model: XEN_PF_ROUTE_OWNER_TP2=0: four-card bf16-activation expert routing by owner off\n");
+  }
   {  // Exact per-card decode-step VRAM & host-staging accounting (step_vram.hpp), logged at server startup.
     StepVramSpec sv;
     sv.cards = nc_;

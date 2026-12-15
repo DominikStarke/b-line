@@ -297,7 +297,7 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
     const Card &K0 = *cards_[0];
     R.moe_routed = opt_.prefill_moe_a8 && K0.pf.moe.blk && K0.pf.moe.blk_n && k::moe_rows_blk8_shape(ms_.shape_of(0));
     // two cards' W4A16 MoE routed by owner too (XEN_PF_ROUTE_OWNER_TP2; pf_exact.hpp pf_route_owner_bf16)
-    R.moe_route_bf16 = pf_route_owner_bf16(pfx_, nc_, true, opt_.prefill_moe_a8, R.moe_routed);
+    R.moe_route_bf16 = pf_route_owner_bf16(pfx_, nc_, true, opt_.prefill_moe_a8, R.moe_routed, pf_route_owner4_);
     R.gdn_owner = K0.pf.gx_q != nullptr && (nc_ == kMaxCards || pfx_.owner_tp2 == 1);  // two cards with OWNER_TP2=1
     if (nc_ == 2) ++pfx_stats_.owner_calls;
     if (R.moe_route_bf16) ++pfx_stats_.route_owner_calls;

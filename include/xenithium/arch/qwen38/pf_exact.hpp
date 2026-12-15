@@ -27,12 +27,16 @@
 //                              router is bf16), its top-k a sub-group of its own: the same ids, weights and shared gate.
 //                              The shared gate stays with the owner, which alone adds the shared term (shared_own_rows).
 //                              Not with --prefill-moe w4a8 (its x quantiser would have to be shared too): off there.
+//                              On four cards, rows by owner is the default path and the bf16-activation experts (w8r1,
+//                              or int4 with --prefill-moe w4a16) route by owner by default; XEN_PF_ROUTE_OWNER_TP2=0
+//                              turns that off on four cards too (only an explicit 0; unset/1 = on).
 // Copyright 2026 nxtlvltech. Added for an unofficial Qwen4-35B-A3B / Arc Pro B70 port of Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 #pragma once
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -162,12 +166,23 @@ inline bool pf_sel_lines_needed(int cards, bool sel_bufs) { return cards == 4 ||
 // experts (moe_a8 false), and the MoE not routed by owner already (routed_a8: the W4A8 blocks' own routing by owner,
 // which shares the int8 rows; four cards, or 160 / 320 columns per card). Then each row's owner runs the router + top-k
 // (moe_rows_route, a8 false) and shares the ids and weights with the bf16 row.
-inline bool pf_route_owner_bf16(const PfExact &x, int cards, bool lanes, bool moe_a8, bool routed_a8) {
+inline bool pf_route_owner_bf16(const PfExact &x, int cards, bool lanes, bool moe_a8, bool routed_a8, bool four_cards = true) {
   // four cards: rows by owner is the default path, and the bf16-activation experts (w8r1, or int4 with --prefill-moe
-  // w4a16) route by owner as the W4A8 blocks do (unless the blocks already route, routed_a8); two cards need the switch.
+  // w4a16) route by owner as the W4A8 blocks do (unless the blocks already route, routed_a8); four_cards false
+  // (XEN_PF_ROUTE_OWNER_TP2=0) switches that off; two cards need the switch.
   if (!lanes || moe_a8 || routed_a8) return false;
-  if (cards == 4) return true;
+  if (cards == 4) return four_cards;
   return cards == 2 && x.route_owner && x.owner_tp2 != 0;
+}
+// XEN_PF_ROUTE_OWNER_TP2 on four cards: unset / empty / "1" = on, "0" = off, anything else refused (raw value, so an
+// explicit "0" is told apart from unset).
+template <class GetRaw>
+bool pf_route_owner_four_parse(GetRaw get_raw) {
+  const char *v = get_raw("XEN_PF_ROUTE_OWNER_TP2");
+  if (v == nullptr || *v == '\0' || std::strcmp(v, "1") == 0) return true;
+  if (std::strcmp(v, "0") == 0) return false;
+  throw std::invalid_argument(std::string("qwen38 model: XEN_PF_ROUTE_OWNER_TP2=") + v +
+                              ": use 0 or 1 (unset / empty = 1 on four cards, 0 on two cards)");
 }
 
 // ---- the DFlash 2 drafter's context pass over a prompt's rows, off the first token's path ----
