@@ -789,6 +789,7 @@ class Model {
   // at positions that are not multiples of 64).
   void set_gdn_scan(bool on) { opt_.gdn_scan = on; }
   int prefill_lanes_max() const { return pf_lanes_max_; }
+  int prefill_moe_two_call_rows() const { return pf_moe_two_call_rows_; }
   // Image input. Prompt ids >= the vocabulary name image rows of the store (arch::VisionStore): prefill calls map them
   // for the device (encoding images on first use) and the embedding gathers read those rows; the PLE n-grams see the
   // image token there. nullptr = text only. Throws when the store has no image rows on one of the model's cards.
@@ -1273,6 +1274,7 @@ class Model {
   int pf_fused_lanes_ = 0;                   // XEN_QWEN38_PF_FUSED_LANES (1..4): the group count (0 = by the call's rows)
   bool pf_fused_owner_ = false;              // XEN_QWEN38_PF_FUSED_OWNER=1 (with PF_FUSED): enable MoE/GDN owner routing on fused group lanes
   int pf_lanes_max_ = 0;                     // XEN_PF_LANES_MAX (0..4): cap TP4 prefill owner-lane count (0 = default)
+  int pf_moe_two_call_rows_ = 0;             // XEN_PF_MOE_TWO_CALL_ROWS (1..65536): TP4 prefill MoE one-call threshold (0 = default 2560)
   bool pf_merge_ = false;                    // XEN_QWEN38_PF_MERGE=1 on TP4 (the extra lanes' buffers exist)
   int pf_lane_bufs_ = kPfLanesMax;           // the lanes the cards' split buffers are wired for
   PfExact pfx_;                              // the exact switches in effect (pf_exact.hpp)

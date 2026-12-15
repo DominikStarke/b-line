@@ -954,6 +954,12 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     if (pf_lanes_max_ > 0)
       std::fprintf(stderr, "qwen38 model: XEN_PF_LANES_MAX=%d (TP4 prefill owner-lane cap)\n", pf_lanes_max_);
   }
+  {  // XEN_PF_MOE_TWO_CALL_ROWS (pf_exact.hpp): TP4 prefill MoE one-call threshold (default 2560 rows)
+    pf_moe_two_call_rows_ = pf_moe_two_call_rows_parse([](const char *n) { return util::env_value(n); });
+    if (pf_moe_two_call_rows_ > 0)
+      std::fprintf(stderr, "qwen38 model: XEN_PF_MOE_TWO_CALL_ROWS=%d (TP4 prefill MoE: one call below %d rows, two from there; default %d)\n",
+                   pf_moe_two_call_rows_, pf_moe_two_call_rows_, kPfMoeTwoCallRows);
+  }
   {  // Exact per-card decode-step VRAM & host-staging accounting (step_vram.hpp), logged at server startup.
     StepVramSpec sv;
     sv.cards = nc_;

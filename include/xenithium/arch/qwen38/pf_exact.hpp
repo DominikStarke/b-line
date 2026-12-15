@@ -163,7 +163,11 @@ inline bool pf_sel_lines_needed(int cards, bool sel_bufs) { return cards == 4 ||
 // which shares the int8 rows; four cards, or 160 / 320 columns per card). Then each row's owner runs the router + top-k
 // (moe_rows_route, a8 false) and shares the ids and weights with the bf16 row.
 inline bool pf_route_owner_bf16(const PfExact &x, int cards, bool lanes, bool moe_a8, bool routed_a8) {
-  return x.route_owner && x.owner_tp2 != 0 && cards == 2 && lanes && !moe_a8 && !routed_a8;
+  // four cards: rows by owner is the default path, and the bf16-activation experts (w8r1, or int4 with --prefill-moe
+  // w4a16) route by owner as the W4A8 blocks do (unless the blocks already route, routed_a8); two cards need the switch.
+  if (!lanes || moe_a8 || routed_a8) return false;
+  if (cards == 4) return true;
+  return cards == 2 && x.route_owner && x.owner_tp2 != 0;
 }
 
 // ---- the DFlash 2 drafter's context pass over a prompt's rows, off the first token's path ----
@@ -258,6 +262,22 @@ inline int pf_tp4_lane_count(int m, int lanes_max, int owner_min = 128, int two_
   if (m < owner_min) return 0;
   const int base = m < two_lane ? 1 : m < four_lane ? 2 : k_max;
   return lanes_max > 0 && lanes_max < base ? lanes_max : base;
+}
+
+// ---- TP4 prefill MoE call split (XEN_PF_MOE_TWO_CALL_ROWS=1..65536; 0 / empty = the default kPfMoeTwoCallRows 2560) ----
+// The MoE runs as one call over every lane while the call (the lanes' rows) is under this many rows, else two calls
+// (pf_moe_lanes); a value above the chunk keeps it one call, 1 forces two. Bit-identical (a row's MoE bits do not
+// depend on the call).
+template <class Get>
+int pf_moe_two_call_rows_parse(Get get) {
+  const char *v = get("XEN_PF_MOE_TWO_CALL_ROWS");
+  if (v == nullptr) return 0;
+  char *end = nullptr;
+  const long n = std::strtol(v, &end, 10);
+  if (end == v || *end != '\0' || n < 1 || n > 65536)
+    throw std::invalid_argument(std::string("qwen38 model: XEN_PF_MOE_TWO_CALL_ROWS=") + v +
+                                ": takes 1..65536 (empty / 0 = the default 2560; above a chunk's rows = one MoE call)");
+  return static_cast<int>(n);
 }
 
 }  // namespace xenithium::arch::qwen38

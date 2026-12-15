@@ -578,7 +578,7 @@ PfLaneRule Model::pf_lane_rule() const {
   r.two_lane_rows = kPfTwoLaneRows;
   r.four_lane_rows = kPfFourLaneRows;
   r.lanes_max = pf_lanes_max_ > 0 ? std::min(pf_lanes_max_, kPfLanesMax) : kPfLanesMax;  // XEN_PF_LANES_MAX caps the owner lanes (0 = as before)
-  r.moe_two_call_rows = kPfMoeTwoCallRows;
+  r.moe_two_call_rows = pf_moe_two_call_rows_ > 0 ? pf_moe_two_call_rows_ : kPfMoeTwoCallRows;  // XEN_PF_MOE_TWO_CALL_ROWS
   r.lane_align = kPfLaneAlign;
   return r;
 }

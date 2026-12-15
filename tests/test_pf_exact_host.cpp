@@ -189,8 +189,8 @@ void test_moe_and_gates() {
   sel.sel_owner_tp2 = true;
   expect(q38::pf_sel_by_owner(r, 4, q38::PfExact{}) && !q38::pf_sel_by_owner(r, 2, on) && q38::pf_sel_by_owner(r, 2, sel) && !q38::pf_sel_by_owner(r, 1, sel),
          "select by owner: four cards always, two with the switch, never one");
-  // the per-call routing gate, every combination (only route_owner + OWNER_TP2 + two cards + lanes + W4A16 +
-  // not routed by the W4A8 blocks gives true)
+  // the per-call routing gate, every combination: four cards route the bf16-activation experts by owner by default
+  // (lanes, not W4A8, not routed by the W4A8 blocks); two cards need route_owner + OWNER_TP2; one card never
   int combos = 0;
   for (bool ro : {false, true})
     for (int ow : {0, 1, 2})
@@ -200,13 +200,36 @@ void test_moe_and_gates() {
             for (bool routed : {false, true}) {
               q38::PfExact x;
               x.route_owner = ro, x.owner_tp2 = ow;
-              const bool want = ro && ow != 0 && cards == 2 && lanes && !a8 && !routed;
+              const bool want = lanes && !a8 && !routed && (cards == 4 || (ro && ow != 0 && cards == 2));
               expect(q38::pf_route_owner_bf16(x, cards, lanes, a8, routed) == want, "route gate: route " + std::to_string(ro) + " owner " + std::to_string(ow) + " cards " +
                                                                                      std::to_string(cards) + " lanes " + std::to_string(lanes) + " a8 " +
                                                                                      std::to_string(a8) + " routed " + std::to_string(routed));
               ++combos;
             }
-  expect(!q38::pf_route_owner_bf16(q38::PfExact{}, 2, true, false, false), "route gate: off by default");
+  expect(!q38::pf_route_owner_bf16(q38::PfExact{}, 2, true, false, false) && q38::pf_route_owner_bf16(q38::PfExact{}, 4, true, false, false),
+         "route gate: off by default on two cards, on by default on four (bf16-activation experts)");
+  // XEN_PF_MOE_TWO_CALL_ROWS: 0 / empty = the default, 1..65536 parsed, anything else refused; above a chunk's rows
+  // keeps the MoE one call
+  const auto nget = [](const char *v) { return [v](const char *) { return v; }; };
+  q38::PfLaneRule rone = r, rtwo = r;
+  expect(q38::pf_moe_two_call_rows_parse([](const char *) { return static_cast<const char *>(nullptr); }) == 0 &&
+             q38::pf_moe_two_call_rows_parse(nget("8192")) == 8192 && q38::pf_moe_two_call_rows_parse(nget("1")) == 1,
+         "moe two-call rows: empty = default (0), 8192 and 1 parsed");
+  {
+    bool bad = true;
+    for (const char *v : {"0", "-1", "70000", "x", "4096x"})
+      try {
+        (void)q38::pf_moe_two_call_rows_parse(nget(v));
+        bad = false;
+      } catch (const std::invalid_argument &) {
+      }
+    expect(bad, "moe two-call rows: 0, negative, past 65536 and non-numbers refused");
+  }
+  rone.moe_two_call_rows = 8192;
+  rtwo.moe_two_call_rows = 2560;
+  expect(q38::pf_moe_lanes(rone, 4, 4, 4096, on) == 4 && q38::pf_moe_lanes(rone, 4, 4, 8192, on) == 2 &&
+             q38::pf_moe_lanes(rtwo, 4, 4, 4096, on) == 2 && q38::pf_moe_lanes(rone, 4, 4, 2559, on) == 4,
+         "moe two-call rows: 8192 keeps a 4096-row chunk one call, splits 8192; 2560 splits 4096");
   pass("MoE calls per lane set, shared-own, select-by-owner and route-by-owner gates (" + std::to_string(combos) + " route cases)");
 }
 }  // namespace
