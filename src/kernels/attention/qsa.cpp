@@ -1287,11 +1287,15 @@ sycl::event attn_kv_g(sycl::queue &q, const QsaShape &s, int rows, const QsaCach
     // the prefill's tiling: kQsaPfTiles per work-group, or (the split by tokens) a row's whole half
     constexpr int kPf = SPLIT ? kQsaSplitPfTiles : kQsaPfTiles;
     if (tpw == kPf) {
-      if constexpr (G == 8 && !SPLIT)  // the prefill on integer XMX (qsa_pf.cpp / qsa_pf2.cpp), int8-v4 KV only; off unless XEN_QSA_PF_XMX
+      // the prefill on integer XMX (qsa_pf.cpp / qsa_pf2.cpp), int8-v4 KV only; off unless XEN_QSA_PF_XMX. G = 8 (Qwen4
+      // on one / two cards) and G = 4 (four cards, the heads split): both run form 2 / 3 (qsa_pf2.cpp: aq = 8 or 4 q heads
+      // per kv head); form 1 (XMX=1) is built for 8 heads and stays at G = 8 (G = 4 falls back to the bf16 DPAS tiles).
+      if constexpr ((G == 8 || G == 4) && !SPLIT)
         if (s.kv == QsaKv::i8v4) {
           const int xm = qsa_pf_xmx_mode();
           if (xm >= 2) return qsa_attn_pf2(q, rows, s.hkv(), s.attn_hq(), c, sw.rec, sw.stride, sw.seg_rows, sc.q, sc.sel, sc.sel_n, sc.part, xm == 3);
-          if (xm != 0) return qsa_attn_pf_xmx(q, s.kv, rows, s.hkv(), s.attn_hq(), c, sw.rec, sw.stride, sw.seg_rows, sc.q, sc.sel, sc.sel_n, sc.part);
+          if constexpr (G == 8)
+            if (xm != 0) return qsa_attn_pf_xmx(q, s.kv, rows, s.hkv(), s.attn_hq(), c, sw.rec, sw.stride, sw.seg_rows, sc.q, sc.sel, sc.sel_n, sc.part);
         }
       switch (s.kv) {
         case QsaKv::i8: return attn<QsaKv::i8, G, kPf, false, SPLIT>(q, s, rows, c, sw, sc);

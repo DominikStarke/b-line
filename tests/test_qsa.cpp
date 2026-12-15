@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <random>
@@ -1173,8 +1174,10 @@ void test_rows_cards(xenithium::Fabric &f, k::QsaKv kv, int p0, int M, bool spli
   };
   const char *pf_env = std::getenv("XEN_QSA_PF_TILES");
   const std::string pf_keep = pf_env ? pf_env : "";
+  const char *xm_env = std::getenv("XEN_QSA_PF_XMX");
+  const bool xmx = xm_env && *xm_env && std::atoi(xm_env) > 0;  // XMX prefill: not bit-equal to the bf16 tiles (24-bit q)
   bool attn_eq = true, out_eq = true, kv_eq = true;
-  BoundCmp split_cmp;
+  BoundCmp split_cmp, xmx_cmp;
   for (const bool tiles1 : {true, false}) {
     int p1 = 0;
     history(one, nullptr, p1);
@@ -1216,6 +1219,13 @@ void test_rows_cards(xenithium::Fabric &f, k::QsaKv kv, int p0, int M, bool spli
             rv[j] = k::bf16_value(a1[static_cast<size_t>(r) * o1 + c * ok_ + j]);
           }
           split_cmp.add_rowf(dv.data(), rv.data(), ok_);
+        } else if (xmx) {
+          std::vector<float> dv(static_cast<size_t>(ok_)), rv(static_cast<size_t>(ok_));
+          for (int j = 0; j < ok_; ++j) {
+            dv[j] = k::bf16_value(ac[static_cast<size_t>(r) * ok_ + j]);
+            rv[j] = k::bf16_value(a1[static_cast<size_t>(r) * o1 + c * ok_ + j]);
+          }
+          xmx_cmp.add_rowf(dv.data(), rv.data(), ok_);
         } else {
           attn_eq &= std::equal(ac.begin() + static_cast<size_t>(r) * ok_, ac.begin() + static_cast<size_t>(r + 1) * ok_, a1.begin() + static_cast<size_t>(r) * o1 + c * ok_);
         }
@@ -1259,10 +1269,11 @@ void test_rows_cards(xenithium::Fabric &f, k::QsaKv kv, int p0, int M, bool spli
     expect(split_cmp.ok(1.0 / 64, 0.02) && out_eq && kv_eq && err == 0, what);
   } else {
     std::snprintf(what, sizeof what,
-                  "integer data, %s KV, four cards, qsa_rows %d rows at %d (decode tiling and 8-tile): each card's o_proj input == the one-card rows of its "
-                  "heads, bit for bit; every card's out identical; a kv head's two cards the same K / V; no mailbox timeout",
-                  kv_name(kv), M, p0);
-    expect(attn_eq && out_eq && kv_eq && err == 0, what);
+                  "integer data, %s KV, four cards, qsa_rows %d rows at %d (decode tiling and 8-tile): each card's o_proj input %s; every card's out identical; "
+                  "a kv head's two cards the same K / V; no mailbox timeout",
+                  kv_name(kv), M, p0, xmx ? ("vs the one-card rows of its heads (XMX: " + xmx_cmp.text() + ")").c_str()
+                                         : "== the one-card rows of its heads, bit for bit");
+    expect((xmx ? xmx_cmp.ok(1.0 / 64, 0.10) : attn_eq) && out_eq && kv_eq && err == 0, what);
   }
   for (auto &r : d) free_card(f, r.d);
   free_card(f, one.d);
@@ -1981,6 +1992,18 @@ int main() {
       }
       test_rows_cards(f4, k::QsaKv::i8, 2000, 300, false, 2048, 16);
       test_rows_cards(f4, k::QsaKv::i8v4, 2000, 300, false, 2048, 16);
+      // XMX prompt attention for G = 4 (XEN_QSA_PF_XMX=2 / 3: q as a 24-bit code, not bit-equal to the bf16 tiles)
+      {
+        const char *xm_keep = std::getenv("XEN_QSA_PF_XMX");
+        const std::string xm_s = xm_keep ? xm_keep : "";
+        for (const char *xm : {"2", "3"}) {
+          setenv("XEN_QSA_PF_XMX", xm, 1);
+          test_rows_cards(f4, k::QsaKv::i8v4, 2000, 300, false, 2048, 16);
+          test_rows_cards(f4, k::QsaKv::i8v4, 0, 300, false, 2048, 16);
+        }
+        if (xm_keep) setenv("XEN_QSA_PF_XMX", xm_s.c_str(), 1);
+        else unsetenv("XEN_QSA_PF_XMX");
+      }
       for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::i8v4}) test_trees(f4, 4, q4s, kv, {3000, 16400}, "qwen4 trees", false);
       // KV split by tokens (the kernel's G = 8 instance with the split: decode, prefill's whole-half instance, trees)
       for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) {
@@ -2030,6 +2053,16 @@ int main() {
       test_rows(f, q4i, k::QsaKv::i8, 6, 37, "qwen4 integer data,");
       test_rows(f, q4i, k::QsaKv::i8v4, 2000, 300, "qwen4 integer data,");
       test_rows(f, q4i, k::QsaKv::bf16, 2000, 300, "qwen4 integer data,");
+      {  // XMX prompt attention for G = 8 (the refactored qsa_pf2 template; the 8-tile bounds as the bf16 tiles)
+        const char *xm_keep = std::getenv("XEN_QSA_PF_XMX");
+        const std::string xm_s = xm_keep ? xm_keep : "";
+        for (const char *xm : {"2", "3"}) {
+          setenv("XEN_QSA_PF_XMX", xm, 1);
+          test_rows(f, q4i, k::QsaKv::i8v4, 2000, 300, "qwen4 integer data, XMX:");
+        }
+        if (xm_keep) setenv("XEN_QSA_PF_XMX", xm_s.c_str(), 1);
+        else unsetenv("XEN_QSA_PF_XMX");
+      }
     }
     {
       const Model im = make_int_model(2560, 23);
