@@ -26,6 +26,7 @@
 #include "../tools/server/options.hpp"
 #include "xenithium/arch/common/dflash_plan.hpp"
 #include "xenithium/arch/qwen38/decode_tuning.hpp"
+#include "xenithium/arch/qwen38/step_vram.hpp"
 #include "xenithium/kernels/moe/moe_wire_ref.hpp"
 #include "xenithium/kernels/residual/hc_shape.hpp"
 #include "xenithium/model/checkpoint.hpp"
@@ -380,9 +381,73 @@ void test_start_server_script() {
   expect(bad_ok, "start-server.sh: every invalid q38-wins env value rejected with exit 1");
 }
 
+// XEN_SLOTS_WIDE (c585): default path unchanged, the env parse, the corrected per-slot VRAM, the refusals
+void test_slots_wide() {
+  // -- default path: the limits are the shipped ones (16 / 16 / 64) and every launch of 1..16 slots passes at any step budget
+  expect(q38::slots_max_for(1, false) == 16 && q38::slots_max_for(2, false) == 16 && q38::slots_max_for(4, false) == 64, "slots: default limits 16 / 16 / 64");
+  expect(q38::slots_max_for(1, true) == 32 && q38::slots_max_for(2, true) == 32 && q38::slots_max_for(4, true) == 64, "slots: wide limits 32 / 32 / 64");
+  for (int cards : {1, 2})
+    for (int sr : {0, 8, 16, 32})
+      for (int sl = 1; sl <= 16; ++sl) expect(q38::slots_problem(sl, cards, sr, false).empty() && q38::slots_problem(sl, cards, sr, true).empty(), "slots: 1..16 fine as before, flag or not");
+  for (int sl = 1; sl <= 64; ++sl) expect(q38::slots_problem(sl, 4, 64, false).empty() && q38::slots_problem(sl, 4, 0, false).empty(), "slots: four cards 1..64 unchanged");
+  expect(!q38::slots_problem(65, 4, 64, false).empty() && !q38::slots_problem(0, 4, 64, false).empty(), "slots: four cards refuse 0 and 65 as before");
+  // -- the env parse: read ONLY for more than 16 slots on one or two cards; anything else never throws, whatever the value
+  for (const char *v : {static_cast<const char *>(nullptr), "", "0", "1", "yes", "2", " 1", "true"}) {
+    for (int sl : {1, 4, 16}) expect(!q38::slots_wide_on(sl, 1, v) && !q38::slots_wide_on(sl, 2, v), "env: 16 slots or fewer never read the variable (no throw, off)");
+    for (int sl : {1, 16, 17, 32, 64}) expect(!q38::slots_wide_on(sl, 4, v), "env: four cards never read the variable (no throw, off)");
+  }
+  expect(!q38::slots_wide_on(17, 1, nullptr) && !q38::slots_wide_on(24, 2, "") && !q38::slots_wide_on(32, 1, "0"), "env: unset, empty and 0 are off");
+  expect(q38::slots_wide_on(17, 1, "1") && q38::slots_wide_on(24, 2, "1") && q38::slots_wide_on(32, 1, "1"), "env: 1 is on for 17..32 slots on one or two cards");
+  for (const char *v : {"yes", "2", " 1", "true", "01"}) expect(throws_invalid([&] { (void)q38::slots_wide_on(24, 1, v); }), "env: a value other than 0 / 1 is refused with 17+ slots on one or two cards");
+  expect(q38::slots_wide_on(33, 1, "1") && q38::slots_problem(33, 1, 32, true).find("slots 1..32") == 0, "env: 33 slots stay refused with the flag (limit 32)");
+  // -- the refusals (every path that reads slots uses these): limit, step budget, message names the way out
+  for (int cards : {1, 2}) {
+    for (int sl = 17; sl <= 64; ++sl) expect(!q38::slots_problem(sl, cards, 32, false).empty(), "refusal: 17+ refused without the flag");
+    for (int sl = 17; sl <= 32; ++sl) expect(q38::slots_problem(sl, cards, 32, true).empty(), "refusal: 17..32 pass with the flag and 32-row steps");
+    for (int sl = 33; sl <= 64; ++sl) expect(!q38::slots_problem(sl, cards, 32, true).empty(), "refusal: 33+ refused on one / two cards");
+    for (int sr : {0, 8, 16}) expect(!q38::slots_problem(24, cards, sr, true).empty() && !q38::slots_problem(17, cards, sr, true).empty(), "refusal: 17+ with 16-row (or narrower, or unset) steps refused");
+    expect(q38::slots_problem(24, cards, 16, true).find("--step-rows 32") != std::string::npos, "refusal: the step-rows message names --step-rows 32");
+    expect(q38::slots_problem(24, cards, 32, false).find("XEN_SLOTS_WIDE=1") != std::string::npos, "refusal: the limit message names XEN_SLOTS_WIDE=1");
+    expect(q38::slots_problem(24, cards, 20, true).empty() && q38::slots_problem(24, cards, 64, true).empty(), "refusal: a step budget above 16 rounds to 32 or more and passes");
+  }
+  // -- the per-slot VRAM, counted from the allocations (Qwen4-35B-A3B: tests/data/qwen4/config.json, DFlash2 5 layers).
+  //    TP1 with the drafter: GDN S 2 MiB + windows per linear layer x 30, pending logs 8 rows, rings; every number by hand.
+  q38::SlotVramSpec sp;
+  sp.cards = 1, sp.has_dflash = true;
+  const auto t1 = q38::compute_slot_vram(sp);
+  expect(t1.gdn_state == 30u * (2097152u + 98304u), "vram: TP1 GDN state per slot 65,863,680 B (30 x (2 MiB S + 96 KiB windows))");
+  expect(t1.gdn_pending == 30u * 2u * (8u * 12288u * 4u + 8u * 64u * 4u), "vram: TP1 GDN pending logs per slot (8 rows with the drafter) 23,715,840 B");
+  expect(t1.qsa == 10u * 16u * 128u * 2u + 4096u * 4u && t1.ple == 32u * 4u * 2048u * 2u, "vram: TP1 QSA ring + page-table row, PLE ring");
+  expect(t1.dflash_ring == 5u * 2u * 2176u * 2u * 128u * 2u && t1.dflash_backlog == 64u * 10240u * 2u + 48u, "vram: TP1 DFlash rings 11,141,120 B and backlog");
+  expect(t1.total == 102613040u, "vram: TP1 with the drafter 102,613,040 B per slot (0.096 GiB), not the fitted 0.0525 GiB");
+  expect(static_cast<double>(t1.total) / 1073741824.0 > 0.09 && static_cast<double>(t1.total) / 1073741824.0 < 0.10, "vram: TP1 about 0.096 GiB");
+  sp.cards = 2;
+  const auto t2 = q38::compute_slot_vram(sp);
+  expect(t2.gdn_state == 30u * (1048576u + 49152u) && t2.gdn_pending == 30u * 2u * (8u * 6144u * 4u + 8u * 32u * 4u), "vram: TP2 GDN halves with the heads");
+  expect(t2.dflash_ring == 5u * 2u * 2176u * 1u * 128u * 2u && t2.dflash_backlog == 64u * 5120u * 2u + 48u, "vram: TP2 DFlash ring takes one kv head, backlog half the columns");
+  expect(t2.total == 51597360u, "vram: TP2 with the drafter 51,597,360 B per slot (0.048 GiB)");
+  sp.cards = 1, sp.has_dflash = false;
+  const auto n1 = q38::compute_slot_vram(sp);
+  expect(n1.dflash_ring == 0 && n1.dflash_backlog == 0 && n1.gdn_pending == 30u * 2u * (4u * 12288u * 4u + 4u * 64u * 4u) && n1.total == 78303232u, "vram: TP1 without the drafter: 4-row pending logs, no rings, 78,303,232 B");
+  expect(t1.total > n1.total && t1.total > 2 * t2.total - 2 * 1310768u, "vram: more with the drafter; TP1 about twice TP2");
+  sp.cards = 1, sp.has_dflash = true, sp.context = 1048576;
+  expect(q38::compute_slot_vram(sp).qsa == 10u * 16u * 128u * 2u + 16384u * 4u, "vram: the page-table row follows the context (1M: 16,384 pages)");
+  // -- the default path never reaches the variable: no direct parse of XEN_SLOTS_WIDE anywhere in src/ (only through slots_wide_on)
+#ifdef XEN_SOURCE_DIR
+  for (const char *f : {"/src/arch/qwen38/model.cpp", "/src/arch/qwen38/serve.cpp"}) {
+    std::ifstream in(std::string(XEN_SOURCE_DIR) + f);
+    const std::string txt((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    expect(!txt.empty() && txt.find("parse_dec_flag(\"XEN_SLOTS_WIDE\"") == std::string::npos && txt.find("slots_wide_on(") != std::string::npos, "source: XEN_SLOTS_WIDE is read only through slots_wide_on");
+    if (std::string_view(f).find("model.cpp") != std::string_view::npos)
+      expect(txt.find("\"qwen38 model: slots 1..\" + std::to_string(slots_hi) + \" (\" + std::to_string(nc_) + \" cards)\"") != std::string::npos, "source: the Model's slots refusal keeps its text");
+  }
+#endif
+}
+
 }  // namespace
 
 int main() {
+  test_slots_wide();
   test_moe_wire_ref();
   test_decode_tuning();
   test_cli_options();

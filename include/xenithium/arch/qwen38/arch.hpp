@@ -59,6 +59,13 @@ struct Config {
 
   // MoE
   int experts = 0, topk = 0, moe_inter = 0, shared_inter = 0;
+  // Opt-in test-time top-k (XEN_MOE_TOPK / XEN_MOE_TOPK_NORM; kernels/moe/moe_topk_norm.hpp). parse() leaves topk = the
+  // checkpoint's num_experts_per_tok (= topk_train) and norm_k 0; apply_moe_topk() sets topk to the override and norm_k to
+  // k_train for token_alpha. Every size in the engine reads topk, so the override reaches routing, gather, combine,
+  // prefill and the verify paths through this one field.
+  int topk_train = 0, norm_k = 0;
+  // r: 0 = unset; norm: 0 none, 1 token_alpha. Throws std::invalid_argument with the reason when the setting is refused.
+  void apply_moe_topk(int r, int norm);
 
   // hyper-connections
   int hc = 0, hc_lowrank = 0;

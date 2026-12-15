@@ -99,8 +99,10 @@ void test_host() {
       int top = 0;
       for (int i = 0; i < 256; ++i) {
         const double q = static_cast<double>(c[i]) * s;
-        // nearest up to the rounding of 127 / amax vs amax / 127 (a tie can go either way)
-        ok &= c[i] >= -127 && c[i] <= 127 && std::fabs(q - x[i]) <= 0.5 * s * (1 + 1e-4);
+        // nearest up to the rounding of 127 / amax vs amax / 127 (a tie can go either way). An int8_t is -128..127,
+        // so its upper bound is vacuous and -Wtype-limits says so: the only real check is "not the -128 clamp".
+        const int ci = static_cast<int>(c[i]);
+        ok &= ci >= -127 && std::fabs(q - x[i]) <= 0.5 * s * (1 + 1e-4);
         top = std::max(top, std::abs(static_cast<int>(c[i])));
         e8 += (q - x[i]) * (q - x[i]);
         ss += static_cast<double>(x[i]) * x[i];

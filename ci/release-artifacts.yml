@@ -1,0 +1,133 @@
+# Release artifacts (Gap 8 of the UX review, docs/docker.md): on a pushed v* tag (or a manual run) this packs the
+# two prebuilt engine tarballs (bmg: e223,e222,e211 and b60: e211), checks them, and uploads them to the release;
+# it then builds the runtime Docker image from docker/Dockerfile, checks its OCI labels and LICENSE/NOTICE, and
+# pushes ghcr.io/nxtlvlyt/b-line:<tag> (and :latest on non-prerelease tags).
+# NOT run from this checkout's machine and never pushed from here: the tag push (or the manual run) is what
+# triggers it. Zero secrets are stored here: the only credential is the runner's own GITHUB_TOKEN, scoped by the
+# permissions: block below. The engine jobs need the release toolchain (oneAPI 2026.2, NEO 26.44, icpx), so they
+# run on a self-hosted runner carrying the "bline-release" label - the machine docs/releasing.md packs on; change
+# that label to your runners' if it differs. A manual run on a branch builds and checks everything but publishes
+# nothing (the upload and push steps run on tag refs only).
+name: release artifacts
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  IMAGE: ghcr.io/nxtlvlyt/b-line
+
+jobs:
+  engine-tarballs:
+    runs-on: [self-hosted, linux, bline-release]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Pack the bmg tarball (e223,e222,e211)
+        run: |
+          set -euo pipefail
+          scripts/b70/build-release.sh --tag "${GITHUB_REF_NAME}" --variant bmg --pci-ids e223,e222,e211 --out-dir dist
+      - name: Pack the b60 tarball (e211)
+        run: |
+          set -euo pipefail
+          scripts/b70/build-release.sh --tag "${GITHUB_REF_NAME}" --variant b60 --pci-ids e211 --out-dir dist --skip-build
+      - name: Check SHA256SUMS and every manifest
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c SHA256SUMS
+          for m in *.manifest.json; do
+            python3 -I ../scripts/bline-engine-fetch.py validate --manifest "$m"
+          done
+      - name: Upload the release assets
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            case "$tag" in
+              *-*) pre=--prerelease ;;
+              *) pre= ;;
+            esac
+            gh release create "$tag" --title "$tag" $pre --notes "Prebuilt engine tarballs (bmg, b60) and the container image ${IMAGE}:${tag}. See docs/releasing.md and docs/docker.md."
+          fi
+          cd dist
+          gh release upload "$tag" --clobber *.tar.gz *.tar.gz.sha256 *.tar.gz.manifest.json SHA256SUMS
+
+  docker-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free runner disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+          df -h
+      - name: Build the runtime image
+        run: |
+          set -euo pipefail
+          docker build -f docker/Dockerfile --target runtime \
+            --build-arg "XEN_BUILD_REV=${GITHUB_REF_NAME}" \
+            --tag "${IMAGE}:${GITHUB_REF_NAME}" .
+      - name: Check the OCI labels and LICENSE/NOTICE
+        run: |
+          set -euo pipefail
+          img="${IMAGE}:${GITHUB_REF_NAME}"
+          docker image inspect --format '{{json .Config.Labels}}' "$img" > labels.json
+          python3 -I - "${GITHUB_REF_NAME}" <<'PY'
+          import json, sys
+          labels = json.load(open("labels.json"))
+          want = {
+              "org.opencontainers.image.title": "B-Line",
+              "org.opencontainers.image.description": "B-Line, built on Niluthon's Xenithium",
+              "org.opencontainers.image.source": "https://github.com/nxtlvlyt/b-line",
+              "org.opencontainers.image.licenses": "Apache-2.0",
+              "org.opencontainers.image.version": sys.argv[1],
+              "org.xenithium": "1",
+          }
+          bad = False
+          for k, v in sorted(want.items()):
+              got = labels.get(k)
+              if got != v:
+                  bad = True
+                  print("label %s: got %r, want %r" % (k, got, v))
+          if bad:
+              sys.exit(1)
+          print("all six labels are the expected values")
+          PY
+          docker run --rm --entrypoint /bin/sh "$img" -c 'test -s /opt/xenithium/LICENSE && test -s /opt/xenithium/NOTICE && echo "LICENSE and NOTICE ship in the image"'
+      - name: Check the Web UI runs in the image (python3 + bline-ui.py)
+        run: |
+          set -euo pipefail
+          img="${IMAGE}:${GITHUB_REF_NAME}"
+          docker run --rm --entrypoint python3 "$img" -I scripts/bline-ui.py --help >/dev/null && echo "python3 + bline-ui.py OK"
+      - name: Log in to ghcr.io
+        if: github.ref_type == 'tag'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "${GITHUB_TOKEN}" | docker login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
+      - name: Push the image
+        if: github.ref_type == 'tag'
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          docker push "${IMAGE}:${tag}"
+          case "$tag" in
+            *-*)
+              echo "tag $tag carries a pre-release suffix: pushing it only, no :latest"
+              ;;
+            *)
+              docker tag "${IMAGE}:${tag}" "${IMAGE}:latest"
+              docker push "${IMAGE}:latest"
+              ;;
+          esac

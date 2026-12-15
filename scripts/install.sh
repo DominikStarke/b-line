@@ -8,7 +8,8 @@
 #   scripts/install.sh [--model qwen4|qwen38] [--dry-run] [--yes] [--sudo] [--bits 4|8] [--cards N | --pci LIST]
 #                      [--copies-of 1|2|4] [--p2p auto|peer|host|topo] [--unsafe-cross-rc] [--slots N] [--no-drafter]
 #                      [--model-dir PATH]... [--models-dir PATH] [--port N] [--host ADDR] [--share-host] [--no-serve]
-#                      [--small-cards] [--force] [--from-source] [--no-ui] [--ui-port N]
+#                      [--small-cards] [--force] [--from-source] [--build-from-source] [--no-ui] [--ui-port N]
+#                      [--downloader hf|native] [--import-dir DIR] [--mirror NAME] [--low-ram auto|on|off]
 #                      [--uninstall [--purge-models]]
 #
 # Seven steps, each one-line status, idempotent, resumable (a failed step is run again next time; finished ones are
@@ -65,7 +66,9 @@ RAM_MARGIN_GIB=8       # ... and wants this much more available
 LOW_RAM_COPY_GIB=3     # with the low-RAM settings a copy holds only its prefix cache (XEN_PREFIX_CACHE_GIB=3) in RAM, not the table
 SLOTS=16
 FROM_SOURCE=0
-DOWNLOADER=hf IMPORT_DIRS=() MIRROR=   # --downloader hf|native, --import-dir DIR (repeatable), --mirror NAME: the pre-baked model download
+DOWNLOADER=native
+IMPORT_DIRS=()
+MIRROR=
 BUILD_FROM_SOURCE=0         # --build-from-source: compile the engine here (what the installer always does)
 LOW_RAM_REQ=auto            # --low-ram auto|on|off
 LOW_RAM_BELOW_GIB=40        # auto: a host with less RAM than this gets the low-RAM settings (a 32 GB machine reads 30 GiB: MemTotal 31,472,492 kB)
@@ -98,9 +101,9 @@ Q38_RAM_TP4_GIB=32 Q38_RAM_TP2_GIB=48 Q38_RAM_TP1_GIB=64
 Q38_PLE_RESIDENT_MIN_GIB=96   # auto-enable XEN_PLE_RESIDENT=1 in host-staged mode only when >= 96 GiB free per copy
 
 # ---- flags ----------------------------------------------------------------------------------------------------------
-MODEL_KIND=qwen4
+MODEL_KIND=qwen4 MODEL_SET=0 BITS_SET=0
 SMALL_OK=0 DRY=0 YES=0 SUDO_OK=0 FORCE=0 UNINSTALL=0 PURGE=0 SHARE=0 NOSERVE=0 USE_PREBAKED=0 NO_UI=0
-CARDS_WANT= PCI_SEL= COPIES_OF=2 COPIES_OF_SET=0 MODEL_DIRS=() MODELS_ROOT= PORT=8000 HOST=127.0.0.1 UI_PORT=
+CARDS_WANT= PCI_SEL= COPIES_OF=2 COPIES_OF_SET=0 MODEL_DIRS=() MODELS_ROOT= PORT=8000 HOST=127.0.0.1 UI_PORT= UI_ON=0 UI_FRONT=0
 P2P_REQ=auto P2P_EFF=peer UNSAFE_CROSS_RC=0 SLOTS_SET= NO_DRAFTER=0 PLE_RESIDENT_EFF=
 SRC_DIR=$HOME/models-src MODEL_OUT=$HOME/models/qwen4-35b-a3b-w4
 Q38_DRAFT_OUT=$HOME/models/qwen38-flash-next-dflash2
@@ -128,11 +131,11 @@ Flags:
                         than once for files in several places. Files found this way are only read, never changed or deleted.
   --models-dir PATH     where downloads go (qwen4: PATH/src and PATH/qwen4-35b-a3b-w4|-w8; qwen38: PATH/qwen38-w4a16-intel
                         and PATH/qwen38-flash-next-dflash2)
-  --port N              the one port you use (default 8000); with several copies the copies take N+1, N+2, ...
+  --port N              the one port you use (default 8000) for both the OpenAI API (/v1) and web dashboard (/ui; / redirects to /ui);
+                        internal copies listen on 127.0.0.1 at N+1, N+2, ... (with one copy and --no-ui, copy1 takes --port directly)
   --host ADDR           IPv4 address to listen on (default 127.0.0.1; 0.0.0.0 opens it to the network; the key is required)
-  --ui-port N           the web dashboard's port when there is ONE copy (default: your --port + 1). It listens on 127.0.0.1
-                        only; enter the key from the key file once and the tab keeps it. With several copies the router
-                        serves the dashboard itself, on --port: http://<host>:<port>/ui
+  --ui-port N           optional separate loopback port for the web dashboard when there is ONE copy (default: same as --port,
+                        single-port API + /ui). With several copies the router serves the dashboard on --port: http://<host>:<port>/ui
   --no-ui               start no web dashboard (with several copies the router then runs without its own /ui too)
   --share-host          other programs (another xenithium-server, vLLM, ...) use OTHER cards of this machine: run beside
                         them on B-Line's own cards. Without it the installer stops when it sees them. Off by default.
@@ -142,9 +145,12 @@ Flags:
   --build-from-source   compile the engine on this machine even when a prebuilt release is pinned and fits. Default: if the release
                         pinned in scripts/data/engine-release.json matches this machine (NEO compute runtime and oneAPI
                         versions, CPU, kernel, glibc, GPU), step 3 downloads and verifies it instead of compiling for 10-20
-                        minutes; if it does not match, or none is pinned yet, step 3 compiles. Not --from-source (the model).
-  --downloader hf|native  (qwen4 pre-baked model) hf (default) is the Hugging Face tool; native is scripts/bline-fetch.py: progress
-                        with ETA, resume, every file's sha256 checked as it arrives, and a fallback to the next mirror
+                        minutes; if it does not match, or none is pinned yet, step 3 compiles. When it fits, step 2 installs the
+                        runtime libraries only: no oneAPI compiler (icpx) and no build tools are added, and no sudo is asked.
+                        Not --from-source (the model).
+  --downloader hf|native  native (default) is scripts/bline-fetch.py: no pipx/hf required, progress with ETA, resume,
+                        every file's checksum checked as it arrives, and mirror fallback (covers pre-baked models,
+                        drafters, and pinned Qwen3.8); hf uses the Hugging Face CLI (also used for --from-source)
   --import-dir DIR      (qwen4 pre-baked model, repeatable) look in DIR for model files you already have (any file name, any
                         folder; found by size, then sha256) and use them instead of downloading them; what is missing is
                         fetched with the native downloader. Nothing in DIR is changed. Needs the sizes list of the model
@@ -165,12 +171,12 @@ EOF
 
 while [ $# -gt 0 ]; do
   case $1 in
-    --model) MODEL_KIND=${2:?--model qwen4|qwen38}; shift ;;
+    --model) MODEL_KIND=${2:?--model qwen4|qwen38}; MODEL_SET=1; shift ;;
     --dry-run) DRY=1 ;; --yes|-y) YES=1 ;; --sudo) SUDO_OK=1 ;; --force) FORCE=1 ;; --from-source) FROM_SOURCE=1 ;; --build-from-source) BUILD_FROM_SOURCE=1 ;;
     --downloader) DOWNLOADER=${2:?--downloader hf|native}; shift; case $DOWNLOADER in hf|native) ;; *) echo "install.sh: --downloader takes hf or native" >&2; exit 2 ;; esac ;;
     --import-dir) IMPORT_DIRS+=("$(realpath -m "${2:?--import-dir DIR}")"); shift ;;
     --mirror) MIRROR=${2:?--mirror NAME}; shift ;;
-    --bits) BITS=${2:?--bits 4|8}; shift ;;
+    --bits) BITS=${2:?--bits 4|8}; BITS_SET=1; shift ;;
     --cards) CARDS_WANT=${2:?--cards N}; shift ;;
     --pci) PCI_SEL=${2:?--pci LIST}; shift ;;
     --share-host) SHARE=1 ;; --no-serve) NOSERVE=1 ;; --small-cards) SMALL_OK=1 ;;
@@ -196,25 +202,30 @@ case $MODEL_KIND in qwen4|qwen38) ;; *) echo "install.sh: --model must be qwen4 
 [[ $BITS =~ ^[48]$ ]] || { echo "install.sh: --bits must be 4 or 8" >&2; exit 2; }
 case $LOW_RAM_REQ in auto|on|off) ;; *) echo "install.sh: --low-ram must be auto, on or off" >&2; exit 2 ;; esac
 case $P2P_REQ in auto|peer|host|topo) ;; *) echo "install.sh: --p2p must be auto, peer, host or topo" >&2; exit 2 ;; esac
-if [ "$MODEL_KIND" = qwen38 ]; then
-  [ "$BITS" = 4 ] || { echo "install.sh: --model qwen38 uses 4-bit (Intel AutoRound W4A16) only; --bits 8 is for --model qwen4" >&2; exit 2; }
-  [[ $COPIES_OF =~ ^[124]$ ]] || { echo "install.sh: --copies-of for --model qwen38 must be 1, 2 or 4" >&2; exit 2; }
-  if [ -n "$SLOTS_SET" ]; then
-    [[ $SLOTS_SET =~ ^[0-9]+$ ]] && [ "$SLOTS_SET" -ge 1 ] && [ "$SLOTS_SET" -le 64 ] || { echo "install.sh: --slots must be 1..64" >&2; exit 2; }
+# What the model choice decides (paths, served name, the 8-bit download); run again when step 1's model choice changes it.
+derive_model_vars() {
+  if [ "$MODEL_KIND" = qwen38 ]; then
+    [ "$BITS" = 4 ] || { echo "install.sh: --model qwen38 uses 4-bit (Intel AutoRound W4A16) only; --bits 8 is for --model qwen4" >&2; exit 2; }
+    [[ $COPIES_OF =~ ^[124]$ ]] || { echo "install.sh: --copies-of for --model qwen38 must be 1, 2 or 4" >&2; exit 2; }
+    if [ -n "$SLOTS_SET" ]; then
+      [[ $SLOTS_SET =~ ^[0-9]+$ ]] && [ "$SLOTS_SET" -ge 1 ] && [ "$SLOTS_SET" -le 64 ] || { echo "install.sh: --slots must be 1..64" >&2; exit 2; }
+    fi
+    if [ -n "$MODELS_ROOT" ]; then SRC_DIR=$MODELS_ROOT; MODEL_OUT=$MODELS_ROOT/qwen38-w4a16-intel; Q38_DRAFT_OUT=$MODELS_ROOT/qwen38-flash-next-dflash2
+    else SRC_DIR=$HOME/models; MODEL_OUT=$HOME/models/qwen38-w4a16-intel; Q38_DRAFT_OUT=$HOME/models/qwen38-flash-next-dflash2; fi
+    SERVED_NAME=$Q38_SERVED_NAME
+  else
+    [[ $COPIES_OF =~ ^[12]$ ]] || { echo "install.sh: --copies-of must be 1 or 2" >&2; exit 2; }
+    if [ -n "$MODELS_ROOT" ]; then SRC_DIR=$MODELS_ROOT/src; MODEL_OUT=$MODELS_ROOT/qwen4-35b-a3b-w$BITS
+    else SRC_DIR=$HOME/models-src; MODEL_OUT=$HOME/models/qwen4-35b-a3b-w$BITS; fi
+    if [ "$BITS" = 8 ]; then
+      BAKED_REPO=$BAKED8_REPO; BAKED_REV=$BAKED8_REV; BAKED_MANIFEST=$BAKED8_MANIFEST
+      BAKED_MIN_COMMIT=$BAKED8_MIN_COMMIT; BAKED_DL_GIB=$BAKED8_DL_GIB; BAKED_NEED_GIB=$BAKED8_NEED_GIB; BAKE_NEED_GIB=$BAKE8_NEED_GIB
+      SERVED_NAME=qwen4-35b-a3b-w8
+    fi
   fi
-  if [ -n "$MODELS_ROOT" ]; then SRC_DIR=$MODELS_ROOT; MODEL_OUT=$MODELS_ROOT/qwen38-w4a16-intel; Q38_DRAFT_OUT=$MODELS_ROOT/qwen38-flash-next-dflash2
-  else SRC_DIR=$HOME/models; MODEL_OUT=$HOME/models/qwen38-w4a16-intel; Q38_DRAFT_OUT=$HOME/models/qwen38-flash-next-dflash2; fi
-  SERVED_NAME=$Q38_SERVED_NAME
-else
-  [[ $COPIES_OF =~ ^[12]$ ]] || { echo "install.sh: --copies-of must be 1 or 2" >&2; exit 2; }
-  if [ -n "$MODELS_ROOT" ]; then SRC_DIR=$MODELS_ROOT/src; MODEL_OUT=$MODELS_ROOT/qwen4-35b-a3b-w$BITS
-  else SRC_DIR=$HOME/models-src; MODEL_OUT=$HOME/models/qwen4-35b-a3b-w$BITS; fi
-  if [ "$BITS" = 8 ]; then
-    BAKED_REPO=$BAKED8_REPO; BAKED_REV=$BAKED8_REV; BAKED_MANIFEST=$BAKED8_MANIFEST
-    BAKED_MIN_COMMIT=$BAKED8_MIN_COMMIT; BAKED_DL_GIB=$BAKED8_DL_GIB; BAKED_NEED_GIB=$BAKED8_NEED_GIB; BAKE_NEED_GIB=$BAKE8_NEED_GIB
-    SERVED_NAME=qwen4-35b-a3b-w8
-  fi
-fi
+  SRC_DIR=$(realpath -m "$SRC_DIR"); MODEL_OUT=$(realpath -m "$MODEL_OUT"); Q38_DRAFT_OUT=$(realpath -m "$Q38_DRAFT_OUT")
+}
+derive_model_vars
 [[ $PORT =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1024 ] && [ "$PORT" -le 65000 ] || { echo "install.sh: --port must be 1024-65000" >&2; exit 2; }
 [ -z "$UI_PORT" ] || { [[ $UI_PORT =~ ^[0-9]+$ ]] && [ "$UI_PORT" -ge 1024 ] && [ "$UI_PORT" -le 65000 ] || { echo "install.sh: --ui-port must be 1024-65000" >&2; exit 2; }; }
 [ -z "$CARDS_WANT" ] || { [[ $CARDS_WANT =~ ^[0-9]+$ ]] && [ "$CARDS_WANT" -ge 1 ] || { echo "install.sh: --cards must be a number >= 1" >&2; exit 2; }; }
@@ -233,7 +244,6 @@ if [ -n "$PCI_SEL" ]; then
   unset _pl a
 fi
 for i in "${!MODEL_DIRS[@]}"; do MODEL_DIRS[$i]=$(realpath -m "${MODEL_DIRS[$i]}"); done
-SRC_DIR=$(realpath -m "$SRC_DIR"); MODEL_OUT=$(realpath -m "$MODEL_OUT"); Q38_DRAFT_OUT=$(realpath -m "$Q38_DRAFT_OUT")
 # not as root: the downloads, the build and the servers belong to your user; the few root steps ask for sudo themselves
 if [ "$(id -u)" = 0 ] && [ "${BLINE_ALLOW_ROOT:-0}" != 1 ]; then
   echo "install.sh: run it as your own user, not as root or with sudo. It asks for sudo itself for the few steps that need it." >&2; exit 2
@@ -274,7 +284,10 @@ act() {  # act "what" cmd...   : dry-run prints, otherwise prints and runs
   fi
   plan "$what"; "$@"
 }
-fetch_import() {  # fetch_import DEST ARGS...: bline-fetch import-local; 3 (only part found) is fine, the download takes the rest
+fetch_data_dir() {
+  if [ -f "$DATA/mirrors.json" ]; then printf '%s' "$DATA"; else printf '%s' "$REPO/scripts/data"; fi
+}
+fetch_import() {
   local dest=$1; shift; local rc=0
   python3 -I "$REPO/scripts/bline-fetch.py" import-local --dest "$dest" "$@" || rc=$?
   [ $rc = 0 ] || [ $rc = 3 ] || die "bline-fetch import-local failed (exit $rc, see above); nothing was changed in the folders you gave."
@@ -528,7 +541,21 @@ compute_layout() {  # from MODEL_KIND, USE_CARDS, COPIES_OF, PORT, and the RAM l
     elif [ -n "${MAX_COPIES:-}" ] && [ "${#lists[@]}" -gt "$MAX_COPIES" ]; then lists=("${lists[@]:0:$MAX_COPIES}"); fi
   fi
   LAY_NAME=() LAY_CARDS=() LAY_PORT=() ROUTER_PORT=
-  if [ "${#lists[@]}" = 1 ]; then LAY_NAME=(copy1); LAY_CARDS=("${lists[0]}"); LAY_PORT=("$PORT")
+  UI_ON=0 UI_FRONT=0
+  if [ "${#lists[@]}" = 1 ]; then
+    LAY_NAME=(copy1); LAY_CARDS=("${lists[0]}")
+    if [ "$NO_UI" = 0 ] && { [ -z "$UI_PORT" ] || [ "$UI_PORT" = "$PORT" ]; }; then
+      LAY_PORT=("$((PORT+1))")
+      UI_PORT=$PORT
+      UI_ON=1
+      UI_FRONT=1
+    elif [ "$NO_UI" = 0 ]; then
+      LAY_PORT=("$PORT")
+      UI_ON=1
+    else
+      LAY_PORT=("$PORT")
+      UI_PORT=
+    fi
   else
     ROUTER_PORT=$PORT i=0
     for c in "${lists[@]}"; do i=$((i+1)); LAY_NAME+=("copy$i"); LAY_CARDS+=("$c"); LAY_PORT+=("$((PORT+i))"); done
@@ -546,6 +573,7 @@ layout_summary() {
     info "${LAY_NAME[$i]}: card(s) $(ze_list "${LAY_CARDS[$i]}")  port ${LAY_PORT[$i]}  log $BLINE_HOME/logs/${LAY_NAME[$i]}.log  KV spill $BLINE_HOME/spill/${LAY_NAME[$i]}"
   done
   [ -z "$ROUTER_PORT" ] || info "router: port $ROUTER_PORT (the one you use) -> least-busy copy, same conversation to the same copy"
+  [ "$UI_FRONT" != 1 ] || info "web ui + api: port $UI_PORT (the one you use) -> /v1 and /ui on one port (/ redirects to /ui)"
   if [ "$MODEL_KIND" = qwen38 ]; then
     if [ $t4 -gt 0 ]; then
       if [ "$P2P_EFF" = peer ]; then
@@ -692,6 +720,12 @@ fi
 if [ "${ID:-}" = ubuntu ] && [ "${VERSION_ID:-}" = 26.04 ]; then ok "OS: Ubuntu 26.04"
 else warn "OS: ${PRETTY_NAME:-unknown}. B-Line is built and tested on Ubuntu 26.04; other systems may work but nobody has checked."; fi
 for t in curl sha256sum python3 find awk; do command -v "$t" >/dev/null 2>&1 || die "$t is missing: install it (sudo apt install curl coreutils python3 findutils gawk) and run again."; done
+# WSL2 (docs/wsl.md): Windows' Linux VM reaches the card through /dev/dxg, with no xe driver and no PCI device of the card
+# in sysfs, so nothing below can find or set up the card there. The Docker route works under WSL2 (a Reddit r/IntelArc
+# user's report). BLINE_WSL_ROOT is for the tests only (a fake tree).
+if [ -e "${BLINE_WSL_ROOT:-}/dev/dxg" ] && { grep -qiE 'microsoft|wsl' "${BLINE_WSL_ROOT:-}/proc/version" 2>/dev/null || [ ! -e "${BLINE_WSL_ROOT:-}/sys/module/xe" ]; }; then
+  die "this is Windows' WSL2 (/dev/dxg, no xe driver): install.sh sets up native Linux only. Under WSL2 run B-Line with Docker: docs/wsl.md (scripts/docker.sh adds compose.wsl.yaml by itself)."
+fi
 # kernel
 KERNEL=${BLINE_KERNEL:-$(uname -r)}
 kmaj=${KERNEL%%.*}; krest=${KERNEL#*.}; kmin=${krest%%[^0-9]*}
@@ -760,6 +794,58 @@ for ((i = 0; i < USE_CARDS; i++)); do
     e20b) N_SMALL12=$((N_SMALL12+1)) ;; e20c) N_SMALL12=$((N_SMALL12+1)); N_B570=$((N_B570+1)) ;; e212) N_SMALL16=$((N_SMALL16+1)) ;; esac
 done
 N_SMALL=$((N_SMALL12 + N_SMALL16)) SMALL_CLASS=
+# ---- which model: what fits these cards and this RAM, with the speed measured for it (scripts/bline-recommend.py reads
+# scripts/data/expected-speed.json: a measured figure with its source, or "not measured"; never an estimate). The fastest
+# measured choice that fits is the default; in a real run on a terminal, without --yes and without --model / --bits /
+# --copies-of, you are asked (Enter accepts the default). BLINE_PICK=N answers for the tests.
+recommend_model() {
+  local keys="" i k rec_ram rec_tot low=0 out rec cur pick n_rows ans line flags
+  for ((i = 0; i < USE_CARDS; i++)); do
+    case ${CARD_DEV[$i]} in e223) k=b70 ;; e222) k=b65 ;; e211) k=b60 ;; e20b|e20c) k=small12 ;; e212) k=small16 ;; *) k= ;; esac
+    [ -n "$k" ] && keys="$keys${keys:+,}$k"
+  done
+  [ -n "$keys" ] || return 0
+  rec_tot=$(meminfo_gib MemTotal); rec_ram=$(meminfo_gib MemAvailable)
+  [ -z "${BLINE_FAKE_RAM_GB:-}" ] || { rec_tot=$BLINE_FAKE_RAM_GB; rec_ram=$BLINE_FAKE_RAM_GB; }
+  case $LOW_RAM_REQ in on) low=1 ;; auto) [ "${rec_tot:-0}" -lt "$LOW_RAM_BELOW_GIB" ] 2>/dev/null && low=1 ;; esac
+  # the cards per copy the installer takes by itself (qwen38 without --copies-of: 4, 2 or 1 by the cards; below)
+  cur=$COPIES_OF
+  if [ "$MODEL_KIND" = qwen38 ] && [ "$COPIES_OF_SET" = 0 ]; then
+    if [ "$USE_CARDS" -ge 4 ]; then cur=4; elif [ "$USE_CARDS" -ge 2 ]; then cur=2; else cur=1; fi
+  fi
+  out=$(python3 -I "$REPO/scripts/bline-recommend.py" --cards "$keys" --ram-gib "${rec_ram:-0}" --low-ram "$low" --current "$MODEL_KIND:$BITS:$cur" \
+        --rules "q4=$((ENGRAM_GIB + RAM_MARGIN_GIB)),q4low=$LOW_RAM_COPY_GIB,q4w8one=$((ENGRAM_GIB + RAM_MARGIN_GIB + W8_ONE_CARD_EXPERTS_GIB)),q38t4=$Q38_RAM_TP4_GIB,q38t2=$Q38_RAM_TP2_GIB,q38t1=$Q38_RAM_TP1_GIB" 2>&1) \
+    || { warn "model table not shown: ${out##*$'\n'}"; return 0; }
+  while IFS= read -r line; do case $line in \#*) ;; *) info "$line" ;; esac; done <<<"$out"
+  rec=$(sed -n 's/^#recommended //p' <<<"$out"); cur=$(sed -n 's/^#current //p' <<<"$out")
+  n_rows=$(grep -c '^#row ' <<<"$out")
+  pick= flags=0
+  if [ "$MODEL_SET" = 1 ] || [ "$BITS_SET" = 1 ] || [ "$COPIES_OF_SET" = 1 ]; then flags=1; fi
+  if [ $flags = 1 ]; then   # your flags decide; the table is for information
+    if [ "${cur:-0}" = 0 ]; then info "your flags choose a layout that is not in the table"; return 0; fi
+    pick=$cur
+  elif [ -n "${BLINE_PICK:-}" ]; then pick=$BLINE_PICK
+  elif [ $DRY = 0 ] && [ $YES = 0 ] && [ -t 0 ] && [ -t 1 ]; then
+    read -r -p "  Which model? Enter = #$rec (the fastest measured that fits): " ans || ans=
+    pick=${ans:-$rec}
+  else
+    pick=$rec
+  fi
+  if ! [[ $pick =~ ^[0-9]+$ ]] || [ "$pick" -lt 1 ] || [ "$pick" -gt "$n_rows" ]; then
+    warn "no model #$pick in the table: taking #$rec"; pick=$rec
+  fi
+  line=$(grep "^#row $pick " <<<"$out")
+  read -r _ _ k i n_rows ans <<<"$line"   # kind bits cards-per-copy fits
+  [ "$ans" = 1 ] || warn "#$pick does not fit this machine by the table's rules; the checks below say what is missing"
+  if [ "$pick" != "$cur" ]; then
+    MODEL_KIND=$k BITS=$i COPIES_OF=$n_rows
+    [ "$MODEL_KIND" = qwen38 ] && COPIES_OF_SET=1
+    derive_model_vars
+  fi
+  ok "model: #$pick, $([ "$MODEL_KIND" = qwen38 ] && echo "Qwen3.8-Flash-Next 4-bit" || echo "Qwen4-35B-A3B $BITS-bit"), $n_rows card(s) per copy$(
+    if [ "$pick" = "$rec" ]; then echo " (the default: the fastest measured that fits)"; elif [ $flags = 1 ]; then echo " (your flags)"; else echo " (your choice)"; fi)"
+}
+recommend_model
 if [ "$N_SMALL" -gt 0 ]; then
   [ "$MODEL_KIND" = qwen4 ] || die "--small-cards is for --model qwen4 only (Qwen3.8-Flash-Next needs four 32 GB cards)."
   if [ "$N_SMALL12" -gt 0 ] && [ "$N_SMALL16" -gt 0 ]; then die "12 GB (B580 / B570) and 16 GB (Pro B50) cards are both selected: each class has its own preset. Pick one kind with --pci."; fi
@@ -768,7 +854,7 @@ if [ "$N_SMALL" -gt 0 ]; then
   # small cards: one card per copy (a 2-card copy of 12 GB cards is not what the preset budgets)
   COPIES_OF=1
   [ "$BITS" = 4 ] || die "--small-cards works with the 4-bit model only (the 8-bit experts are twice the size: 30 GiB in host RAM per copy over a 12-16 GB card)."
-  warn "10-16 GB card(s) found (--small-cards): EXPERIMENTAL. Qwen4-35B-A3B runs with most experts in host RAM, read over PCIe; the ${SMALL_CLASS} GB preset is used (context $([ "$SMALL_CLASS" = 12 ] && echo 65,536 || echo 131,072), 1 user per copy, no vision, no drafter). No native card has run it yet: speeds are ESTIMATES (docs/SMALLCARD.md)."
+  warn "10-16 GB card(s) found (--small-cards): EXPERIMENTAL. Qwen4-35B-A3B runs with most experts in host RAM, read over PCIe; the ${SMALL_CLASS} GB preset is used (context $([ "$SMALL_CLASS" = 12 ] && echo 65,536 || echo 131,072), 1 user per copy, DFlash 2 drafter on, no vision); not measured on a native ${SMALL_CLASS} GB card yet (speeds were measured on a capped 32 GB B70; docs/SMALLCARD.md)."
   [ "$N_B570" = 0 ] || warn "Arc B570 (10 GB) is below the 12 GB preset's budget: fewer experts stay in VRAM, so it is slower again. Untested."
   info "host RAM: expect to need about 45 GiB free for a copy (the 21 GB table + the experts that stay in RAM + working room); a 32 GB host: set XEN_PLE_RESIDENT=0 in $BLINE_HOME/copies.env (the table is then read from disk)."
 fi
@@ -1157,30 +1243,114 @@ fi
 say "  plan: $USE_CARDS card(s) -> $NCOP cop$([ "$NCOP" = 1 ] && echo y || echo ies)$([ "$NCOP" -gt 1 ] && echo ", plus one router")$([ "$MODEL_KIND" = qwen38 ] && echo " (Qwen3.8-Flash-Next, TP$COPIES_OF, $SLOTS slots, XEN_P2P_MODE=$P2P_EFF)")"
 layout_summary
 [ "$MODEL_KIND" = qwen38 ] || [ "$BITS" = 8 ] || [ "$COPIES_OF" = 1 ] || [ "$USE_CARDS" -lt 3 ] || info "one-card copies instead (--copies-of 1) give more users in total but each user is slower"
-# the web UI (scripts/bline-ui.py): only a single copy gets one of its own; with several copies the router serves /ui on --port
-UI_ON=0
-if [ $NO_UI = 1 ]; then UI_PORT=
-elif [ "$NCOP" = 1 ]; then
-  [ -n "$UI_PORT" ] || UI_PORT=$((PORT+1))
-  [ "$UI_PORT" != "$PORT" ] || die "install.sh: --ui-port must not be the copy's own port ($PORT): pick another, or skip the dashboard with --no-ui."
-  UI_ON=1
-fi
-if [ "$NCOP" = 1 ]; then port_list=$PORT; else port_list=$PORT..$((PORT+NCOP)); fi
-if [ "$UI_ON" = 1 ]; then port_list="$port_list, $UI_PORT (web UI)"; fi
+# Single-copy default: bline-ui.py takes --port for both /v1 and /ui while copy1 listens internally on --port+1.
+# With --no-ui (or an explicit different --ui-port) copy1 keeps --port itself. With several copies the router serves /ui on --port.
+if [ "$NO_UI" = 1 ]; then UI_PORT=; UI_ON=0; UI_FRONT=0; fi
 if [ "$NCOP" != 1 ] && [ -n "$UI_PORT" ]; then warn "--ui-port is only used with a single copy: with a router the dashboard is served on --port ($PORT) itself"; UI_PORT=; fi
+if [ "$UI_FRONT" = 1 ]; then
+  port_list="$PORT (API + web UI), ${LAY_PORT[0]} (copy1)"
+elif [ "$NCOP" = 1 ]; then
+  port_list=$PORT
+  if [ "$UI_ON" = 1 ]; then port_list="$port_list, $UI_PORT (web UI)"; fi
+else
+  port_list=$PORT..$((PORT+NCOP))
+fi
 pbusy=
 if ! sup_running; then
-  p=$PORT; last=$((PORT+ (NCOP>1 ? NCOP : 0)))
-  while [ "$p" -le "$last" ]; do
-    if port_busy "$p"; then [ $NOSERVE = 1 ] && pbusy="$pbusy $p" || die "port $p is already in use. Pick another with --port."; fi
-    p=$((p+1))
+  check_ports=("$PORT")
+  for lp in "${LAY_PORT[@]}"; do
+    if [ "$lp" != "$PORT" ]; then check_ports+=("$lp"); fi
   done
-  if [ "$UI_ON" = 1 ] && port_busy "$UI_PORT"; then
+  for p in "${check_ports[@]}"; do
+    if port_busy "$p"; then [ $NOSERVE = 1 ] && pbusy="$pbusy $p" || die "port $p is already in use. Pick another with --port."; fi
+  done
+  if [ "$UI_ON" = 1 ] && [ "$UI_PORT" != "$PORT" ] && port_busy "$UI_PORT"; then
     [ $NOSERVE = 1 ] && pbusy="$pbusy $UI_PORT (ui)" || die "port $UI_PORT (the web UI) is already in use. Pick another with --ui-port, or skip the dashboard with --no-ui."
   fi
 fi
 if [ -n "$pbusy" ]; then soft "port(s)$pbusy already in use. Pick another with --port."; else ok "ports free: $port_list"; fi
 mark_done checks
+
+# ---- the prebuilt engine verdict (asked in step 2 before anything needs root, and again in step 3) ------------------
+# A pinned release is used only when scripts/bline-engine-fetch.py check-compat says this host fits it: the CPU, the
+# OS, the kernel, glibc, a GPU with one of the pin's PCI device ids, the NEO compute runtime in NEO_DIR and the oneAPI
+# release. The oneAPI version comes from the compiler when there is one, else from the oneAPI runtime libraries on disk
+# (the newest release folder under ONEAPI_ROOT that carries the run-time libraries; see oneapi_runtime_ver below), so a
+# machine that has only the runtime - all the prebuilt path needs - is described too. USE_PREBUILT=1 with ENGINE_REASON
+# carrying why not: step 2 then installs the runtime libraries only, and step 3 downloads and verifies the release
+# instead of compiling.
+ENGINE_MANIFEST=${BLINE_ENGINE_MANIFEST:-$DATA/engine-release.json}
+USE_PREBUILT=0; ENGINE_REASON=; ONEAPI_RT=; PREBUILT_ELIGIBLE=0
+oneapi_find() { ( set +eu; . "$REPO/scripts/oneapi-env.sh" >/dev/null 2>&1; command -v icpx >/dev/null 2>&1 && icpx --version 2>/dev/null | head -1 ) 2>/dev/null || true; }
+# oneapi_runtime_ver ROOT : the newest oneAPI release (YYYY.M) under ROOT whose run-time libraries are installed.
+# Three layouts on disk, all accepted: the umbrella one (ROOT/<ver>/lib/libdnnl.so*, one level below the root), the
+# apt component one (ROOT/<component>/<ver>/lib/, oneDNN's libdnnl.so* or the SYCL runtime's libsycl.so*) and a
+# runtime-only apt install (install-deps.sh --runtime), where the two components carry DIFFERENT releases: the SYCL
+# runtime is compiler/2026.2/lib/libsycl.so* while oneDNN is dnnl/2026.1/lib/libdnnl.so*. Scanning libdnnl.so* alone
+# would then report 2026.1 and check-compat would reject a host that does run the pinned 2026.2 engine. Nothing at all
+# is reported when no libdnnl.so* is anywhere under ROOT: a host without the oneDNN runtime is not a runtime host.
+oneapi_runtime_ver() {
+  local root=$1 c v f dnnl= names=()
+  [ -d "$root" ] || return 0
+  for f in "$root"/*/lib/libdnnl.so* "$root"/*/*/lib/libdnnl.so*; do
+    if [ -e "$f" ]; then dnnl=$f; break; fi
+  done
+  [ -n "$dnnl" ] || return 0
+  mapfile -t names < <( { for c in "$root"/*/; do
+                           c=${c%/}; [ -d "$c" ] || continue
+                           for v in "$c"/*/; do
+                             v=${v%/}; [ -d "$v/lib" ] || continue
+                             for f in "$v"/lib/libdnnl.so* "$v"/lib/libsycl.so*; do
+                               [ -e "$f" ] || continue
+                               printf '%s\n' "${v##*/}"; break
+                             done
+                           done
+                         done
+                         for v in "$root"/*/; do
+                           v=${v%/}; [ -d "$v/lib" ] || continue
+                           for f in "$v"/lib/libdnnl.so*; do [ -e "$f" ] || continue; printf '%s\n' "${v##*/}"; break; done
+                         done; } | grep -E '^[0-9]{4}\.[0-9]+' | sort -u -V )
+  if [ "${#names[@]}" -gt 0 ]; then printf '%s' "${names[-1]}"; fi
+  return 0
+}
+prebuilt_verdict() {
+  local oav ccargs cc ereason
+  USE_PREBUILT=0; ENGINE_REASON=; PREBUILT_ELIGIBLE=0
+  ONEAPI_RT=$(oneapi_runtime_ver "${ONEAPI_ROOT:-/opt/intel/oneapi}")
+  if [ "$BUILD_FROM_SOURCE" = 1 ]; then
+    ENGINE_REASON="--build-from-source: the engine is compiled here from this source tree"
+  elif [ ! -f "$REPO/scripts/bline-engine-fetch.py" ]; then
+    ENGINE_REASON="no prebuilt engine is available in this checkout: compiling from source"
+  elif [ ! -f "$ENGINE_MANIFEST" ]; then
+    ENGINE_REASON="no prebuilt engine published yet (manifest missing): compiling from source"
+  else
+    oav=$(printf '%s' "${ICPX:-}" | grep -oE '20[0-9]{2}\.[0-9]+' | head -n 1 || true)
+    [ -n "$oav" ] || oav=$ONEAPI_RT
+    ccargs=(check-compat --manifest "$ENGINE_MANIFEST" --repo "$REPO" --neo-dir "$NEO_DIR")
+    [ -z "$oav" ] || ccargs+=(--oneapi-version "$oav")
+    if cc=$(python3 -I "$REPO/scripts/bline-engine-fetch.py" "${ccargs[@]}" 2>&1); then
+      USE_PREBUILT=1
+    else
+      ereason=$(printf '%s\n' "$cc" | sed -n 's/^incompatible: //p' | head -n 1)
+      [ -n "$ereason" ] || ereason=$(printf '%s\n' "$cc" | grep -v '^{' | head -n 3 | tr '\n' ' ' | cut -c1-240)
+      if printf '%s' "$ereason" | grep -qE 'PLACEHOLDER|not published|not-published'; then
+        ENGINE_REASON="no prebuilt engine published yet (${ereason}): compiling from source"
+      else
+        ENGINE_REASON="no usable prebuilt engine (${ereason:-unknown reason}): compiling from source"
+      fi
+      # A fresh host has no oneAPI at all, so the strict check above cannot know the version and says "compile". Ask
+      # the same question leniently (only an unknown or missing version becomes a warning; a mismatched CPU, OS,
+      # kernel, glibc, GPU or NEO release, and an unpublished or PLACEHOLDER pin, are still refused). When that fits,
+      # this host is eligible for the pinned engine and step 2 installs the runtime libraries only.
+      if [ $USE_PREBUILT = 0 ] && [ -z "${ICPX:-}" ] && [ -z "$ONEAPI_RT" ] \
+         && python3 -I "$REPO/scripts/bline-engine-fetch.py" check-compat --manifest "$ENGINE_MANIFEST" --repo "$REPO" \
+              --neo-dir "$NEO_DIR" --lenient-versions >/dev/null 2>&1; then
+        PREBUILT_ELIGIBLE=1
+      fi
+    fi
+  fi
+  return 0
+}
 
 # ---- 2 runtime --------------------------------------------------------------------------------------------------
 step 2 "runtime (Intel GPU driver 26.44, Level Zero loader, oneAPI 2026.2)"
@@ -1195,9 +1365,22 @@ else
   [ -e "$NEO_DIR" ] || added dir "$NEO_DIR"
   act "get the driver" env NEO_DIR="$NEO_DIR" "$SCRIPTS/b70/get-neo-26.44.sh"
 fi
+# The compiler probe and the prebuilt verdict run before anything that needs root, so a host that fits the pinned
+# release learns here that this step is runtime libraries only.
+ICPX=$(oneapi_find)
+prebuilt_verdict
+if [ $USE_PREBUILT = 1 ]; then
+  ok "the pinned prebuilt engine fits this host: this step needs the runtime libraries only, no oneAPI compiler and no build tools"
+elif [ $PREBUILT_ELIGIBLE = 1 ]; then
+  ok "this host fits the pinned prebuilt engine once its runtime libraries are installed: this step needs the runtime libraries only, no oneAPI compiler and no build tools"
+fi
 # compile tools: the engine build needs cmake and ninja; the loader build (below) also git and a C++ compiler
 missing=; for t in git cmake ninja g++; do command -v "$t" >/dev/null 2>&1 || missing="$missing $t"; done
-if [ -n "$missing" ]; then
+if [ -n "$missing" ] && [ $USE_PREBUILT = 1 ]; then
+  info "compile tools missing:$missing, and none are needed: the pinned prebuilt engine fits this host, so no compiler and no build tool is installed here (no sudo)"
+elif [ -n "$missing" ] && [ $PREBUILT_ELIGIBLE = 1 ]; then
+  info "compile tools missing:$missing, and none are needed: this host fits the pinned prebuilt engine, so this step adds the oneAPI runtime libraries only (scripts/install-deps.sh --runtime below) and installs no compiler and no build tool"
+elif [ -n "$missing" ]; then
   info "compile tools missing:$missing"
   if confirm_sudo "sudo apt-get update && sudo apt-get install -y git cmake ninja-build build-essential (compile tools for the loader and the engine)"; then
     act "install build tools" sudo sh -c 'apt-get update -q && apt-get install -y git cmake ninja-build build-essential'
@@ -1206,6 +1389,11 @@ fi
 if [ -e "$ZE_LOADER_DIR/lib/libze_loader.so.1" ]; then skip "Level Zero loader in $ZE_LOADER_DIR"
 elif sys_has_lib libze_loader.so.1 && sys_has_hdr level_zero/ze_api.h; then
   skip "Level Zero loader: the system one (libze1 + libze-dev) is installed. We measured with 1.34.0; a different version is untested."
+elif [ $USE_PREBUILT = 1 ] && sys_has_lib libze_loader.so.1; then skip "Level Zero loader: runtime library (libze_loader.so.1) is installed"
+elif [ $USE_PREBUILT = 1 ] && [ -n "$missing" ]; then
+  hard "the Level Zero loader (libze_loader.so.1) is not installed and the compile tools that would build it are missing:$missing. The pinned prebuilt engine needs that loader at run time: install the runtime package (sudo apt install libze1) or the compile tools, then run again."
+elif [ $PREBUILT_ELIGIBLE = 1 ]; then
+  info "The Level Zero loader (libze_loader.so.1) is not installed and this step does not build it: the pinned prebuilt engine needs it only at run time, and scripts/install-deps.sh --runtime below installs it with the oneAPI runtime (Ubuntu's libze1 package)."
 else
   info "The Level Zero loader (the layer the program talks to the card through) with its headers is not installed. The installer"
   info "builds Intel's v1.34.0 from source (github.com/oneapi-src/level-zero) into $ZE_LOADER_DIR (about 2 minutes, no sudo)."
@@ -1213,9 +1401,30 @@ else
   [ -e "$ZE_LOADER_DIR" ] || added dir "$ZE_LOADER_DIR"; [ -e "$ZE_LOADER_DIR.src" ] || added dir "$ZE_LOADER_DIR.src"
   act "build the loader" env ZE_LOADER_DIR="$ZE_LOADER_DIR" "$SCRIPTS/b70/build-ze-loader.sh"
 fi
-oneapi_find() { ( set +eu; . "$REPO/scripts/oneapi-env.sh" >/dev/null 2>&1; command -v icpx >/dev/null 2>&1 && icpx --version 2>/dev/null | head -1 ) 2>/dev/null || true; }
-ICPX=$(oneapi_find)
 if [ -n "$ICPX" ] && [[ $ICPX == *2026.2* ]]; then ok "oneAPI 2026.2 found ($ICPX)"
+elif [ $USE_PREBUILT = 1 ] && [ -z "$ICPX" ] && [ -n "$ONEAPI_RT" ]; then
+  ok "oneAPI runtime $ONEAPI_RT found under ${ONEAPI_ROOT:-/opt/intel/oneapi} (libdnnl.so* / libsycl.so*): the pinned prebuilt engine runs on the runtime libraries, so no oneAPI package is installed here"
+elif [ $PREBUILT_ELIGIBLE = 1 ] && [ -z "$ICPX" ] && [ -z "$ONEAPI_RT" ]; then
+  info "This host fits the pinned prebuilt engine; only the oneAPI runtime libraries are missing, so this step adds the"
+  info "runtime only: no oneAPI compiler (icpx) and no build tools (git, cmake, ninja, g++) are installed here."
+  info "The runtime-only packages, from Intel's apt repository (needs root): intel-oneapi-compiler-dpcpp-cpp-runtime-2026.2,"
+  info "intel-oneapi-dnnl-2026.1 and libze1 (the Level Zero loader runtime, libze_loader.so.1)."
+  info "scripts/install-deps.sh --runtime does more than those three packages: it adds Intel's oneAPI apt source and the"
+  info "kobuk-team intel-graphics PPA (Launchpad), and pins what it installs in /etc/apt/preferences.d/xenithium-deps.pref."
+  info "A newer GPU runtime already on this host is kept, never downgraded (only --allow-downgrade would replace it). Decline"
+  info "this step and add the three packages by hand if you would rather not have that PPA and those pins on this host."
+  if confirm_sudo "run scripts/install-deps.sh --runtime: Intel's oneAPI runtime (no compiler) + Level Zero runtime + the kobuk-team PPA and apt pins"; then
+    act "install oneAPI runtime" sudo "$REPO/scripts/install-deps.sh" --runtime
+    if [ $DRY = 0 ]; then
+      ONEAPI_RT=$(oneapi_runtime_ver "${ONEAPI_ROOT:-/opt/intel/oneapi}")
+      [ -n "$ONEAPI_RT" ] || die "oneAPI runtime still not found after install-deps.sh --runtime."
+      [ -e "$ZE_LOADER_DIR/lib/libze_loader.so.1" ] || sys_has_lib libze_loader.so.1 \
+        || die "libze_loader.so.1 still not found after install-deps.sh --runtime (Ubuntu's libze1 package provides it)."
+      ok "oneAPI runtime $ONEAPI_RT found under ${ONEAPI_ROOT:-/opt/intel/oneapi} (libdnnl.so* / libsycl.so*): the pinned prebuilt engine runs on the runtime libraries, so no oneAPI compiler is installed here"
+      prebuilt_verdict
+      [ $USE_PREBUILT = 1 ] || die "the pinned prebuilt engine still does not fit this host after install-deps.sh --runtime: $ENGINE_REASON"
+    fi
+  else die "install the oneAPI 2026.2 runtime and libze1 as described above, then run again."; fi
 else
   if [ -n "$ICPX" ]; then warn "found a different oneAPI compiler: $ICPX. B-Line needs 2026.2."; else info "oneAPI 2026.2 (Intel's compiler and oneDNN) was not found."; fi
   info "How to get it (Intel's official apt repository, needs root):"
@@ -1264,20 +1473,7 @@ LOADER_ENV=(env); [ ! -e "$ZE_LOADER_DIR/lib/libze_loader.so.1" ] || LOADER_ENV=
 # NEO compute runtime and oneAPI release (and the CPU, kernel, glibc and GPU fit). Anything else, or --build-from-source,
 # compiles. Nothing from the tarball is ever run by this script; bline-engine-fetch.py downloads (https only, capped),
 # checks the sha256 of the tarball and of every file, unpacks it safely and swaps it into place.
-ENGINE_MANIFEST=${BLINE_ENGINE_MANIFEST:-$DATA/engine-release.json}
-USE_PREBUILT=0; ENGINE_REASON=
-if [ "$BUILD_FROM_SOURCE" = 1 ]; then ENGINE_REASON="--build-from-source: the engine is compiled here from this source tree"
-elif [ ! -f "$REPO/scripts/bline-engine-fetch.py" ] || [ ! -f "$ENGINE_MANIFEST" ]; then ENGINE_REASON="no prebuilt engine is available in this checkout: compiling from source"
-else
-  oav=$(printf '%s' "${ICPX:-}" | grep -oE '20[0-9]{2}\.[0-9]+' | head -n 1 || true)
-  ccargs=(check-compat --manifest "$ENGINE_MANIFEST" --repo "$REPO" --neo-dir "$NEO_DIR")
-  [ -z "$oav" ] || ccargs+=(--oneapi-version "$oav")
-  if cc=$(python3 -I "$REPO/scripts/bline-engine-fetch.py" "${ccargs[@]}" 2>&1); then USE_PREBUILT=1
-  else
-    ereason=$(printf '%s\n' "$cc" | sed -n 's/^incompatible: //p' | head -n 1); [ -n "$ereason" ] || ereason=$(printf '%s\n' "$cc" | grep -v '^{' | head -n 3 | tr '\n' ' ' | cut -c1-240)
-    ENGINE_REASON="no usable prebuilt engine (${ereason:-unknown reason}): compiling from source"
-  fi
-fi
+prebuilt_verdict
 [ $USE_PREBUILT = 1 ] || info "engine: $ENGINE_REASON"
 if done_step build && [ -x "$BD/xenithium-server" ] && ! { [ "$BUILD_FROM_SOURCE" = 1 ] && [ -f "$BD/.bline-prebuilt.json" ]; }; then skip "already built: $BD/xenithium-server$([ -f "$BD/.bline-prebuilt.json" ] && echo " (prebuilt release)")"
 elif [ $USE_PREBUILT = 1 ]; then
@@ -1295,8 +1491,7 @@ elif [ $USE_PREBUILT = 1 ]; then
     ok "prebuilt engine installed in $BD"
   fi
 else
-  info "Compiles the server with oneAPI (about 10-20 minutes the first time) and runs the CPU-only tests."
-  info "Known: the test thinking-budget-host fails 4 checks (also on the base), launch-host can fail on a fresh tree."
+  info "Compiles the server with oneAPI (about 10-20 minutes the first time) and runs the CPU-only host tests."
   if [ $DRY = 1 ]; then plan "build"; info "(cd $REPO && NEO_DIR=$NEO_DIR ${LOADER_ENV[*]:1} $SCRIPTS/b70/build.sh --test) > $BLINE_HOME/logs/build.log"
   else
     [ -e "$BD" ] || added dir "$BD"
@@ -1398,7 +1593,12 @@ if [ "$MODEL_KIND" = qwen38 ]; then
       info "Integrity: after the download, sha256sum -c checks every file listed in $(basename "$Q38_SUMS"); the --revision pin covers the small non-LFS files."
     fi
     info "Plan: Intel's public AutoRound int4 checkpoint now; B-Line's own int4 (generic calibration only) will follow after quality checks (see docs/qwen38.md)."
-    need_hf
+    Q38_USE_NATIVE=0
+    if [ "$DOWNLOADER" = native ] && [[ $Q38_REV =~ ^[0-9a-f]{40}$ ]] && [ -n "$Q38_SUMS" ]; then
+      Q38_USE_NATIVE=1
+    else
+      need_hf
+    fi
     if [ -n "$(ls -A "$MODEL_OUT" 2>/dev/null)" ]; then
       if [ "$(classify "$MODEL_OUT")" = partial-q38 ] && is_added model "$MODEL_OUT"; then
         info "removing unfinished download at $MODEL_OUT (created by an earlier run of this installer)"
@@ -1409,7 +1609,16 @@ if [ "$MODEL_KIND" = qwen38 ]; then
     fi
     confirm "Download $Q38_REPO (about $Q38_DL_GIB GB)?" || die "download not confirmed."
     [ -e "$MODEL_OUT" ] || added model "$MODEL_OUT"; [ -e "$MODEL_OUT.part" ] || added model "$MODEL_OUT.part"
-    if [[ $Q38_REV =~ ^[0-9a-f]{40}$ ]]; then
+    if [ "$Q38_USE_NATIVE" = 1 ]; then
+      FA=(--target qwen38-model --manifest "$Q38_SUMS" --data-dir "$(fetch_data_dir)")
+      if [ ${#IMPORT_DIRS[@]} -gt 0 ]; then
+        IA=(); for d in "${IMPORT_DIRS[@]}"; do IA+=(--scan "$d"); done
+        act "look for Qwen3.8 files you already have (${IMPORT_DIRS[*]})" fetch_import "$MODEL_OUT.part" "${FA[@]}" "${IA[@]}"
+      fi
+      [ -z "${BLINE_FETCH_URL_TEMPLATE:-}" ] || FA+=(--url-template "$BLINE_FETCH_URL_TEMPLATE" --rev "$Q38_REV")
+      [ -z "$MIRROR" ] || FA+=(--mirror "$MIRROR")
+      act "download Qwen3.8-Flash-Next with bline-fetch (resumes where it stopped; every file is verified)" python3 -I "$REPO/scripts/bline-fetch.py" download --dest "$MODEL_OUT.part" "${FA[@]}" || die "$(q38_dl_fail_msg)"
+    elif [[ $Q38_REV =~ ^[0-9a-f]{40}$ ]]; then
       act "download Qwen3.8-Flash-Next (resumes where it stopped)" "${HF:-hf}" download "$Q38_REPO" --revision "$Q38_REV" --local-dir "$MODEL_OUT.part" || die "$(q38_dl_fail_msg)"
     else
       act "download Qwen3.8-Flash-Next (resumes where it stopped)" "${HF:-hf}" download "$Q38_REPO" --local-dir "$MODEL_OUT.part" || die "$(q38_dl_fail_msg)"
@@ -1446,15 +1655,30 @@ if [ "$MODEL_KIND" = qwen38 ]; then
   else
     info "The DFlash 2 drafter ($Q38_DRAFT_REPO, about $Q38_DRAFT_DL_GIB GB) is a third-party model by Inco AI (Apache-2.0)."
     info "It is downloaded directly from Hugging Face to your disk, NEVER re-hosted by B-Line. Check its licence on its Hugging Face page (or pass --no-drafter)."
-    need_hf
-    confirm "Download the DFlash 2 drafter (~$Q38_DRAFT_DL_GIB GB) from huggingface.co/$Q38_DRAFT_REPO?" || die "download not confirmed."
-    [ -e "$Q38_DRAFT_OUT" ] || added model "$Q38_DRAFT_OUT"
     Q38_DRAFT_SUMS=$(q38_sums "$Q38_DRAFT_MANIFEST" "$Q38_DRAFT_MANIFEST_OLD") || Q38_DRAFT_SUMS=
     if [[ $Q38_DRAFT_REV =~ ^[0-9a-f]{40}$ ]]; then
       [ -n "$Q38_DRAFT_SUMS" ] || die "no checksum list for $Q38_DRAFT_REPO at revision $Q38_DRAFT_REV: looked for $DATA/$Q38_DRAFT_MANIFEST and $DATA/$Q38_DRAFT_MANIFEST_OLD. Restore scripts/data/ and run again."
       info "Integrity: after the download, sha256sum -c checks every file listed in $(basename "$Q38_DRAFT_SUMS"); the --revision pin covers the small non-LFS files."
     fi
-    if [[ $Q38_DRAFT_REV =~ ^[0-9a-f]{40}$ ]]; then
+    Q38_DRAFT_NATIVE=0
+    if [ "$DOWNLOADER" = native ] && [[ $Q38_DRAFT_REV =~ ^[0-9a-f]{40}$ ]] && [ -n "$Q38_DRAFT_SUMS" ]; then
+      Q38_DRAFT_NATIVE=1
+    else
+      need_hf
+    fi
+    confirm "Download the DFlash 2 drafter (~$Q38_DRAFT_DL_GIB GB) from huggingface.co/$Q38_DRAFT_REPO?" || die "download not confirmed."
+    [ -e "$Q38_DRAFT_OUT" ] || added model "$Q38_DRAFT_OUT"
+    if [ "$Q38_DRAFT_NATIVE" = 1 ]; then
+      FA=(--target qwen38-drafter --manifest "$Q38_DRAFT_SUMS" --data-dir "$(fetch_data_dir)")
+      if [ ${#IMPORT_DIRS[@]} -gt 0 ] && [ -f "${Q38_DRAFT_SUMS}.sizes" ]; then
+        IA=(); for d in "${IMPORT_DIRS[@]}"; do IA+=(--scan "$d"); done
+        act "look for Qwen3.8 drafter files you already have (${IMPORT_DIRS[*]})" fetch_import "$Q38_DRAFT_OUT" "${FA[@]}" "${IA[@]}"
+      fi
+      _q38d_tpl=${BLINE_FETCH_DRAFTER_URL_TEMPLATE:-${BLINE_FETCH_URL_TEMPLATE:-}}
+      [ -z "$_q38d_tpl" ] || FA+=(--url-template "$_q38d_tpl" --rev "$Q38_DRAFT_REV")
+      [ -z "$MIRROR" ] || FA+=(--mirror "$MIRROR")
+      act "download the DFlash 2 drafter with bline-fetch" python3 -I "$REPO/scripts/bline-fetch.py" download --dest "$Q38_DRAFT_OUT" "${FA[@]}"
+    elif [[ $Q38_DRAFT_REV =~ ^[0-9a-f]{40}$ ]]; then
       act "download the DFlash 2 drafter" "${HF:-hf}" download "$Q38_DRAFT_REPO" --revision "$Q38_DRAFT_REV" --local-dir "$Q38_DRAFT_OUT"
     else
       warn "$Q38_DRAFT_REPO has no pinned commit revision in this pre-release checkout yet (Q38_DRAFT_REV=$Q38_DRAFT_REV)."
@@ -1516,7 +1740,9 @@ PY
     if [ "$BITS" = 8 ]; then info "It is Qwen4-35B-A3B quantized with BITS=8 scripts/b70/bake.sh (round-to-nearest, no calibration data); every file is checked against"
     else info "It is Qwen4-35B-A3B int4 with GPU-calibrated experts (AutoRound, public data only; not rebuilt by --from-source, which bakes round-to-nearest); every file is checked against"; fi
     info "scripts/data/$BAKED_MANIFEST before it is used. To build the same files yourself: --from-source$([ "$BITS" = 8 ] && echo " --bits 8")."
-    need_hf
+    if [ "$DOWNLOADER" != native ] && [ ${#IMPORT_DIRS[@]} -eq 0 ]; then
+      need_hf
+    fi
     # something of yours at MODEL_OUT: never written into (an unfinished bake of ours is the one exception, removed after the yes)
     stale=0
     if [ -n "$(ls -A "$MODEL_OUT" 2>/dev/null)" ]; then
@@ -1530,9 +1756,7 @@ PY
     fi
     [ -e "$MODEL_OUT" ] || added model "$MODEL_OUT"; [ -e "$MODEL_OUT.part" ] || added model "$MODEL_OUT.part"
     if [ "$DOWNLOADER" = native ] || [ ${#IMPORT_DIRS[@]} -gt 0 ]; then
-      # scripts/bline-fetch.py: reuse what --import-dir holds (size pre-filter, then sha256), fetch the rest with resume,
-      # mirror fallback and a sha256 check per file. The folder is verified again below like any other download.
-      FT=${BAKED_MANIFEST%.sha256}; FA=(--target "$FT" --data-dir "$DATA")
+      FT=${BAKED_MANIFEST%.sha256}; FA=(--target "$FT" --manifest "$DATA/$BAKED_MANIFEST" --data-dir "$(fetch_data_dir)")
       if [ ${#IMPORT_DIRS[@]} -gt 0 ]; then
         IA=(); for d in "${IMPORT_DIRS[@]}"; do IA+=(--scan "$d"); done
         act "look for model files you already have (${IMPORT_DIRS[*]})" fetch_import "$MODEL_OUT.part" "${FA[@]}" "${IA[@]}"
@@ -1541,7 +1765,7 @@ PY
       [ -z "$MIRROR" ] || FA+=(--mirror "$MIRROR")
       act "download the pre-baked model with bline-fetch (resumes where it stopped; every file's sha256 is checked)" python3 -I "$REPO/scripts/bline-fetch.py" download --dest "$MODEL_OUT.part" "${FA[@]}"
     else
-    act "download the pre-baked model (resumes where it stopped)" hf_dl "${HF:-hf}" "$BAKED_REPO" "$BAKED_REV" "$MODEL_OUT.part" "$BAKED_DL_GIB"
+      act "download the pre-baked model (resumes where it stopped)" hf_dl "${HF:-hf}" "$BAKED_REPO" "$BAKED_REV" "$MODEL_OUT.part" "$BAKED_DL_GIB"
     fi
     if [ $DRY = 1 ]; then plan "check the folder has only the listed files (no links), the format, the sha256 of every file, then rename $MODEL_OUT.part to $MODEL_OUT"
     else
@@ -1574,12 +1798,24 @@ PY
   else
     info "The DFlash2 drafter ($DRAFT_REPO, revision ${DRAFT_REV:0:12}, 0.8 GB) belongs to RadixArk. Its page lists Apache-2.0 (checked 8 Dec 2026);"
     info "it is downloaded from their page to your disk, not re-hosted by us. Read docs/drafting.md; keep its licence with any copy you share."
-    [ -n "$(hf_tool)" ] || [ ! -x "$HOME/.local/bin/hf" ] || export PATH="$HOME/.local/bin:$PATH"
-    HF=$(hf_tool)
-    [ -n "$HF" ] || [ $DRY = 1 ] || die "hf is missing: pipx install huggingface_hub (sudo apt install pipx first if needed), then run again."
-    confirm "Download the drafter (0.8 GB) from huggingface.co/$DRAFT_REPO?" || die "download not confirmed."
-    [ -e "$SRC_DIR/Qwen4-35B-A3B-Dflash2" ] || added model "$SRC_DIR/Qwen4-35B-A3B-Dflash2"
-    act "download the drafter" hf_dl "${HF:-hf}" "$DRAFT_REPO" "$DRAFT_REV" "$SRC_DIR/Qwen4-35B-A3B-Dflash2" 0.8
+    if [ "$DOWNLOADER" = native ] && [ -f "$DATA/qwen4-35b-a3b-dflash2.sha256" ]; then
+      confirm "Download the drafter (0.8 GB) from huggingface.co/$DRAFT_REPO?" || die "download not confirmed."
+      [ -e "$SRC_DIR/Qwen4-35B-A3B-Dflash2" ] || added model "$SRC_DIR/Qwen4-35B-A3B-Dflash2"
+      FA=(--target qwen4-35b-a3b-dflash2 --manifest "$DATA/qwen4-35b-a3b-dflash2.sha256" --data-dir "$(fetch_data_dir)")
+      if [ ${#IMPORT_DIRS[@]} -gt 0 ] && [ -f "$DATA/qwen4-35b-a3b-dflash2.sha256.sizes" ]; then
+        IA=(); for d in "${IMPORT_DIRS[@]}"; do IA+=(--scan "$d"); done
+        act "look for drafter files you already have (${IMPORT_DIRS[*]})" fetch_import "$SRC_DIR/Qwen4-35B-A3B-Dflash2" "${FA[@]}" "${IA[@]}"
+      fi
+      _q4d_tpl=${BLINE_FETCH_DRAFTER_URL_TEMPLATE:-${BLINE_FETCH_URL_TEMPLATE:-}}
+      [ -z "$_q4d_tpl" ] || FA+=(--url-template "$_q4d_tpl" --rev "$DRAFT_REV")
+      [ -z "$MIRROR" ] || FA+=(--mirror "$MIRROR")
+      act "download the drafter with bline-fetch" python3 -I "$REPO/scripts/bline-fetch.py" download --dest "$SRC_DIR/Qwen4-35B-A3B-Dflash2" "${FA[@]}"
+    else
+      need_hf
+      confirm "Download the drafter (0.8 GB) from huggingface.co/$DRAFT_REPO?" || die "download not confirmed."
+      [ -e "$SRC_DIR/Qwen4-35B-A3B-Dflash2" ] || added model "$SRC_DIR/Qwen4-35B-A3B-Dflash2"
+      act "download the drafter" hf_dl "${HF:-hf}" "$DRAFT_REPO" "$DRAFT_REV" "$SRC_DIR/Qwen4-35B-A3B-Dflash2" 0.8
+    fi
     verify_sums "$SRC_DIR/Qwen4-35B-A3B-Dflash2" "$DATA/qwen4-35b-a3b-dflash2.sha256" "the drafter" || die "the drafter does not match its sha256: delete $SRC_DIR/Qwen4-35B-A3B-Dflash2/model.safetensors and run again."
     mark_verified "$SRC_DIR/Qwen4-35B-A3B-Dflash2"
     DRAFTER_DIR=$SRC_DIR/Qwen4-35B-A3B-Dflash2
@@ -1662,14 +1898,17 @@ elif info "  ${#LOW[@]} of ${#CLK[@]} clock folder(s) of the cards in use run be
   fi
 else info "  not applied (you can do it later by hand: docs/qwen38.md or docs/b70-cookbook.md step 6b)."; fi
 
+reach() { case $1 in 0.0.0.0|localhost|"") echo 127.0.0.1 ;; *) echo "$1" ;; esac; }
+FRONT=$(reach "$HOST")
 if [ $NOSERVE = 1 ]; then
   say ""
   say "${B}Stopped before serving (--no-serve)$([ $DRY = 1 ] && echo ', dry run'):${Z} steps 1-5 are done$([ $DRY = 1 ] && echo ' (in a real run)'); nothing was started."
   say "  next       the same command without --no-serve: finished steps are skipped, it starts the copies (step 6) and"
   say "             the router and smoke test (step 7). The cards and ports must be free then."
   say "  layout     $NCOP cop$([ "$NCOP" = 1 ] && echo y || echo ies) on card(s) $(IFS=,; echo "${CARD_ADDR[*]:0:$USE_CARDS}"), port(s) $port_list"
-  if [ "$UI_ON" = 1 ]; then say "  web ui     http://127.0.0.1:$UI_PORT/ui when it runs (scripts/bline-ui.py; --no-ui skips it)"
-  elif [ "$NCOP" != 1 ] && [ $NO_UI = 0 ]; then say "  web ui     http://127.0.0.1:$ROUTER_PORT/ui when it runs (the router serves it; --no-ui skips it)"
+  if [ "$UI_FRONT" = 1 ]; then say "  web ui     http://$FRONT:$UI_PORT/ui when it runs (single-port with /v1; / redirects to /ui; --no-ui skips it)"
+  elif [ "$UI_ON" = 1 ]; then say "  web ui     http://127.0.0.1:$UI_PORT/ui when it runs (scripts/bline-ui.py; --no-ui skips it)"
+  elif [ "$NCOP" != 1 ] && [ $NO_UI = 0 ]; then say "  web ui     http://$FRONT:$ROUTER_PORT/ui when it runs (the router serves it; --no-ui skips it)"
   fi
   exit 0
 fi
@@ -1698,11 +1937,9 @@ fi
 [ "$SPILL" = 0 ] && SPILL=off
 if [ "$SPILL" = off ]; then info "KV spill: off (BLINE_SPILL_GIB=off, or less than 4 GiB per copy free at $BLINE_HOME)"
 else info "KV spill: at most $SPILL GiB per copy under $BLINE_HOME/spill (BLINE_SPILL_GIB=N or off changes it)"; fi
-# the copies listen on 127.0.0.1 behind a router; a single copy listens on your --host itself (0.0.0.0 included: before
-# rc8 a single copy was given the health-check address, so --host 0.0.0.0 left it on 127.0.0.1). Health checks go to
-# reach(): 0.0.0.0 and localhost are checked at 127.0.0.1.
-reach() { case $1 in 0.0.0.0|localhost|"") echo 127.0.0.1 ;; *) echo "$1" ;; esac; }
-FRONT=$(reach "$HOST"); if [ -n "$ROUTER_PORT" ]; then COPYH=127.0.0.1; else COPYH=$HOST; fi
+# Behind a router or single-port UI front door the copies listen on 127.0.0.1; a bare single copy listens on --host itself.
+FRONT=$(reach "$HOST")
+if [ -n "$ROUTER_PORT" ] || [ "$UI_FRONT" = 1 ]; then COPYH=127.0.0.1; else COPYH=$HOST; fi
 # Level Zero numbers (what CARD / CARDS and ZE_AFFINITY_MASK mean) for the PCI cards of the layout. They differ from the
 # PCI positions when another Intel GPU (for example the CPU's) is seen by Level Zero too.
 probe_run() {  # probe_run [MASK] : xenithium-probe devices, on the cards of MASK only (Level Zero numbers) or on all
@@ -1843,7 +2080,11 @@ if [ $DRY = 1 ]; then
   if [ $SHARE = 1 ]; then info "(--share-host: every copy gets XEN_OTHER_SERVER_OK=1 and is not started while another program has its cards open)"
   elif [ "$NCOP" != 1 ]; then info "(each copy gets XEN_OTHER_SERVER_OK=1: the copies run side by side on different cards)"; fi
   [ -z "$ROUTER_PORT" ] || info "router: python3 -I scripts/bline-router.py --listen $HOST:$ROUTER_PORT --key-file KEY$([ "$MODEL_KIND" = qwen38 ] && echo " --max-inflight $SLOTS") $(for p in "${LAY_PORT[@]}"; do printf -- '--backend http://127.0.0.1:%s ' "$p"; done)"
-  [ -z "$UI_PORT" ] || info "web ui: python3 -I scripts/bline-ui.py --listen 127.0.0.1:$UI_PORT --backend http://$(reach "$COPYH"):$PORT --key-file KEY --api-base http://$(reach "$HOST"):$PORT/v1"
+  if [ "$UI_FRONT" = 1 ]; then
+    info "web ui: python3 -I scripts/bline-ui.py --listen $HOST:$UI_PORT --backend http://127.0.0.1:${LAY_PORT[0]} --key-file KEY --api-base http://$(reach "$HOST"):$UI_PORT/v1$([ "$MODEL_KIND" = qwen38 ] && echo " --max-inflight $SLOTS")"
+  elif [ -n "$UI_PORT" ]; then
+    info "web ui: python3 -I scripts/bline-ui.py --listen 127.0.0.1:$UI_PORT --backend http://$(reach "$COPYH"):${LAY_PORT[0]} --key-file KEY --api-base http://$(reach "$HOST"):$PORT/v1"
+  fi
 else
   # the serve scripts rewrite models/<id>.env at every start: keep your own copy of it once
   if [ -e "$envfile" ] && ! is_added file "$envfile" && ! is_added envbak "$envfile"; then
@@ -1893,13 +2134,23 @@ mark_done serve
 
 # ---- 7 router + smoke test ----------------------------------------------------------------------------------------
 step 7 "router and smoke test"
-BASE=http://$FRONT:${ROUTER_PORT:-${LAY_PORT[0]}}
-if [ -z "$ROUTER_PORT" ]; then skip "one copy: no router needed"
-elif [ $DRY = 1 ]; then plan "router on port $ROUTER_PORT: one key, least-busy copy, same conversation to the same copy, dead copy skipped"
+BASE=http://$FRONT:${ROUTER_PORT:-$PORT}
+if [ -n "$ROUTER_PORT" ]; then
+  if [ $DRY = 1 ]; then plan "router on port $ROUTER_PORT: one key, least-busy copy, same conversation to the same copy, dead copy skipped"
+  else
+    for _ in $(seq 1 30); do curl -fsS -m 3 -o /dev/null "$BASE/health" 2>/dev/null && break; sleep 1; done
+    curl -fsS -m 3 -o /dev/null "$BASE/health" 2>/dev/null || { tail -n 15 "$BLINE_HOME/logs/router.log" >&2 || true; die "the router does not answer on port $ROUTER_PORT (log: $BLINE_HOME/logs/router.log)."; }
+    ok "router is up (port $ROUTER_PORT)"
+  fi
+elif [ "$UI_FRONT" = 1 ]; then
+  if [ $DRY = 1 ]; then plan "single-port web UI + API proxy on port $UI_PORT (/v1 and /ui on one port, / redirects to /ui)"
+  else
+    for _ in $(seq 1 30); do curl -fsS -m 3 -o /dev/null "$BASE/health" 2>/dev/null && break; sleep 1; done
+    curl -fsS -m 3 -o /dev/null "$BASE/health" 2>/dev/null || { tail -n 15 "$BLINE_HOME/logs/ui.log" >&2 || true; die "the web UI proxy does not answer on port $UI_PORT (log: $BLINE_HOME/logs/ui.log)."; }
+    ok "web UI + API proxy is up (port $UI_PORT; single-port)"
+  fi
 else
-  for _ in $(seq 1 30); do curl -fsS -m 3 -o /dev/null "$BASE/health" 2>/dev/null && break; sleep 1; done
-  curl -fsS -m 3 -o /dev/null "$BASE/health" 2>/dev/null || { tail -n 15 "$BLINE_HOME/logs/router.log" >&2 || true; die "the router does not answer on port $ROUTER_PORT (log: $BLINE_HOME/logs/router.log)."; }
-  ok "router is up (port $ROUTER_PORT)"
+  skip "one copy: no router needed"
 fi
 if [ $DRY = 1 ]; then plan "ask one question: POST $BASE/v1/chat/completions with the key from $KEYFILE (read from a file, not printed)"
 # A smoke-test failure here stops the install with a plain message (the servers stay as serve left
@@ -1936,8 +2187,9 @@ say ""
 say "${B}$([ $DRY = 1 ] && echo "Dry run finished: nothing was changed. This is what the real run would end with." || echo Done.)${Z}"
 say "  URL        $BASE/v1   (model name: $SERVED_NAME; OpenAI API)"
 say "  API key    in the file $KEYFILE   (send it as: Authorization: Bearer <the file's content>)"
-if [ "$UI_ON" = 1 ]; then say "  Web UI  http://127.0.0.1:$UI_PORT/ui (enter the key from $KEYFILE once; kept in this tab only)"
-elif [ "$NCOP" != 1 ] && [ $NO_UI = 0 ]; then say "  Web UI  http://127.0.0.1:$ROUTER_PORT/ui (enter the key from $KEYFILE once; kept in this tab only)"
+if [ "$UI_FRONT" = 1 ]; then say "  Web UI  http://$FRONT:$UI_PORT/ui (or http://$FRONT:$UI_PORT/ ; enter the key from $KEYFILE once; kept in this tab only)"
+elif [ "$UI_ON" = 1 ]; then say "  Web UI  http://127.0.0.1:$UI_PORT/ui (or http://127.0.0.1:$UI_PORT/ ; enter the key from $KEYFILE once; kept in this tab only)"
+elif [ "$NCOP" != 1 ] && [ $NO_UI = 0 ]; then say "  Web UI  http://$FRONT:$ROUTER_PORT/ui (or http://$FRONT:$ROUTER_PORT/ ; enter the key from $KEYFILE once; kept in this tab only)"
 fi
 say "  stop       $CTL stop"
 say "  start      $CTL start"

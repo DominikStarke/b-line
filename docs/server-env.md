@@ -24,6 +24,7 @@ the script are appended to the server's command line, so a flag passed by hand w
   container except this project's; with other containers running, start with `scripts/start-server.sh` instead.
 - `XEN_UNCOMPRESSED` other than `peer`, `all`, `none` or empty is refused before launch. `all` on a Linux kernel older than 7.2 ends in `UR_RESULT_ERROR_DEVICE_LOST` (bodogfoo, issue #15): `start-server.sh` and the engine warn and use `peer` instead; `XEN_UNCOMPRESSED_ALL_OLD_KERNEL=1` keeps `all`.
 - `XEN_P2P_MODE` other than `peer`, `host`, `topo` or empty, `XEN_SPIN_BACKOFF` other than an integer `0..1000000` or empty, `XEN_PF_DFLASH_CTX` other than `0..3` or empty, `XEN_PF_LANES_MAX` other than `0..4` or empty, `XEN_PF_COALESCE_MS` other than an integer `0..2000` or empty, `XEN_PF_COALESCE_MIN` other than an integer `2..16` or empty, `XEN_PLE_RESIDENT` other than `0`, `off`, `1`, `on` or empty, and `XEN_P2P_TOPO_RC` / `XEN_HOST_SMALL_MAIL` / `XEN_HOST_PLE_OVERLAP` / `XEN_HOST_FLAG_WAIT` / `XEN_HOST_BATCH_COPY` / `XEN_VERIFY_FETCH` / `XEN_STEP_TIMERS` / `XEN_PLE_MLOCK` / `XEN_QWEN38_PF_FUSED_OWNER` other than `0`, `1` or empty, are refused before launch.
+- Two opt-in environment switches for rows by the drafts' confidence (`XEN_CONF_ROWS` / `--conf-rows`), read by the server itself, not by `start-server.sh` (export them before the script; B-Line, off unless set to `1`; answers are the same either way, only how many guesses each stream checks per step moves): `XEN_CONF_LOGIT_BINS=1` learns how often a guess is right per bin of its logit (16 bins) instead of its probability (10 bins), so the many guesses above 0.9 are told apart (replay on the Qwen4 rows: calibration error 0.026 -> 0.008); `XEN_CONF_ROWS_WIDE=1` with `--step-rows 32` (the two-card launchers) and DFlash: 9-16 streams draft 3 each and the step's 32 rows go to the guesses the drafter is surest of (about half the streams 3 or 4 rows, the rest 1 or 2), instead of 1 guess each; costs one more drafter pass per step (`XEN_CONF_EXTRA_MS`, the pick's estimate of it, default `0.5`); the warm-up records 90 more layouts of step graphs, after the default ones. Replay estimate +4 to +10 % tokens per second at 9-16 streams; not yet measured on cards.
 - `MODELS_DIR=<folder>` is what `scripts/download-model.sh` downloads into: it wins over an exported
   `XEN_MODELS_DIR` and over the `~/models` default. The helper reads no settings file, so a folder set in
   `server.env` alone does not move a download (docs/models.md, "The models folder").
@@ -127,8 +128,10 @@ gets what differs from the model's file and the defaults; keys it already lists 
 | `XEN_PORT` | `8000` | `--port` | Port of the OpenAI-compatible API: `http://HOST:PORT/v1`. |
 | `XEN_SERVED_NAME` | `xenithium` | `--served-model-name` | The model name clients send and see: `/v1/models` and the "model" field of a request.<br><br>`empty`  the checkpoint's folder name<br><br>Note: a request that names another model gets HTTP 404. Tip: when sharing one OpenAI-compatible gateway across several servers or models, set `XEN_SERVED_NAME` (in the env, `server.env`, or `~/.local/share/bline/copies.env`) to the exact model ID the gateway routes; pass `--model-alias a,b` to accept extra aliases. |
 | `XEN_CHAT_TEMPLATE` | `auto` | `--chat-template` | How chat messages are turned into the prompt.<br><br>`auto`  the checkpoint's own template; the built-in renderer if it has none<br>`builtin`  the engine's renderer<br>`jinja`  the checkpoint's template, or refuse to start without one<br>`a path`  that `.jinja` file<br><br>Note: the shipped models give the same prompts either way. |
-| `XEN_SLOTS` | `4` | `--slots` | How many requests are decoded at the same time. More requests wait in the queue.<br><br>Gives: + tokens per second in all when several requests run at once.<br>Takes: - speed of each single stream (the streams share every step).<br>KV context: on qwen35 / llama / flint every slot keeps its own state in VRAM, so more slots leave a smaller pool. On qwen38 the pool grows with the slots, up to 4 contexts.<br><br>Limits: qwen38 and qwen35 up to 16, llama and flint up to 8. qwen38 on four cards takes up to 64; each slot above 16 takes about 0.05 GiB of VRAM per card. |
+| `XEN_SLOTS` | `4` | `--slots` | How many requests are decoded at the same time. More requests wait in the queue.<br><br>Gives: + tokens per second in all when several requests run at once.<br>Takes: - speed of each single stream (the streams share every step).<br>KV context: on qwen35 / llama / flint every slot keeps its own state in VRAM, so more slots leave a smaller pool. On qwen38 the pool grows with the slots, up to 4 contexts.<br><br>Limits: qwen38 and qwen35 up to 16, llama and flint up to 8. qwen38 on four cards takes up to 64; each slot above 16 takes about 0.05 GiB of VRAM per card. Opt-in, qwen38 on one or two cards: 17 to 32 with `XEN_SLOTS_WIDE=1` and `XEN_STEP_ROWS=32` (more in all, slower for each user, about 0.1 GiB per extra slot on one card and 0.05 on two): [below](#opt-in-17-to-32-slots-on-one-or-two-cards-xen_slots_wide). |
+| `XEN_SLOTS_WIDE` | empty | (environment) | More total throughput above 16 users; each user is slower. qwen38 on one or two cards, opt-in, off by default: allows `XEN_SLOTS` 17 to 32 (the limit stays 16 without it; four cards take 64 either way). Needs `XEN_STEP_ROWS=32`. `1` on, `0`, empty or unset off; any other value is refused, and only when `XEN_SLOTS` is above 16 on one or two cards (otherwise the variable is not read). More speed in all with many users, slower for each user above 16 streams: [Opt-in: 17 to 32 slots](#opt-in-17-to-32-slots-on-one-or-two-cards-xen_slots_wide). |
 | `XEN_CONTEXT` | `262144` | `--context` | The longest conversation ONE request may reach, prompt plus answer. It is the API's `max_model_len`.<br><br>A limit, not a reservation: all slots share the KV pool, and a request takes KV only as it grows.<br><br>Past the trained length (262,144 on qwen35 / qwen38, 524,288 on Nanbeige) the engine turns on YaRN by itself, with the smallest factor that reaches the limit: 524,288 on a 262,144 model = factor 2.00.<br>&bull; qwen35, qwen38 and Nanbeige: each request gets its own factor (`XEN_YARN_TIERS`), so short requests keep the trained numerics.<br>&bull; flint needs no YaRN.<br><br>Limits: up to 1,048,576 tokens. The load refuses a limit whose KV for one request does not fit the cards, and names the largest that does. |
+| `XEN_MAX_OUTPUT_TOKENS` | `0` | `--max-output-tokens` | Per-request cap on generated tokens, including reasoning. `0` disables the cap. Applies to Chat Completions, Responses and Completions. Requests that explicitly exceed it get HTTP 400. Omitted limits use the endpoint default bounded by the cap. The context limit still applies. Chat Completions that reach the cap report `finish_reason: "length"`, including when a tool call is cut short. When enabled, `GET /v1/models` and `GET /v1/models/{id}` report `max_output_tokens`. For example, set `XEN_MAX_OUTPUT_TOKENS=65536`. |
 | `XEN_KV_POOL_TOKENS` | `auto` | `--kv-pool-tokens` | The size of the KV pool: one block of KV memory shared by all slots, so a long conversation can use the room the others leave free.<br><br>`auto`  sized for the model (below)<br>`a number`  that many tokens, at least one max context<br><br>What auto gives:<br>&bull; qwen35 / llama / flint: all the VRAM left after loading, at most slots x max context<br>&bull; qwen38, every expert in VRAM (TP4): all the VRAM left after loading, at most slots x max context<br>&bull; qwen38, some experts cold (TP1 / TP2): the experts get the VRAM; the pool is min(slots, 4) contexts of at most the trained length, at least one max context<br><br>Gives (a larger number): + room for long conversations running side by side.<br>Takes (a larger number): - VRAM. On qwen38 TP1 / TP2 it comes out of the hot experts, so decode and prompt reading slow down.<br>Note: when the pool runs out, the newest stream pauses and recomputes later. Nothing is lost. |
 | `XEN_KV_LEND` | `on` | `--kv-lend` | Puts the KV pool's unused pages to work. They are given back when a conversation grows into them, and refilled while the server is idle.<br><br>`on`  lend the free pages<br>`off`  the pool's free VRAM stays empty<br><br>&bull; qwen38: the pages hold extra experts in VRAM.<br>&bull; Dense 27B: the pages hold the prefill's oneDNN weight layouts, so a prompt does not rebuild them per call.<br><br>Gives: + prompt reading speed; on qwen38 also + decode speed (more hot experts).<br>Takes: - nothing from the KV pool: a conversation that needs the pages gets them back first. The gain shrinks as the pool fills.<br>Output: identical. |
 | `XEN_KV_LEND_KEEP` | `32768` | `--kv-lend-keep` | With KV lending: tokens of KV kept free below the lent pages. Each time a conversation grows past it, more of what the pages hold is given back. |
@@ -307,6 +310,26 @@ by cores x clock: 20 x 2,400 / (32 x 2,800) = 0.54, 16 x 2,600 / (32 x 2,800) = 
 rehearse a 12 or 16 GB card (11.8, 15.8; stricter 11.2, 15.0). A budget, not a fence: allocations past it still succeed, so
 check the card's real use too. Details, the presets and the test list: [SMALLCARD.md](SMALLCARD.md).
 
+## Windows 11 + WSL2 (WSL2 mode)
+
+Under WSL2 the card is reached through `/dev/dxg` with no `xe` driver; sysman reads no free VRAM there, a KV pool past
+the card's memory spills into Windows' shared memory instead of failing, and an idle card's memory can be paged out and
+come back wrong (a Reddit r/IntelArc user's WSL2 report; the whole story and the setup: [wsl.md](wsl.md)). WSL2 mode is
+on by itself when `/dev/dxg` exists and the kernel is Microsoft's or no `xe` driver is loaded; outside it nothing below
+applies.
+
+| variable | meaning |
+| --- | --- |
+| `XEN_WSL` | `auto` (the default, also when empty) detects; `on` / `1` forces WSL2 mode on; `off` / `0` forces it off. Another value is refused by `start-server.sh` (exit 1) and by the server (`--wsl auto|on|off`, which wins over the variable; exit 2). `start-server.sh` passes `--wsl on` / `--wsl off` when it decided, so a dry run shows it. |
+| `XEN_WSL_VRAM_MARGIN_GIB` | WSL2 mode: the free VRAM every budget reads (the hot-expert count, an auto KV pool) is Level Zero's total for the card (at most the card table's figure), less the device memory the server has allocated so far, less this margin in GiB (`0..16`; default `1.0`; another value = the default).<br><br>Gives (lower): + more hot experts (about 660 per GiB for Qwen4-35B-A3B 4-bit).<br>Takes (lower): - less room for what the count does not see (the SYCL runtime's buffers, a desktop on the same card): past the card the result is `DEVICE_LOST`, not an error at load.<br>Output: the same. |
+| `XEN_WSL_CONTEXT_CAP` | `start-server.sh`, WSL2 mode: a context or KV pool that you did not set yourself (in the environment or the settings file; a preset's or the default's) is capped at this many tokens (default `131072`; at least `4096`; `off` or `0` = no cap). `XEN_KV_POOL_TOKENS=auto` counts as not set.<br><br>Gives: + the KV pool stays in the card's memory (the report's 1M-token pool ran at 20-44 tok/s instead of 270+ in shared memory).<br>Takes: - a shorter longest conversation. |
+| `XEN_WSL_KEEPALIVE_S` | The server, after this many seconds with no request running, waiting or being read, sends itself a greedy 1-token request of a fixed prompt and checks that its answer matches the first one (a mismatch: a loud WARNING and `xenithium:idle_keepalive_mismatches_total`). `--wsl-keepalive-s` wins. Default `30` in WSL2 mode, off elsewhere; `0` = off; `1..3600`; another value is refused (exit 2).<br><br>Gives: + the card's memory is not paged out while idle (the report: replies of `!!!!!` after ~4 minutes idle until a restart; a 1-token request every 45 s prevented it).<br>Takes: - one forward pass of a 6-token prompt per interval while idle; it shows in the request and token counters. |
+
+Every server (not only in WSL2 mode) also counts replies of one punctuation token 32 or more times in a row
+(`xenithium:garbage_replies_total`, with a WARNING line): what memory that came back wrong produces. A test switch,
+`XEN_WSL_ESTIMATE=1` with WSL2 mode on, makes the engine use the estimate even where sysman reads the card (to compare
+the two on a native Linux card; [wsl.md](wsl.md#testing-on-linux)).
+
 ## Switches the server reads itself
 
 The settings in this section and the next two are read from the environment by the server itself (not by
@@ -320,9 +343,12 @@ the server also falls back to `XEN_DRAFTER_CUT`, `XEN_SAMPLE_THREADS`, `XEN_KV_S
 | --- | --- |
 | `XEN_W8_ONE_CARD` | qwen38 with an 8-bit-experts bake (`BITS=8`, [qwen4-quant.md](qwen4-quant.md)) on one card. The server refuses it unless this is set: the int8 experts alone take 30.1 GiB of a 31.3 GiB card. `scripts/b70/serve-1card.sh` sets it for an 8-bit model.<br><br>`empty`  refused at start (the default): serve it on two cards<br>`1`  serve it on one card: most experts stay in host RAM and are read over PCIe every step<br><br>Takes: - speed: measured on one B70, 142 tok/s for 1 user and 183 tok/s together for 4 users (two cards: 364 for 1 user); 16 users not measured.<br>Output: the same. |
 | `XEN_REPETITION_DETECTION` | The n-gram repetition stop of chat requests that send no `repetition_detection` of their own (production vLLM's `B70_DEFAULT_REPETITION_DETECTION` for Qwen3.8): `max=1,min=1,count=128` ends a choice with `finish_reason` `repetition` once its output (reasoning included) ends in one token repeated 128 times; in general a pattern of `min`..`max` tokens repeated `count` times. Empty or `off` = off. The flag `--repetition-detection SPEC` wins over it; a request's own `repetition_detection` (`{max_pattern_size, min_pattern_size, min_count}`, or `null` = off) wins over both. The same environment fallback already covers `XEN_THINKING_BUDGET_TABLE`, `XEN_KV_SPILL_DIR`, `XEN_KV_SPILL_GIB` and `XEN_PREFILL_BURST_MIN`, so a per-model settings file can carry production's values for them. |
+| `XEN_DEFAULT_THINKING` | What a chat request that does not ask gets (`--default-thinking`; the flag wins). <br>&nbsp;&nbsp;`empty` / `on`&nbsp;&nbsp;the template's own default: Qwen4 thinks at `high` (the default) <br>&nbsp;&nbsp;`off`&nbsp;&nbsp;a request that sends neither `enable_thinking` nor a reasoning effort: as if it sent `enable_thinking: false`, the answer comes straight away <br>&nbsp;&nbsp;`low` / `high` / `xhigh`&nbsp;&nbsp;a request that sends no reasoning effort thinks at that effort; `XEN_THINKING_BUDGET_TABLE` keys on it, and `XEN_EFFORT_RAISE=1` still renders `high` as `xhigh` <br>A request's own `enable_thinking`, `chat_template_kwargs.enable_thinking`, `reasoning_effort` or `reasoning.effort` wins. Refused at start on any other value. |
 | `XEN_DRAFTER_FEAT_TAP` | q38-tap: qwen38 with a DFlash drafter, what a drafter feature holds when `--drafter-feat-tap` is not given (the flag wins). `1`: the attention input of the layer after the target layer (its hyper-connection mixer's learned mix of the 4 streams; what the RadixArk Qwen4 DFlash 2 drafter was trained on). Unset or `0`: the mean of the 4 streams, the completed layer output (what the Qwen3.8-Flash-Next DFlash 2 drafter was trained on, per its own capture patch). Another value exits 2. Lets a staged production build carry the choice in its `knobs.env`. |
 | `XEN_MARKUP_GUARD` | q38-sec: the markup guard (qwen38 only: on by default there, never applies to other archs; the flag `--markup-guard 0/1` wins). Request text that matches one of the tokenizer's added tokens (the im_start / im_end turn markers, `<think>`, `</think>`, `<tool_call>`, `<tool_response>`, the vision and image pad markers, ...) inside a message, reasoning, a tool call or a tool schema stays ordinary text; only the chat template's own markup becomes control tokens. Without it a user, a tool result or a pasted file could close its turn and open a fake system turn with plain text. Prompts whose request data holds no such text get exactly the old ids. `0` = the old flat tokenization of the rendered prompt (the kill switch); another value exits 2. |
 | `XEN_DRAFTER_FEAT_SHIFT` | q38-tap: with `XEN_DRAFTER_FEAT_TAP`, `1` captures one layer earlier when `--drafter-feat-shift` is not given (the flag wins); unset or `0`: the target layer itself. Another value exits 2. |
+| `XEN_MOE_TOPK` | c587: qwen38 only, opt-in test: the routed experts per token (`1`..`16`) when `--moe-topk` is not given (the flag wins); unset or `0`: the checkpoint's own count (8 on Qwen4-35B-A3B), the stock route. Another value exits 2. Details, method and credit: [Test-time MoE top-k](#test-time-moe-top-k-with-per-token-norm-calibration-opt-in-qwen38). |
+| `XEN_MOE_TOPK_NORM` | c587: with `XEN_MOE_TOPK`, `token_alpha` rescales the routed weights per token by the probability mass of the top-r over the top-`k_train` (Eq. 4 of arXiv 2612.13386) when `--moe-topk-norm` is not given (the flag wins); unset, empty or `none`: renormalised over the picks only (stock). `token_alpha` without `XEN_MOE_TOPK` exits 2. |
 | `XEN_PREFILL_SHARE` | How the loop divides its time between reading new prompts and generating for the requests that are already answering. By default every loop turn runs one prompt call (or one part of a split call) next to the generation step, so a long prompt arriving slows down every stream that is generating while it is read. With a share `s` between 0 and 1, while any request generates, prompt reading gets about `s` of the loop's wall time and generation the rest; with nothing generating, prompts run at full speed again.<br><br>`empty`  off: one prompt call or part every loop turn (the default)<br>`0.33`  about a third of the time for prompts, two thirds for generation<br><br>Gives: + steadier and faster generation for the users already answering while long prompts arrive (interactive serving with several users).<br>Takes: - a long prompt can take longer to read while others generate (it gets at most its share).<br>Note: every model. 0 and 1 also mean off.<br>Output: the same. |
 | `XEN_PC_FORK_UNSHARED` | Prefix cache policy. A snapshot that continues in another slot of a model that shares the pages below the snapshot (Qwen3.8-27B) reserves only the pages past it, after the fork. Today it reserves the whole prompt first and gives the shared part back, a transient that can evict parked conversations or turn the fork into a full prompt read when the KV pool is tight.<br><br>`1`  reserve after the fork<br>`0`  today's policy (the default)<br><br>Gives (1): + cache hits on a tight KV pool.<br>Needs: the prefix cache. Output: the same as without the cache. |
 | `XEN_P2P_MODE` | How cards move data and signals between each other in multi-card `qwen38` runs ([transport.md](transport.md)). Refused before launch on any other value.<br><br>`empty` / `peer`  direct GPU-to-GPU PCIe P2P (the default: exact prior behaviour)<br>`host`  all inter-card transfers, mailboxes, and flags staged through double-buffered host-pinned RAM; no device reads or writes peer memory/BARs; PLE rows are read and published before step submit (unless `XEN_HOST_PLE_OVERLAP=1`; `XEN_PLE_RESIDENT=1` recommended)<br>`topo`  direct P2P only for pairs that share a PCIe switch below their CPU root port (default) or the same PCIe root complex (`XEN_P2P_TOPO_RC=1`); cross-root-complex and unknown pairs stay host-staged<br><br>Gives (`host` / `topo`): + avoids cross-root-complex PCIe P2P sync floods and resets on switchless EPYC hosts.<br>Takes (`host` / `topo`): - pinned host RAM for double-buffered staging (~2.3 GiB on TP4 `prefill_chunk=4096`; saves ~160 MiB VRAM/card); - decode/prefill latency overhead.<br>Output: bit-identical to `peer`. |
@@ -346,6 +372,37 @@ the server also falls back to `XEN_DRAFTER_CUT`, `XEN_SAMPLE_THREADS`, `XEN_KV_S
 | `XEN_SPILL_STAGE_MIB` | With `XEN_SPILL_ASYNC=1`: the pinned host staging of the background writer, in MiB (`128..65536`). When it is full the next save waits for the writer; it never grows. If the pinned allocation stops short, a quarter of what it got is given back as headroom.<br><br>`empty`  6144 (the engine's default)<br>`2048`  what the Qwen4 launchers (`serve-1card.sh`, `serve-2card.sh`, `serve-smallcard.sh`) and `bline-ctl.sh` set when KV spill is on; `serve-qwen38.sh` keeps the engine's default<br><br>Gives (bigger): + room for more saves in flight.<br>Takes (bigger): - pinned host RAM. 6144 measured no better than 2048 on 2 x B70 (the disk, not the staging, limits the writer). |
 | `XEN_SPILL_BOUNCE_MIB` | Tier-2 KV spill with `XEN_SPILL_BATCH` on: the bounce buffer of one batched copy, in MiB (`1..1024`, default `64`); with the writer it is also the size of one staging chunk. |
 
+### Opt-in: 17 to 32 slots on one or two cards (`XEN_SLOTS_WIDE`)
+
+More total throughput with many users, slower per user above 16 streams, because drafting turns off. Off by default: with
+the variable unset the server behaves exactly as before and refuses more than 16 slots on one or two cards.
+
+- **What it does.** One and two cards run `XEN_SLOTS` 17 to 32 (four cards already take 64). A decode step holds 32 rows at
+  most and every running stream needs one, so 32 streams is the limit and the step budget must be 32 rows
+  (`XEN_STEP_ROWS=32`, `--step-rows 32`). The server refuses 17 or more slots with a 16-row step, and 33 or more.
+- **What you get and what it costs.** From 17 streams on, every stream decodes one token a step with no drafted
+  guesses (with 16 streams or fewer the drafter still guesses for each of them). So each user is slower above 16 streams
+  (2 cards: about 80 tok/s each at 16 streams, 42 at 32; 1 card: 56 at 16, 28 at 32), and the total goes up only a little.
+- **Measured** (12 Dec 2026: `rc9` against the same code with the flag, on 2 cards or on 1 card of Arc Pro B70 32 GB, Qwen4 with the
+  DFlash2 drafter, thinking off, closed loop, N users = N slots, answers under load identical to one at a time): 2 cards
+  1,178 tok/s in all at 16 slots, 1,248 at 32 (+5.9 %); 1 card 810 at 16, 850 at 32 (+4.9 %). 17, 20 and 24 slots were
+  within -2 % to +3 % of 16 on both setups, so 32 is the only count worth the switch. The total rises 5 to 6 % while
+  each user's speed halves: the switch is for a server with a long line of users, not for speed per user.
+- **Memory per extra slot, per card** (the launcher's `--plan` and the server's start-up check count it from the
+  allocations): about **0.10 GiB on one card** with the DFlash2 drafter (0.073 GiB without it) and **0.05 GiB on two**.
+  17 to 32 slots take 1.5 GiB more on one card and 0.8 GiB on two than 16 slots; the KV pool and the hot experts get that much
+  less. The default estimate of 0.0525 GiB per slot is a four-card figure and is only used up to 16 slots.
+- **How to turn it on.**
+
+  ```bash
+  XEN_SLOTS_WIDE=1 XEN_SLOTS=32 XEN_STEP_ROWS=32 scripts/start-server.sh
+  ```
+
+  In the launcher it is the setting "17 to 32 slots on one or two cards". In `copies.env` or a settings file, add the three lines `XEN_SLOTS_WIDE=1`, `XEN_SLOTS=32`, `XEN_STEP_ROWS=32`. At start the
+  server prints `XEN_SLOTS_WIDE=1: 32 slots; each slot above 16 takes about ...`. Turn it off by removing
+  `XEN_SLOTS_WIDE` and putting `XEN_SLOTS` back to 16 or lower.
+- **Tip.** Leave the switch off unless a line of more than 16 users is common: with 16 streams or fewer it gives nothing.
+
 ### Tier-2 KV spill on disk
 
 `--kv-spill-dir DIR` (or `XEN_KV_SPILL_DIR`) writes parked conversations to DIR, so a later turn continues from disk
@@ -355,17 +412,50 @@ folder's bytes, `--kv-spill-records N` (default 64, `0` = no bound) how many con
 used go first), `--kv-spill-min-tokens` (default 1024) skips short ones.
 
 - Restarts (rc9, PR #17): the list of saved conversations is kept in `DIR/index.bin`, rewritten after every save
-  (temporary file, `fsync`, rename; mode 0600) and read at start (`engine: Tier-2 KV spill restored N persistent
-  sequence(s)`); records whose files are gone are dropped. On a clean stop (SIGTERM) the conversations parked on the
-  cards are written first, for at most 20 s (`shutdown flush wrote N slot(s)`). `index.bin` carries a tag of the model
-  folder and files, KV format, card count, drafter and the spill layout version: a server started with another one
-  drops it and deletes the old records (`belongs to another model or configuration`).
+  (temporary file, `fsync`, rename, `fsync` of the folder; mode 0600) and read at start (`engine: Tier-2 KV spill
+  restored N persistent sequence(s)`); records whose files are gone are dropped. Since rc10 the file is written on its
+  own thread, so no request waits for the disk; it is at most one write behind (after a crash, the last saves can be
+  missing from it: those conversations are read again from the start). A write that fails (a full disk, an I/O error)
+  leaves the last whole index in place and logs `index write failed` (the first of a run, then at most once a minute;
+  `index written again` when it works); `/metrics` `xenithium:kv_spill_index_write_failures_total` counts them. On a
+  clean stop (SIGTERM) the conversations parked on the cards are written first, for at most 20 s (`shutdown flush wrote
+  N slot(s)`), then the final index, with no time cap (a slow disk adds a line, `index written at shutdown in N s`).
+  `index.bin` carries a tag of the model folder and files, KV format, card count, drafter and the spill layout version:
+  a server started with another one drops it and deletes the old records (`belongs to another model or configuration`).
 - The folder is user data: `index.bin` holds the token IDs of the saved prompts and replies, the records their KV
   state. It is safe to empty while the server is stopped; do not delete files under a running server.
 - Reload by record id (rc9): a reload restores the record that was chosen for the prompt and checks that it continues
   the prompt. Before rc9 it could restore the record next to it in the list, another conversation's state (CHANGES,
   rc9). `/metrics` `xenithium:kv_spill_index_moved_total` counts the reloads whose record had moved in the list (one log
   line each, `moved in the index`): each is a reload that rc8 and earlier would have done on the wrong record.
+
+## Test-time MoE top-k with per-token norm calibration (opt-in, qwen38)
+
+Off by default: nothing below is read unless you set it, and unset the server routes exactly as before. This is a research
+setting for Qwen4-35B-A3B (k_train = 8 routed experts per token, 256 experts, one shared expert). It runs the router with
+another expert count `r` than the checkpoint was trained with, and optionally rescales the routed weights so the MoE block
+adds the norm it was trained to add.
+
+| Setting | Flag | Meaning |
+| --- | --- | --- |
+| `XEN_MOE_TOPK` | `--moe-topk N` | routed experts per token, `1`..`16`. Unset or `0`: the checkpoint's (`num_experts_per_tok`). |
+| `XEN_MOE_TOPK_NORM` | `--moe-topk-norm none\|token_alpha` | `none` (default): the picked weights are renormalised to sum to 1, as before. `token_alpha`: they are then multiplied per token by `alpha = sum(p of the top-r) / sum(p of the top-k_train)`, with `p` the softmax of the router logits and `k_train` read from the checkpoint's config. Needs `XEN_MOE_TOPK`; with `r == k_train` it changes nothing. The shared expert is untouched. |
+
+The flags win over the environment (also an explicit `0` / `none`). Anything else exits 2: a count above 16 (a route's
+16-lane sub-group), a count above the checkpoint's expert count, a non-number, an unknown norm name, `token_alpha` without a
+count, and (arch other than qwen38) any use of the two. The route record, the prompt path (`moe_rows`), the drafter verify
+steps (DFlash 2, trees, the MTP layer: they share the target's route) and one or two cards all run the same route code with
+the same `r`; scratch sizes follow `r`. Not supported: `r` above 10 together with the decode MoE CPU path for cold experts
+(`--moe-cpu`; its request pool holds 32 rows x 10; with a larger `r` the CPU path switches itself off and the startup log says so) and flint / llama / qwen35 archs. A larger `r`
+reads more experts per step, so decode gets slower where experts are read from host memory or the step is memory bound; measure
+it on your cards.
+
+The method is Ebing and Glavas, "Watch Your Norms: On Test-Time Expert Reduction in Multilingual MoEs" (arXiv 2612.13386, EMNLP
+2026), Eq. 4 (`token_alpha`). Testing it in the other direction (`r` above `k_train`) on Qwen4-35B-A3B and the numbers behind
+trying it come from namastex888's SGLang issue
+[sgl-project/sglang#57122](https://github.com/sgl-project/sglang/issues/57122) (Apache-2.0 reference hook linked there). The
+implementation here is ours (`include/xenithium/kernels/moe/moe_topk_norm.hpp`, the two routes in `src/kernels/moe/`). Their
+accuracy and speed numbers are on their hardware and engine; none of them is a B-Line result yet.
 
 ## Trained page selection (Qwen3.8-27B)
 

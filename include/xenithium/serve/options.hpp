@@ -28,6 +28,7 @@ struct Options {
   // ---- sequences, KV, cards ----
   int slots = 4;
   int64_t context = 32768;  // the max context: one request's most tokens (max_model_len); YaRN past the trained positions
+  int max_output_tokens = 0;  // per-request API output cap; 0 = disabled
   int64_t kv_pool_tokens = -1;  // -1 = auto, N = a pool of N tokens shared by the slots (the server refuses 0)
   std::string kv = "int8";  // int8 | bf16
   std::string kv_split = "heads";  // qwen38 TP4: heads | tokens (the two cards of a kv head split its tokens)
@@ -128,6 +129,12 @@ struct Options {
   // 0 = a feature is the mean of the hyper-connection streams, 1 = the capture layer's attention input (its HC mix;
   // ModelOptions::dflash_feat_tap)
   int drafter_feat_tap = 0;
+  // qwen38 (opt-in, off by default): the routed experts per token at test time and how the weights are calibrated.
+  // moe_topk 0 = the checkpoint's num_experts_per_tok; 1..16 = that many. moe_topk_norm "" / "none" = the weights renormalised
+  // over the picks (stock); "token_alpha" = also scaled by sum(top-r p) / sum(top-k_train p) (Ebing and Glavas 2026, Eq. 4).
+  // (ModelOptions::moe_topk / moe_topk_norm; kernels/moe/moe_topk_norm.hpp)
+  int moe_topk = 0;
+  std::string moe_topk_norm;
   // qwen35 step rows:
   // step_rows: a step's rows in all, 8, 16, 32, 64 or 128 (64 / 128: qwen38 on four cards only; llama / flint run 8 at
   // any setting; 8 needs slots <= 8);
@@ -221,6 +228,10 @@ struct Options {
   // The "fast" preset (server/fast_preset.hpp) as the default of chat requests: "" / off (the default) or fast.
   // XEN_PRESET_DEFAULT names the same setting when the flag is not given.
   std::string preset_default;
+  // What a chat request that does not ask gets: "" / on (the template's own default: Qwen4 thinks at high), off (a
+  // request with neither enable_thinking nor an effort: as if it sent enable_thinking: false) or low / high / xhigh (a
+  // request with no effort: that effort). XEN_DEFAULT_THINKING names the same setting when the flag is not given.
+  std::string default_thinking;
   // c171: the n-gram repetition stop of chat requests that send no repetition_detection of their own (production vLLM's
   // B70_DEFAULT_REPETITION_DETECTION): "max=1,min=1,count=128" = one token 128 times in a row ends the choice with
   // finish_reason "repetition". Empty = off. XEN_REPETITION_DETECTION names the same setting when the flag is not given.
@@ -244,6 +255,14 @@ struct Options {
   int sse_keepalive_ms = 5000;
   std::string cors_origin = "*";
   double log_interval_s = 10;
+  // ---- WSL2 mode (util/wsl.hpp, docs/wsl.md) ----
+  // auto (detect: /dev/dxg with no xe driver or a Microsoft kernel) | on | off (--wsl / XEN_WSL). The server passes the
+  // answer on to the rest of the process as XEN_WSL, so the memory estimate (l0::vram_state) follows it.
+  std::string wsl = "auto";
+  // Seconds without a request after which the server sends itself a 1-token request (a WSL2 keep-alive: Windows pages an
+  // idle card's memory out and replies come back as garbage); -1 = the default (30 in WSL2 mode, off elsewhere),
+  // 0 = off (--wsl-keepalive-s / XEN_WSL_KEEPALIVE_S).
+  int wsl_keepalive_s = -1;
 };
 
 // ServeOptions:draft_depths parsed ("" = none; false on a bad list: not 0..15 integers, more than 16)

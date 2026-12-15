@@ -1,0 +1,25 @@
+# Windows 11 + WSL2 (docs/wsl.md): the extra settings over compose.yaml. In WSL2 the card is /dev/dxg (the GPU
+# paravirtualization device; there is no /dev/dri and no xe driver) and the GPU user-mode libraries Windows provides
+# are in /usr/lib/wsl. scripts/docker.sh adds this file by itself when it finds /dev/dxg; by hand:
+#   docker compose -f compose.yaml -f compose.wsl.yaml up -d server
+# Needs Docker Compose 2.24.4 or newer (the !override tag replaces compose.yaml's /dev/dri line instead of adding to it).
+# XEN_WSL=1 turns the engine's WSL2 mode on (the free-VRAM estimate for the hot experts, the 128K context / KV pool cap
+# in scripts/start-server.sh, the idle keep-alive); the container would detect it anyway (the kernel is Microsoft's),
+# this only makes it explicit. Not tested by us on Windows (we have no Arc card there): see docs/wsl.md.
+# Copyright 2026 nxtlvltech. B-Line, built on Niluthon's Xenithium; Apache-2.0 (see LICENSE, NOTICE).
+
+services:
+  server:
+    devices: !override
+      - /dev/dxg:/dev/dxg
+    volumes:
+      - /usr/lib/wsl:/usr/lib/wsl:ro
+    environment:
+      XEN_WSL: "1"
+  tools:
+    devices: !override
+      - /dev/dxg:/dev/dxg
+    volumes:
+      - /usr/lib/wsl:/usr/lib/wsl:ro
+    environment:
+      XEN_WSL: "1"

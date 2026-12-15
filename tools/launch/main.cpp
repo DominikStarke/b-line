@@ -2,6 +2,7 @@
 // settings with their docs beside them, see the exact start-server.sh command, launch, and watch
 // the server load and serve (status, metrics, live log). Shipped doc: docs/launcher.md.
 // xenithium-launch [--root DIR] [--env FILE] [--models DIR]
+// xenithium-launch [--bline-home DIR] [--standalone]  the B-Line unified mode (scripts/bline-ctl.sh)
 // xenithium-launch --check settings catalog vs script vs docs, and the file's issues
 // xenithium-launch --render 120x36 [--keys "<down><enter>..."] one frame as text (no terminal)
 #include <limits.h>
@@ -75,6 +76,12 @@ void usage() {
       "  --bench-runs D  the benchmark runs dir (default $XEN_BENCH_RUNS, else ~/.xenithium/bench/runs)\n"
       "  --experts DIR   MoE expert files, one folder per model (default <root>/.cache/experts)\n"
       "  --model-envs DIR per-model settings files <id>.env (default <root>/models)\n"
+      "  --api-key-file F the Chat tab's Bearer key file (the server's --api-key-file; the key is\n"
+      "                   never printed; default: XEN_API_KEY_FILE, then B-Line's layout / api-key)\n"
+      "  --bline-home D  B-Line's home of the unified mode: its layout and copies.env are read and\n"
+      "                   written instead of server.env, and r / x go through scripts/bline-ctl.sh\n"
+      "                   (default: $BLINE_HOME, else ~/.local/share/bline; off with --standalone)\n"
+      "  --standalone    never the B-Line unified mode: always the server.env / profiles mode\n"
       "  --check         print catalog warnings and the file's invalid settings, exit 1 if any\n"
       "  --render WxH    draw one frame as text after --keys (tests); --live watches processes\n");
 }
@@ -97,11 +104,14 @@ int main(int argc, char **argv) {
     };
     if (a == "--root") cfg.root = val();
     else if (a == "--env") cfg.env_path = val();
+    else if (a == "--bline-home") cfg.bline_home = val();
+    else if (a == "--standalone") cfg.standalone = true;
     else if (a == "--models") cfg.models_dir = val();
     else if (a == "--bench-bin") cfg.bench_bin = val();
     else if (a == "--bench-runs") cfg.bench_runs = val();
     else if (a == "--experts") cfg.experts_dir = val();
     else if (a == "--model-envs") cfg.model_envs_dir = val();
+    else if (a == "--api-key-file") cfg.api_key_file = val();
     else if (a == "--check") check = true;
     else if (a == "--render") render = val();
     else if (a == "--keys") keys = val();
@@ -123,6 +133,7 @@ int main(int argc, char **argv) {
     char cwd[PATH_MAX];
     if (getcwd(cwd, sizeof cwd)) cfg.env_path = join_path(cwd, cfg.env_path);
   }
+  cfg.env_forced = !cfg.env_path.empty();  // an explicit --env: that file is the one to edit (the unified mode stays off)
 
   if (check) {
     const Catalog cat = load_catalog(cfg.root);
@@ -131,10 +142,21 @@ int main(int argc, char **argv) {
       std::printf("catalog: %s\n", w.c_str());
       ++bad;
     }
-    const std::string env = cfg.env_path.empty() ? join_path(cfg.root, "server.env") : cfg.env_path;
+    // The B-Line unified mode checks the files bline-ctl.sh reads: the layout's fields, then copies.env over them.
+    const BlineLayout bl = load_bline_layout(bline_home_for(cfg.bline_home, cfg.standalone ? false : !cfg.env_forced));
+    std::string env = cfg.env_path.empty() ? join_path(cfg.root, "server.env") : cfg.env_path;
     std::string text;
     Values v = defaults_of(cat);
-    if (is_pointer_env(env)) {  // server.env: the model it starts with that model's own settings under it (start-server.sh)
+    if (bl.valid) {
+      env = bl.copies_env_path;
+      bline_overlay_settings(bl, v);
+      const std::string router_note = bl.router_port > 0 ? ", router :" + std::to_string(bl.router_port) : "";
+      std::printf("bline: layout %s, settings %s, %zu cop%s%s\n", tilde(bl.layout_path).c_str(), tilde(env).c_str(), bl.copies.size(),
+                  bl.copies.size() == 1 ? "y" : "ies", router_note.c_str());
+      if (read_text(env, text))
+        for (const auto &[k, x] : EnvFile::parse(text).values())
+          if (cat.find(k)) v[k] = x;
+    } else if (is_pointer_env(env)) {  // server.env: the model it starts with that model's own settings under it (start-server.sh)
       const std::string md = cfg.model_envs_dir.empty() ? join_path(cfg.root, "models") : cfg.model_envs_dir;
       const ModelEnvView mv = read_model_env(cat, cfg.root, md, env);
       for (const auto &[k, x] : mv.file_values) v[k] = x;

@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <stdexcept>
 
+#include "xenithium/core/conf_rows.hpp"
 #include "xenithium/core/sampler.hpp"
 #include "xenithium/kernels/head/logprob.hpp"
 #include "xenithium/util/env.hpp"
@@ -14,6 +15,7 @@
 namespace xenithium::arch::qwen38 {
 
 std::vector<core::StepModel::RowClasses> StepModelAdapter::conf_layouts(int n) const {
+  if (conf_wide_applies(n)) return core::conf::wide_layouts<RowClasses>(n, step_rows_at(n));
   if (!m_.has_dflash() || n < 2 || m_.mtp_drafts(n) || draft_depth(n) != kConfDepth || n * kConfWide > step_rows_at(n) || conf_update_ms(n, n) <= 0) return {};
   std::vector<RowClasses> set{{.b = kConfWide, .k = n, .b2 = kConfWide}};  // today's: every request its 4-row block
   for (int k = n / 2 - 1; k <= n / 2 + 2; ++k)
@@ -27,6 +29,7 @@ double StepModelAdapter::conf_update_ms(int n, int rows) const {
   constexpr double kAt64Ms = 18.33, kRowAt64Ms = 0.2487;  // 64-row budget: 16 streams, 36-64 rows
   constexpr double kAt32Ms = 11.43, kRowAt32Ms = 0.3283;  // 32-row budget: 8 streams, 16-32 rows
   const int budget = step_rows_at(n);
+  if (conf_wide_applies(n)) return kAt32Ms + kRowAt32Ms * rows + conf_extra_ms_;  // (the 8-stream fit's line at 32 rows; + the second drafter pass)
   if (budget == kernels::kMaxShape) return kAt128Ms + kRowAt128Ms * rows;
   if (budget == kernels::kStepRows64) return kAt64Ms + kRowAt64Ms * rows;
   if (budget == kernels::kStepRows32) return kAt32Ms + kRowAt32Ms * rows;
@@ -35,8 +38,12 @@ double StepModelAdapter::conf_update_ms(int n, int rows) const {
 
 std::vector<std::pair<int, int>> StepModelAdapter::conf_graph_layouts() const {
   std::vector<std::pair<int, int>> out;
-  for (int n = m_.slots(); n >= 2; --n)  // the most streams first: what a full server runs
-    for (const RowClasses &L : conf_layouts(n)) out.emplace_back(L.rows(n), L.k == n ? L.b : kernels::seg_het2(L.b, L.k, n, L.b2));
+  // the most streams first: what a full server runs; the wide layouts (opt-in) after the others, so a VRAM floor that cuts
+  // the recording short cuts them, not the layouts every default server records
+  for (const bool wide : {false, true})
+    for (int n = m_.slots(); n >= 2; --n)
+      if (conf_wide_applies(n) == wide)
+        for (const RowClasses &L : conf_layouts(n)) out.emplace_back(L.rows(n), L.k == n ? L.b : kernels::seg_het2(L.b, L.k, n, L.b2));
   return out;
 }
 

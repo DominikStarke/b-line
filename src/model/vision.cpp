@@ -12,8 +12,14 @@
 
 #include "xenithium/kernels/pack.hpp"
 
-// the resize weights and the tables keep the image processor's operation order: no fused multiply-adds
+// the resize weights and the tables keep the image processor's operation order: no fused multiply-adds.
+// Clang takes its own pragma; GCC has no `fp contract`, so it gets the equivalent `#pragma GCC optimize`
+// (verified: with -mfma the multiply-add stays two instructions) and neither compiler warns about the other's.
+#if defined(__clang__)
 #pragma clang fp contract(off)
+#elif defined(__GNUC__)
+#pragma GCC optimize("fp-contract=off")
+#endif
 
 namespace xenithium::model {
 

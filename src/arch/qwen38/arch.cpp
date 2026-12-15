@@ -2,10 +2,14 @@
 #include "xenithium/arch/qwen38/arch.hpp"
 #include "xenithium/arch/qwen38/experts.hpp"  // check_expert_files
 #include "xenithium/kernels/attention/qsa_ref.hpp"  // kQsaV4Scales (host-only constants)
+#include "xenithium/kernels/moe/moe_topk_norm.hpp"  // moe_topk_plan (pure C++)
+#include "xenithium/util/wsl.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <string_view>
 #include <map>
 #include <sstream>
 #include <stdexcept>
@@ -48,6 +52,14 @@ int as_int(int64_t v, const char *key) {
 
 }  // namespace
 
+void Config::apply_moe_topk(int r, int norm) {
+  const kernels::MoeTopkPlan p = kernels::moe_topk_plan(r, norm, topk_train > 0 ? topk_train : topk, experts);
+  if (!p.error.empty()) throw std::invalid_argument("qwen38: " + p.error);
+  if (topk_train == 0) topk_train = topk;
+  topk = p.topk;
+  norm_k = p.norm_k;
+}
+
 Config Config::parse(const ModelConfig &mc) {
   const json::Value &t = mc.text();
   Config c;
@@ -88,6 +100,7 @@ Config Config::parse(const ModelConfig &mc) {
 
   c.experts = as_int(ModelConfig::need_int(t, "num_experts"), "num_experts");
   c.topk = as_int(ModelConfig::need_int(t, "num_experts_per_tok"), "num_experts_per_tok");
+  c.topk_train = c.topk;
   c.moe_inter = as_int(ModelConfig::need_int(t, "moe_intermediate_size"), "moe_intermediate_size");
   c.shared_inter = as_int(ModelConfig::need_int(t, "shared_expert_intermediate_size"), "shared_expert_intermediate_size");
 
@@ -471,7 +484,9 @@ class Qwen38 final : public model::Arch {
       sp.layer = layer;
       out.push_back(std::move(sp));
     };
-    add(T("embed_tokens.weight"), S::Split::host, S::Store::raw, Component::embedding, -1);
+    const char *edev = std::getenv("XEN_EMBED_DEVICE");
+    const bool embed_dev = (edev && edev[0] != '\0') ? (std::string_view(edev) != "0") : util::wsl_mode();
+    add(T("embed_tokens.weight"), embed_dev ? S::Split::replicate : S::Split::host, S::Store::raw, Component::embedding, embed_dev ? -3 : -1);
     add("lm_head.weight", S::Split::rows, mat, Component::lm_head, -1);
     for (const char *t : {"hc_norm.weight", "input_mix_weight_down.weight", "input_mix_weight_up.weight"})
       add(T(std::string("hyper_connection_mixer.") + t), S::Split::replicate,

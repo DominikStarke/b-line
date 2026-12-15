@@ -41,6 +41,7 @@
 #include "xenithium/util/host_mem.hpp"
 #include "xenithium/util/json.hpp"
 #include "xenithium/util/tls.hpp"
+#include "xenithium/util/wsl.hpp"
 
 namespace core = xenithium::core;
 namespace serve = xenithium::serve;
@@ -199,6 +200,8 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.unequal_segments = o.unequal_segments != 0;
   bc.lookup = o.lookup;
   bc.conf_rows = o.conf_rows != 0;
+  bc.conf_logit_bins = bc.conf_rows && xenithium::util::env_flag("XEN_CONF_LOGIT_BINS");  // env only, off by default
+  if (bc.conf_logit_bins) std::fprintf(stderr, "server: rows by the drafts' confidence: draft probabilities in 16 logit bins (XEN_CONF_LOGIT_BINS)\n");
   bc.verify_fetch = xenithium::util::env_flag("XEN_VERIFY_FETCH");  // env only, off by default
   bc.step_timers = xenithium::util::env_flag("XEN_STEP_TIMERS");
   core::pf_coalesce_parse([](const char *n) { return std::getenv(n); }, bc.pf_coalesce_ms, bc.pf_coalesce_min);
@@ -222,6 +225,19 @@ int server_main(int argc, char **argv) {
   // device is opened or plan computed (rt/card.hpp); the flag wins over an inherited XEN_EMU_CARD
   setenv("XEN_EMU_CARD", o.emu_card.c_str(), 1);
   setenv("XEN_LAUNCH_PROFILE", o.launch_profile.c_str(), 1);  // the same way (rt/launch_profile.hpp)
+  // WSL2 mode (docs/wsl.md): decided here, before any device is opened, and handed to the device layer (l0::vram_state's
+  // memory estimate) as XEN_WSL=1 / 0, so the whole process follows one answer
+  const xenithium::util::WslProbe wsl_probe = xenithium::util::wsl_probe();
+  const bool wsl = xenithium::util::wsl_mode_of(o.wsl);
+  setenv("XEN_WSL", wsl ? "1" : "0", 1);
+  const int wsl_keepalive_s = o.wsl_keepalive_s >= 0 ? o.wsl_keepalive_s : wsl ? xenithium::util::kWslKeepaliveS : 0;
+  if (wsl)
+    std::fprintf(stderr, "server: WSL2 mode %s (%s): free VRAM is estimated from the card's total less a %.2f GiB margin "
+                         "(XEN_WSL_VRAM_MARGIN_GIB); idle keep-alive %s (docs/wsl.md)\n",
+                 xenithium::util::wsl_setting_of(o.wsl) == xenithium::util::WslSetting::automatic ? "detected" : "on (--wsl / XEN_WSL)", wsl_probe.why.c_str(), xenithium::util::wsl_margin_gib(),
+                 wsl_keepalive_s > 0 ? ("every " + std::to_string(wsl_keepalive_s) + " s idle").c_str() : "off (--wsl-keepalive-s 0)");
+  else if (wsl_probe.wsl)
+    std::fprintf(stderr, "server: WSL2 signals found (%s) but WSL2 mode is off (--wsl off / XEN_WSL=0)\n", wsl_probe.why.c_str());
   // XEN_VRAM_CAP_GIB (small-card tests, docs/SMALLCARD.md): refuse a value the budgets would silently ignore
   if (!xenithium::util::vram_cap_valid(xenithium::util::vram_cap_text())) {
     std::fprintf(stderr, "XEN_VRAM_CAP_GIB takes off or a number of GiB from 4 to 1024 (for example 11.8 for a 12 GB card)\n");
@@ -352,11 +368,14 @@ int server_main(int argc, char **argv) {
   scfg.port = o.port;
   scfg.idle_timeout_s = o.idle_timeout_s;
   scfg.sse_keepalive_ms = o.sse_keepalive_ms;
+  scfg.idle_touch_ms = wsl_keepalive_s * 1000;  // WSL2: the idle 1-token request (0 = off)
+  scfg.wsl = wsl;
   scfg.cors_origin = o.cors_origin;
   scfg.max_queue = o.max_queue;
   // The request body cap: -1 = no limit (a reverse proxy caps instead), the default 64 MiB otherwise.
   scfg.limits.max_body_bytes = o.max_body_bytes < 0 ? static_cast<size_t>(-1) : static_cast<size_t>(o.max_body_bytes);
   if (o.max_body_bytes < 0) std::fprintf(stderr, "server: no request body limit (--max-body-bytes -1): a reverse proxy should cap it\n");
+  scfg.max_output_tokens = o.max_output_tokens;
   if (!o.api_key_file.empty()) {  // c112x: the key comes from a file, never from argv
     std::ifstream kf(o.api_key_file);
     std::string key((std::istreambuf_iterator<char>(kf)), std::istreambuf_iterator<char>());
@@ -393,6 +412,10 @@ int server_main(int argc, char **argv) {
   }
   scfg.engine_thinking_budget = o.thinking_budget;
   scfg.effort_raise = o.effort_raise == 1;
+  scfg.default_thinking = o.default_thinking == "on" ? "" : o.default_thinking;
+  if (scfg.default_thinking == "off") std::fprintf(stderr, "server: thinking is off unless a request asks for it (--default-thinking off)\n");
+  else if (!scfg.default_thinking.empty())
+    std::fprintf(stderr, "server: a request that sends no reasoning effort thinks at %s (--default-thinking)\n", scfg.default_thinking.c_str());
   if (scfg.effort_raise) std::fprintf(stderr, "server: effort raise on (Qwen4: \"high\" and an unset effort render as xhigh)\n");
   if (!o.repetition_detection.empty()) {  // c171: the default repetition stop of chat requests (validated at option parsing)
     std::string rerr;

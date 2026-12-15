@@ -293,4 +293,56 @@ ModelEnvView read_model_env(const struct Catalog &cat, const std::string &root, 
 // Completions of a path being typed: the longest common extension and the candidates.
 std::vector<std::string> complete_path(const std::string &typed, const std::string &root, std::string &common);
 
+// ---- B-Line unified mode (scripts/bline-ctl.sh, docs/install.md) ----
+// scripts/install.sh writes $BLINE_HOME/layout (default ~/.local/share/bline): `key=value` lines plus one
+// `copy NAME CARDS PORT [RENDER_NODES]` line per copy and an optional `router PORT`. scripts/bline-ctl.sh is the
+// only thing that starts the servers, and the copies read $BLINE_HOME/copies.env as their SERVE_ENV instead of
+// the repo's server.env. The launcher reads and writes exactly those two files, so the TUI and the supervisor
+// never disagree about the model, the port or the slots.
+struct BlineCopy {
+  std::string name, cards, render_nodes;  // copy1, "0,1" (or "-" for one card), the render nodes (a comma list)
+  int port = 0;
+};
+struct BlineLayout {
+  bool valid = false;  // <home>/layout was read (the unified mode is on)
+  std::string home, layout_path, copies_env_path, repo, scripts, model_kind, model, drafter, served_name, keyfile, host, copy_host, spill_gib;
+  int port = 0, router_port = 0, ui_port = 0, slots = 0;
+  std::vector<BlineCopy> copies;
+};
+// <bline_home>/layout in scripts/bline-ctl.sh's own syntax: the same `key=value`, `copy ...` and `router ...`
+// lines, read the same way (a line counts only when it starts with the key; values are taken raw, no quoting and
+// no $HOME expansion). valid = false when the file is missing or unreadable; every other field stays empty.
+BlineLayout load_bline_layout(const std::string &bline_home);
+// The single-port front door scripts/install.sh writes by default: no `router` line, a `ui_port=` that is the
+// layout's own `port=`. scripts/bline-ui.py then serves /ui and /v1 on that one port and proxies to copy1 on
+// copy_host:copy1's own port (scripts/bline-ctl.sh gives the copies 127.0.0.1 in exactly this case), so
+// copy1's port is an INTERNAL backend port and must never be dragged onto the front door's.
+bool bline_is_ui_front(const BlineLayout &l);
+// The port a client reaches the API on: the router's, else the layout's port=, else the first copy's, else 8000
+// (the server's own default).
+int bline_api_port(const BlineLayout &l);
+// The layout's fields as settings (XEN_MODEL, XEN_DRAFTER_MODEL, XEN_SERVED_NAME, XEN_HOST, XEN_PORT from
+// bline_api_port, XEN_SLOTS), written into `v` (the catalog defaults are already in it; a field the layout does
+// not set leaves its default). The launcher's B-Line mode and `--check` layer them the same way.
+void bline_overlay_settings(const BlineLayout &l, Values &v);
+// The B-Line home the unified mode reads: `bline_home` when set, else $BLINE_HOME, else ~/.local/share/bline -
+// and in live mode only, so a test never picks up the user's real home. "" = the mode is off (standalone, an
+// explicit --env, or a test with no --bline-home).
+std::string bline_home_for(const std::string &bline_home, bool live);
+// `key=value` lines updated in place in `layout_path` (a line counts when it starts with the key and an `=`),
+// appended when the key is not there yet. Every other line - `copy ...`, `router ...`, `keyfile=`, comments,
+// blank lines - stays byte for byte as it was, and the file is replaced atomically. false + *err on failure.
+bool update_bline_layout(const std::string &layout_path, const std::map<std::string, std::string> &updates, std::string *err = nullptr);
+// The same single read + atomic write as update_bline_layout, plus the port field of the layout's own line, so a
+// saved XEN_PORT never leaves `scripts/bline-ctl.sh` reading a stale one: `router <old>` -> `router <new>` when
+// `router` is true (a multi-copy install: every `copy ...` line is then left byte for byte, each copy has its own
+// port), else the third field of the single `copy NAME CARDS <old> [RENDER_NODES]` line -> `<new>`, with the name,
+// the cards and the render nodes kept. Nothing is touched when old_port or new_port is <= 0, when no line matches,
+// or when the line's port is not `old_port` (a hand-edited layout is never guessed at).
+bool update_bline_layout_port(const std::string &layout_path, const std::map<std::string, std::string> &updates, bool router,
+                              int old_port, int new_port, std::string *err = nullptr);
+// The values a save syncs back to the layout (the keys the layout owns): model, drafter, served_name, host, port,
+// slots, from the launcher's current settings.
+std::map<std::string, std::string> bline_layout_updates(const Values &vals);
+
 }  // namespace xenithium:launch

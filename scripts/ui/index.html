@@ -7,28 +7,13 @@
 <meta name="color-scheme" content="dark light">
 <title>B-Line &middot; Local Chat &amp; Status</title>
 
-<!-- Self-contained: markup, styles and behaviour all live in this one document. There are
-     no external resource references of any kind; it talks only to the local B-Line
-     endpoint on loopback. -->
-
-<script>
-/* Part 1 - theme bootstrap. Runs before first paint so there is no flash.
-   The ONLY persisted preference is the theme; the API key is never persisted here. */
-(function () {
-  "use strict";
-  var t = null;
-  try { t = localStorage.getItem("bline_theme"); } catch (err) { t = null; }
-  if (t !== "light" && t !== "dark") {
-    t = (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) ? "light" : "dark";
-  }
-  document.documentElement.setAttribute("data-theme", t);
-})();
-</script>
+<!-- Self-contained local web app: zero external URLs, zero inline scripts.
+     All JavaScript is served from the allow-listed /ui/assets/<name>.js route under
+     script-src 'self' (no 'unsafe-inline'). -->
+<script src="/ui/assets/theme.js"></script>
 
 <style>
-/* ============================ Part 1 - shell, themes ============================ */
-/* Dark is the default palette; the OS preference flips it to light; an explicit
-   data-theme attribute (set by the toggle) always wins over the media query. */
+/* ============================ Shell & themes ============================ */
 :root {
   --bg: #0d1117;
   --panel: #161b22;
@@ -158,7 +143,7 @@ button.tiny { min-height: 28px; padding: 3px 9px; font-size: 12px; border-radius
 button.danger { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 55%, var(--line)); }
 
 /* ---- layout ---- */
-main { flex: 1 1 auto; width: 100%; max-width: 1080px; margin: 0 auto; padding: 16px; }
+main { flex: 1 1 auto; width: 100%; max-width: 1240px; margin: 0 auto; padding: 16px; }
 .card {
   background: var(--panel);
   border: 1px solid var(--line);
@@ -179,7 +164,7 @@ code { background: var(--chip); padding: 1px 5px; border-radius: 4px; font-size:
 .gate { max-width: 520px; margin: 40px auto; }
 .gate h2 { text-transform: none; font-size: 19px; color: var(--text); }
 .gate .field { display: flex; gap: 8px; align-items: stretch; }
-input[type="password"], input[type="text"], select, textarea {
+input[type="password"], input[type="text"], input[type="search"], select, textarea {
   font: inherit;
   font-size: 16px;
   color: var(--text);
@@ -192,6 +177,19 @@ input[type="password"], input[type="text"], select, textarea {
 }
 input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .gate-note { font-size: 13px; color: var(--dim); }
+.gate-cmd {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line-soft);
+  background: var(--panel-2);
+  font-size: 12.5px;
+}
+.gate-cmd code { background: transparent; padding: 0; font-size: 12.5px; overflow-wrap: anywhere; }
 .msg-line { font-size: 13.5px; min-height: 20px; margin-top: 10px; }
 .msg-line.bad { color: var(--bad); }
 .msg-line.ok { color: var(--ok); }
@@ -207,13 +205,310 @@ input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px
   font-weight: 600;
 }
 
-/* ---- chat ---- */
-.chat-wrap { display: flex; flex-direction: column; gap: var(--gap); }
-.chat-log { display: flex; flex-direction: column; gap: 10px; min-height: 120px; }
+/* ---- chat workspace (sidebar + main) ---- */
+.chat-shell {
+  display: grid;
+  grid-template-columns: 276px minmax(0, 1fr);
+  gap: var(--gap);
+  align-items: start;
+}
+.chat-shell.sidebar-collapsed { grid-template-columns: minmax(0, 1fr); }
+.chat-shell.sidebar-collapsed .chat-sidebar { display: none; }
+
+.chat-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  max-height: calc(100vh - 150px);
+  position: sticky;
+  top: 72px;
+}
+.sidebar-top { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
+.sidebar-top #new-chat-btn { flex: 1 1 auto; }
+.sidebar-search { display: flex; gap: 6px; align-items: center; }
+.sidebar-search input { min-height: 34px; padding: 5px 9px; font-size: 13px; }
+.chat-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  overflow-y: auto;
+  min-height: 120px;
+  max-height: calc(100vh - 340px);
+  padding-right: 2px;
+}
+.chat-empty-list { font-size: 12.5px; color: var(--faint); padding: 14px 6px; text-align: center; }
+.chat-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 8px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+}
+.chat-item:hover { background: var(--panel-2); border-color: var(--line-soft); }
+.chat-item.active {
+  background: color-mix(in srgb, var(--accent) 14%, var(--panel-2));
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+}
+.chat-item-main {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+}
+.chat-item-main:hover { border-color: transparent; }
+.chat-item-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.chat-item-meta {
+  font-size: 11.5px;
+  color: var(--faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.chat-item-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.chat-item-edit { display: flex; flex-direction: column; gap: 6px; }
+.chat-rename-input { min-height: 30px; padding: 4px 8px; font-size: 13px; }
+.sidebar-foot {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--line-soft);
+}
+.sidebar-foot button { flex: 1 1 auto; }
+
+.chat-main { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
+.chat-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+.chat-title {
+  font-size: 14.5px;
+  font-weight: 650;
+  color: var(--text);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.chat-title:hover { color: var(--accent); }
+.chat-bar-gap { flex: 1 1 auto; }
+.ctx-meter {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  font-family: var(--mono);
+  color: var(--dim);
+}
+.ctx-meter .kvbar { width: 72px; height: 6px; }
+
+/* ---- collapsible system prompt, presets & sampling ---- */
+.chat-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.settings-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.settings-row label { font-size: 12.5px; color: var(--dim); }
+.settings-row select { width: auto; min-width: 170px; min-height: 32px; padding: 4px 8px; font-size: 13px; }
+.preset-save-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.preset-save-row input { max-width: 240px; min-height: 32px; padding: 4px 8px; font-size: 13px; }
+.chat-settings textarea { min-height: 70px; font-size: 13.5px; resize: vertical; }
+.sampling-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px;
+}
+.sampling-field { display: flex; flex-direction: column; gap: 3px; }
+.sampling-field label { font-size: 11.5px; color: var(--faint); text-transform: uppercase; letter-spacing: .4px; }
+.sampling-field input { min-height: 32px; padding: 4px 8px; font-size: 13px; font-family: var(--mono); }
+.kv-hint { font-size: 12px; color: var(--faint); margin: 0; }
+
+/* ---- welcome & messages ---- */
+.chat-log { display: flex; flex-direction: column; gap: 10px; min-height: 160px; }
+.chat-welcome { display: flex; flex-direction: column; gap: 8px; }
+.chat-welcome h3 { font-size: 16px; color: var(--text); }
+.chat-starters { display: flex; flex-wrap: wrap; gap: 8px; }
+.starter-chip { text-align: left; }
 .msg { border: 1px solid var(--line-soft); border-radius: var(--radius); padding: 11px 13px; background: var(--panel); }
 .msg.user { background: var(--panel-2); }
 .msg-role { font-size: 11.5px; text-transform: uppercase; letter-spacing: .6px; color: var(--faint); margin-bottom: 5px; }
-.msg-body { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14.5px; }
+.msg-body { overflow-wrap: anywhere; font-size: 14.5px; }
+.msg.user .msg-body, .msg.system .msg-body { white-space: pre-wrap; }
+.msg-attachments { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.msg-img-grid { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-start; }
+.msg-img-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  max-width: 240px;
+}
+.msg-img {
+  display: block;
+  max-width: 226px;
+  max-height: 180px;
+  width: auto;
+  height: auto;
+  border-radius: 6px;
+  border: 1px solid var(--line-soft);
+  cursor: zoom-in;
+}
+.msg-img-cap {
+  font-size: 11.5px;
+  color: var(--faint);
+  font-family: var(--mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.msg-img-placeholder {
+  width: 140px;
+  height: 76px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  border: 1px dashed var(--line);
+  color: var(--faint);
+  font-size: 11.5px;
+  font-family: var(--mono);
+  text-align: center;
+  padding: 6px;
+}
+.msg-files { display: flex; flex-direction: column; gap: 6px; }
+details.msg-file {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  overflow: hidden;
+}
+details.msg-file > summary {
+  cursor: pointer;
+  padding: 6px 10px;
+  font-size: 12.5px;
+  color: var(--dim);
+  font-family: var(--mono);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.msg-file-body {
+  border-top: 1px solid var(--line-soft);
+  padding: 8px 10px;
+  background: var(--panel-2);
+}
+.msg-file-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 11.5px;
+  color: var(--faint);
+  font-family: var(--mono);
+}
+.msg-file-body pre {
+  margin: 0;
+  max-height: 280px;
+  overflow: auto;
+  font-size: 12.5px;
+  line-height: 1.45;
+  white-space: pre;
+}
+.msg-file-body pre code { background: transparent; padding: 0; font-size: inherit; }
+.md-p { margin: 0 0 8px; }
+.md-p:last-child { margin-bottom: 0; }
+.md-h { font-weight: 700; margin: 10px 0 6px; line-height: 1.3; }
+.md-h:first-child { margin-top: 0; }
+.md-h1 { font-size: 17px; }
+.md-h2 { font-size: 15.5px; }
+.md-h3, .md-h4 { font-size: 14.5px; }
+.md-list { margin: 4px 0 8px; padding-left: 22px; }
+.md-list:last-child { margin-bottom: 0; }
+.md-list li { margin: 2px 0; }
+.md-link { color: var(--accent); text-decoration: underline; }
+.md-quote {
+  margin: 6px 0 8px;
+  padding: 4px 10px;
+  border-left: 3px solid var(--accent);
+  color: var(--dim);
+  background: color-mix(in srgb, var(--panel-2) 55%, transparent);
+  border-radius: 0 6px 6px 0;
+}
+.md-quote:last-child { margin-bottom: 0; }
+.md-hr { border: 0; border-top: 1px solid var(--line); margin: 10px 0; }
+.md-table-wrap { overflow-x: auto; margin: 8px 0; }
+.md-table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+.md-table th, .md-table td { border: 1px solid var(--line); padding: 5px 8px; text-align: left; }
+.md-table th { background: var(--panel-2); color: var(--dim); font-weight: 600; }
+.md-code {
+  margin: 8px 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--panel-2);
+}
+.md-code:last-child { margin-bottom: 0; }
+.md-code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--line-soft);
+  font-size: 11.5px;
+  font-family: var(--mono);
+  color: var(--dim);
+}
+.md-code pre {
+  margin: 0;
+  padding: 10px 12px;
+  overflow-x: auto;
+  font-family: var(--mono);
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: pre;
+}
+.md-code pre code { background: transparent; padding: 0; font-size: inherit; }
 .msg-tools { display: flex; gap: 8px; align-items: center; margin-top: 8px; flex-wrap: wrap; }
 details.reasoning {
   border: 1px dashed var(--line);
@@ -239,13 +534,200 @@ details.reasoning .reason-body {
   overflow: auto;
 }
 .turn-stats { font-size: 12px; color: var(--faint); font-family: var(--mono); }
-.composer { display: flex; flex-direction: column; gap: 8px; }
+.composer { display: flex; flex-direction: column; gap: 8px; position: relative; transition: border-color .15s ease, background .15s ease; }
+.composer.drag-over {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 30%, transparent);
+}
+.composer-drop-hint {
+  padding: 8px 12px;
+  border: 1px dashed var(--accent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel-2));
+  color: var(--text);
+  font-size: 12.5px;
+  text-align: center;
+}
 .composer textarea { min-height: 76px; resize: vertical; }
 .composer-row { display: flex; gap: 8px; align-items: flex-end; flex-wrap: wrap; }
 .composer-row textarea { flex: 1 1 260px; }
+.composer-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--faint); }
+.composer-hint { font-family: var(--mono); font-size: 12px; color: var(--dim); }
+.composer-foot .chk { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; color: var(--dim); }
+.vision-note {
+  font-size: 11.5px;
+  color: var(--faint);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.vision-note code { font-size: 11px; }
+.attach-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  background: var(--panel-2);
+  font-size: 12.5px;
+  color: var(--dim);
+}
+.attach-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  font-family: var(--mono);
+  color: var(--faint);
+}
+.attach-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: stretch;
+}
+.attach-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  max-width: 280px;
+}
+.attach-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.attach-name {
+  font-size: 12.5px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 150px;
+}
+.attach-sub {
+  font-size: 11px;
+  font-family: var(--mono);
+  color: var(--faint);
+}
+.attach-ext {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 36px;
+  height: 36px;
+  padding: 0 6px;
+  border-radius: 6px;
+  background: var(--chip);
+  border: 1px solid var(--line);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--accent);
+  text-transform: uppercase;
+  flex: none;
+}
+.attach-thumb { height: 44px; width: 44px; object-fit: cover; border-radius: 6px; border: 1px solid var(--line); flex: none; cursor: zoom-in; }
+.img-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: rgba(5, 8, 14, .86);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 20px;
+}
+.img-lightbox img {
+  max-width: min(94vw, 1200px);
+  max-height: 82vh;
+  width: auto;
+  height: auto;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+.img-lightbox-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: #e8edf4;
+  font-size: 13px;
+  font-family: var(--mono);
+}
 .opts { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: 12.5px; color: var(--dim); }
 .opts select { width: auto; min-height: 32px; padding: 4px 8px; font-size: 13px; }
 .opts .chk { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; }
+.agent-bar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding-bottom: 8px; border-bottom: 1px solid var(--line-soft);
+}
+.ag-modes { display: inline-flex; gap: 4px; }
+.ag-modes button[aria-pressed="true"] {
+  background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600;
+}
+.ag-ws { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--dim); }
+.ag-ws select { width: auto; min-height: 28px; padding: 3px 8px; font-size: 12.5px; }
+.ag-events { display: flex; flex-direction: column; gap: 8px; margin-bottom: 8px; }
+details.ag-tool {
+  border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px;
+  background: color-mix(in srgb, var(--panel-2) 70%, transparent);
+}
+summary.ag-tool-sum {
+  cursor: pointer; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.5px;
+}
+.ag-tag {
+  font-family: var(--mono); font-size: 10.5px; font-weight: 700; letter-spacing: .5px;
+  padding: 1px 6px; border-radius: 5px; background: var(--chip); border: 1px solid var(--line); color: var(--accent);
+}
+.ag-tool-name { font-family: var(--mono); font-weight: 600; color: var(--text); }
+.ag-tool-arg { font-family: var(--mono); color: var(--dim); overflow-wrap: anywhere; flex: 1 1 auto; }
+.ag-tool-st { margin-left: auto; }
+.ag-tool-body { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.ag-sub-k { font-size: 11px; text-transform: uppercase; letter-spacing: .5px; color: var(--faint); }
+pre.ag-pre {
+  margin: 0; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--line-soft);
+  background: var(--bg); font-size: 12px; max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.ag-ask {
+  border: 1px solid color-mix(in srgb, var(--warn) 65%, var(--line)); border-radius: 8px;
+  padding: 10px 12px; background: color-mix(in srgb, var(--warn) 8%, var(--panel));
+  display: flex; flex-direction: column; gap: 8px;
+}
+.ag-ask-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; }
+.ag-diff {
+  border: 1px solid var(--line-soft); border-radius: 6px; background: var(--bg);
+  font-family: var(--mono); font-size: 12px; max-height: 280px; overflow: auto; padding: 6px 0;
+}
+.ag-diff-ln { padding: 0 10px; white-space: pre; }
+.ag-diff-ln.hdr { color: var(--dim); font-weight: 600; }
+.ag-diff-ln.hunk { color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.ag-diff-ln.add { color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent); }
+.ag-diff-ln.del { color: var(--bad); background: color-mix(in srgb, var(--bad) 12%, transparent); }
+.ag-ask-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ag-ask-meta { font-size: 12px; color: var(--dim); font-family: var(--mono); }
+.ag-ask-meta.ok { color: var(--ok); }
+.ag-ask-meta.bad { color: var(--bad); }
+.ag-notice {
+  font-size: 12.5px; color: var(--warn); padding: 6px 10px; border-radius: 6px;
+  border: 1px dashed color-mix(in srgb, var(--warn) 55%, var(--line));
+}
+.skills-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; color: var(--dim); }
+.skills-lbl { font-size: 11px; text-transform: uppercase; letter-spacing: .5px; color: var(--faint); font-family: var(--mono); }
+.skills-chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.skill-chip { min-height: 28px; padding: 2px 10px; font-size: 12px; border-radius: 999px; border: 1px solid var(--line); background: var(--chip); color: var(--dim); cursor: pointer; }
+.skill-chip[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+.used-skills { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.used-skill-pill { text-transform: none; letter-spacing: 0; color: var(--accent); border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
 .caret { display: inline-block; width: 7px; height: 15px; background: var(--accent); vertical-align: -2px; animation: blink 1s steps(2, start) infinite; }
 @keyframes blink { 50% { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .caret { animation: none; } }
@@ -276,7 +758,7 @@ table.models { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 table.models th, table.models td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line-soft); }
 table.models th { color: var(--faint); font-size: 11.5px; text-transform: uppercase; letter-spacing: .5px; }
 
-/* ---- model picker (item 5 §5.4) ---- */
+/* ---- model picker ---- */
 .hw-banner { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-bottom: 12px; }
 .pills { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
 .pills button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
@@ -318,6 +800,67 @@ pre.snippet-body {
   white-space: pre;
 }
 
+/* ---- metrics tab: live charts, plain SVG drawn by this page (no library) ---- */
+:root {
+  --mx-s1: #338ced; --mx-s2: #e76624; --mx-s3: #00a888; --mx-s4: #d28e05;
+  --mx-s5: #e24d8b; --mx-s6: #0aac23; --mx-s7: #9887ef; --mx-s8: #eb6263;
+}
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    --mx-s1: #257de0; --mx-s2: #f47230; --mx-s3: #00b894; --mx-s4: #f2a600;
+    --mx-s5: #ee7fac; --mx-s6: #008a17; --mx-s7: #6a4ce2; --mx-s8: #ec4647;
+  }
+}
+[data-theme="light"] {
+  --mx-s1: #257de0; --mx-s2: #f47230; --mx-s3: #00b894; --mx-s4: #f2a600;
+  --mx-s5: #ee7fac; --mx-s6: #008a17; --mx-s7: #6a4ce2; --mx-s8: #ec4647;
+}
+.mx-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(440px, 1fr)); gap: var(--gap); margin-top: 18px; }
+.mx-chart { display: flex; flex-direction: column; gap: 6px; min-width: 0; margin: 0; }
+.mx-chart h3 { margin: 0; font-size: 14px; }
+.mx-sub { font-size: 12px; color: var(--dim); margin: 0; }
+.mx-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--dim); min-height: 18px; }
+.mx-key { display: inline-flex; align-items: center; gap: 6px; }
+.mx-sw { display: inline-block; width: 14px; height: 0; border-top: 2px solid var(--text); border-radius: 1px; }
+.mx-plot { position: relative; width: 100%; }
+.mx-plot svg { display: block; width: 100%; overflow: visible; }
+.mx-plot svg:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.mx-chart.stale .mx-plot { opacity: .55; }
+.mx-gridline { stroke: var(--line-soft); stroke-width: 1; shape-rendering: crispEdges; }
+.mx-baseline { stroke: var(--line); stroke-width: 1; shape-rendering: crispEdges; }
+.mx-tick { fill: var(--faint); font-size: 11px; font-family: var(--sans); font-variant-numeric: tabular-nums; }
+.mx-endval { fill: var(--dim); font-size: 11px; font-family: var(--sans); font-variant-numeric: tabular-nums; }
+.mx-note { fill: var(--faint); font-size: 12px; font-family: var(--sans); }
+.mx-line { fill: none; stroke: var(--text); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.mx-dot { fill: var(--text); stroke: var(--panel); stroke-width: 2; }
+.mx-ref { stroke: var(--dim); stroke-width: 1.5; stroke-dasharray: 6 4; }
+.mx-reflabel { fill: var(--dim); font-size: 11px; font-family: var(--sans); }
+.mx-cross { stroke: var(--faint); stroke-width: 1; shape-rendering: crispEdges; }
+.mx-hit { fill: transparent; cursor: crosshair; }
+.mx-line.c1 { stroke: var(--mx-s1); } .mx-dot.c1 { fill: var(--mx-s1); } .mx-sw.c1 { border-top-color: var(--mx-s1); }
+.mx-line.c2 { stroke: var(--mx-s2); } .mx-dot.c2 { fill: var(--mx-s2); } .mx-sw.c2 { border-top-color: var(--mx-s2); }
+.mx-line.c3 { stroke: var(--mx-s3); } .mx-dot.c3 { fill: var(--mx-s3); } .mx-sw.c3 { border-top-color: var(--mx-s3); }
+.mx-line.c4 { stroke: var(--mx-s4); } .mx-dot.c4 { fill: var(--mx-s4); } .mx-sw.c4 { border-top-color: var(--mx-s4); }
+.mx-line.c5 { stroke: var(--mx-s5); } .mx-dot.c5 { fill: var(--mx-s5); } .mx-sw.c5 { border-top-color: var(--mx-s5); }
+.mx-line.c6 { stroke: var(--mx-s6); } .mx-dot.c6 { fill: var(--mx-s6); } .mx-sw.c6 { border-top-color: var(--mx-s6); }
+.mx-line.c7 { stroke: var(--mx-s7); } .mx-dot.c7 { fill: var(--mx-s7); } .mx-sw.c7 { border-top-color: var(--mx-s7); }
+.mx-line.c8 { stroke: var(--mx-s8); } .mx-dot.c8 { fill: var(--mx-s8); } .mx-sw.c8 { border-top-color: var(--mx-s8); }
+.mx-tip {
+  position: absolute; top: 4px; left: 0; z-index: 3; pointer-events: none;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow);
+  padding: 7px 10px; font-size: 12px; min-width: 130px;
+}
+.mx-tip .mx-when { color: var(--faint); margin-bottom: 4px; white-space: nowrap; }
+.mx-tip .mx-row { display: flex; align-items: center; gap: 7px; white-space: nowrap; }
+.mx-tip .mx-row b { color: var(--text); font-weight: 650; font-variant-numeric: tabular-nums; }
+.mx-tip .mx-row span { color: var(--dim); }
+.mx-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0 0; }
+.mx-bar .mx-gap { flex: 1 1 auto; }
+button.mx-view[aria-pressed="true"] { border-color: var(--accent); color: var(--text); font-weight: 650; }
+details.mx-table > summary { cursor: pointer; font-size: 12px; color: var(--dim); }
+details.mx-table table { margin-top: 6px; font-variant-numeric: tabular-nums; }
+.mx-scroll { overflow-x: auto; max-width: 100%; }
+
 /* ---- footer ---- */
 .app-footer {
   padding: 14px 16px 20px;
@@ -327,7 +870,12 @@ pre.snippet-body {
   border-top: 1px solid var(--line-soft);
 }
 
-/* ---- responsive: stacked header, larger tap targets ---- */
+/* ---- responsive ---- */
+@media (max-width: 860px) {
+  .chat-shell { grid-template-columns: minmax(0, 1fr); }
+  .chat-sidebar { position: static; max-height: 360px; }
+  .chat-list { max-height: 200px; }
+}
 @media (max-width: 768px) {
   :root { --pad: 12px; --gap: 10px; --tap: 44px; }
   .app-header { flex-direction: column; align-items: stretch; gap: 8px; }
@@ -337,19 +885,18 @@ pre.snippet-body {
   .tabs { justify-content: flex-start; overflow-x: auto; }
   .tabs button { flex: 1 0 auto; min-height: 44px; }
   button { min-height: 44px; }
-  /* button.tiny / .opts select outrank the bare `button` rule above, so they
-     need their own >=44px override or touch targets stay 28-32px on phones. */
   button.tiny { min-height: 44px; padding: 9px 11px; }
-  select, input[type="text"], input[type="password"] { min-height: 44px; }
-  .opts select { min-height: 44px; padding: 8px 10px; }
-  .opts .chk { min-height: 44px; }
+  select, input[type="text"], input[type="password"], input[type="search"] { min-height: 44px; }
+  .opts select, .settings-row select { min-height: 44px; padding: 8px 10px; }
+  .opts .chk, .composer-foot .chk { min-height: 44px; }
+  .ag-ws select { min-height: 44px; padding: 8px 10px; }
+  .ag-ask-actions button { flex: 1 1 120px; }
   .composer-row { flex-direction: column; align-items: stretch; }
   .composer-row textarea { flex: 1 1 auto; }
   .composer-row button { width: 100%; }
   .card-grid { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
+  .mx-grid { grid-template-columns: 1fr; }
   .msg-body { font-size: 15px; }
-  /* long snippet lines wrap on phones instead of hiding past the edge
-     (class selector so it outranks the base pre.snippet-body {white-space:pre}) */
   pre.snippet-body { white-space: pre-wrap; overflow-wrap: anywhere; }
 }
 </style>
@@ -376,10 +923,14 @@ pre.snippet-body {
   <section class="gate card" id="auth-gate" aria-labelledby="auth-title">
     <h2 id="auth-title">Enter the B-Line API key</h2>
     <p class="gate-note">
-      The key lives in the file the installer printed (see <span class="mono">key_file_path</span> on the
-      Setup tab once you are in). It is kept in <span class="mono">this browser tab only</span> and is sent
-      only to this local endpoint &mdash; never to any other host, never written to disk by this page.
+      Your key lives in <code>~/.local/share/bline/api-key</code> (or <code>$BLINE_HOME/api-key</code>).
+      It is kept in <span class="mono">this browser tab only</span> and sent only to this local endpoint
+      &mdash; never to any other host, never written to disk by this page, and never placed in URLs.
     </p>
+    <div class="gate-cmd">
+      <code id="key-cmd-text">cat ~/.local/share/bline/api-key</code>
+      <button type="button" id="copy-key-cmd" class="tiny ghost">Copy command</button>
+    </div>
     <div class="field">
       <input type="password" id="key-input" autocomplete="off" spellcheck="false"
              autocapitalize="off" autocorrect="off" aria-label="API key" placeholder="paste the key">
@@ -393,32 +944,132 @@ pre.snippet-body {
     <nav class="tabs" role="tablist" aria-label="B-Line sections">
       <button type="button" role="tab" id="tab-chat" aria-controls="panel-chat" aria-selected="true">Chat</button>
       <button type="button" role="tab" id="tab-status" aria-controls="panel-status" aria-selected="false">Status</button>
+      <button type="button" role="tab" id="tab-metrics" aria-controls="panel-metrics" aria-selected="false">Metrics</button>
       <button type="button" role="tab" id="tab-setup" aria-controls="panel-setup" aria-selected="false">Setup</button>
       <button type="button" role="tab" id="tab-models" aria-controls="panel-models" aria-selected="false">Models</button>
+      <button type="button" role="tab" id="tab-bench" aria-controls="panel-bench" aria-selected="false">Benchmark</button>
     </nav>
 
     <!-- Chat panel -->
-    <section class="chat-wrap" id="panel-chat" role="tabpanel" aria-labelledby="tab-chat" tabindex="0">
-      <div class="chat-log" id="chat-log" aria-live="polite"></div>
-      <div class="composer card">
-        <div class="opts">
-          <label for="model-select">Model</label>
-          <select id="model-select" aria-label="Model"></select>
-          <label for="effort-select">Reasoning</label>
-          <select id="effort-select" aria-label="Reasoning effort">
-            <option value="minimal">minimal</option>
-            <option value="low">low</option>
-            <option value="medium" selected>medium</option>
-            <option value="high">high</option>
-          </select>
-          <span class="chk"><input type="checkbox" id="thinking-chk" checked> <label for="thinking-chk">Thinking</label></span>
+    <section id="panel-chat" role="tabpanel" aria-labelledby="tab-chat" tabindex="0">
+      <div class="chat-shell" id="chat-shell">
+        <aside class="chat-sidebar" id="chat-sidebar" aria-label="Conversation history">
+          <div class="sidebar-top">
+            <button type="button" id="new-chat-btn" class="tiny primary">+ New chat</button>
+            <span class="chip" id="chat-storage-badge">Local</span>
+          </div>
+          <div class="sidebar-search">
+            <input type="search" id="chat-search-input" placeholder="Search chats..." aria-label="Search conversations">
+            <button type="button" id="chat-search-clear" class="tiny ghost" hidden aria-label="Clear search">Clear</button>
+          </div>
+          <div class="chat-list" id="chat-list" role="list"></div>
+          <div class="sidebar-foot">
+            <button type="button" id="import-chat-btn" class="tiny ghost">Import JSON</button>
+            <input type="file" id="import-chat-input" accept=".json,application/json" hidden>
+            <button type="button" id="export-all-btn" class="tiny ghost">Export all</button>
+            <button type="button" id="clear-history-btn" class="tiny danger">Clear all</button>
+          </div>
+        </aside>
+
+        <div class="chat-main">
+          <div class="chat-head">
+            <button type="button" id="sidebar-toggle-btn" class="tiny ghost" aria-expanded="true" aria-controls="chat-sidebar">Chats</button>
+            <span class="chat-title" id="chat-title-text" title="Click to rename">New chat</span>
+            <span class="chat-bar-gap"></span>
+            <div class="ctx-meter" id="ctx-meter">
+              <span id="ctx-meter-label">Context ready</span>
+              <div class="kvbar" id="ctx-meter-bar" hidden><span id="ctx-meter-fill"></span></div>
+            </div>
+            <button type="button" id="chat-settings-btn" class="tiny ghost" aria-expanded="false" aria-controls="chat-settings-panel">Prompt &amp; settings</button>
+            <button type="button" id="export-md-btn" class="tiny ghost">Export .md</button>
+            <button type="button" id="export-json-btn" class="tiny ghost">Export .json</button>
+          </div>
+
+          <div class="chat-settings card" id="chat-settings-panel" hidden>
+            <div class="settings-row">
+              <label for="preset-select">Preset</label>
+              <select id="preset-select" aria-label="Prompt preset"></select>
+              <button type="button" id="save-preset-btn" class="tiny">Save preset</button>
+              <button type="button" id="reset-preset-btn" class="tiny ghost">Reset</button>
+              <button type="button" id="delete-preset-btn" class="tiny danger" disabled>Delete preset</button>
+            </div>
+            <div class="preset-save-row" id="preset-save-row" hidden>
+              <input type="text" id="preset-name-input" placeholder="Preset name (e.g. Rust tutor)" aria-label="New preset name" maxlength="80">
+              <button type="button" id="preset-save-confirm" class="tiny primary">Save</button>
+              <button type="button" id="preset-save-cancel" class="tiny ghost">Cancel</button>
+            </div>
+            <label for="system-prompt-input" class="muted">System prompt (per chat)</label>
+            <textarea id="system-prompt-input" rows="3" placeholder="Optional instructions sent as the system message..."></textarea>
+            <div class="sampling-grid">
+              <div class="sampling-field">
+                <label for="param-temperature">Temperature (0-2)</label>
+                <input type="text" id="param-temperature" inputmode="decimal" placeholder="default">
+              </div>
+              <div class="sampling-field">
+                <label for="param-top-p">Top-p (0-1)</label>
+                <input type="text" id="param-top-p" inputmode="decimal" placeholder="default">
+              </div>
+              <div class="sampling-field">
+                <label for="param-max-tokens">Max tokens</label>
+                <input type="text" id="param-max-tokens" inputmode="numeric" placeholder="default">
+              </div>
+            </div>
+            <p class="kv-hint">Keeping the system prompt and first user message steady lets B-Line's sticky router reuse KV prefix cache.</p>
+          </div>
+
+          <div class="chat-log" id="chat-log" aria-live="polite"></div>
+
+          <div class="composer card" id="chat-composer">
+            <div class="composer-drop-hint" id="composer-drop-hint" hidden>
+              Drop PNG, JPEG, or WebP images (up to 6 MiB, max 4) or UTF-8 text/code files (up to 512 KiB)
+            </div>
+            <div class="opts">
+              <label for="model-select">Model</label>
+              <select id="model-select" aria-label="Model"></select>
+              <label for="effort-select">Reasoning</label>
+              <select id="effort-select" aria-label="Reasoning effort">
+                <option value="off">off</option>
+                <option value="low">low</option>
+                <option value="high" selected>high</option>
+                <option value="xhigh">xhigh</option>
+              </select>
+              <button type="button" id="attach-file-btn" class="tiny ghost" title="Attach UTF-8 text or code files (up to 512 KiB, max 4 per message)">Attach file</button>
+              <input type="file" id="file-input" multiple hidden>
+              <button type="button" id="attach-btn" class="tiny ghost" disabled aria-disabled="true" title="Vision is off on this server. Start with XEN_VISION=1 on a vision-capable model to attach images.">Attach image</button>
+              <input type="file" id="image-input" accept="image/png,image/jpeg,image/webp" multiple hidden>
+              <span class="vision-note" id="vision-note">Vision off &mdash; start with <code>XEN_VISION=1</code></span>
+            </div>
+            <div id="agent-composer-slot">
+              <div class="agent-bar" id="agent-bar" hidden>
+                <div class="ag-modes" role="group" aria-label="Chat and agent mode">
+                  <button type="button" class="tiny ghost" id="mode-chat" aria-pressed="true">Chat</button>
+                  <button type="button" class="tiny ghost" id="mode-plan" aria-pressed="false">Plan</button>
+                  <button type="button" class="tiny ghost" id="mode-ask" aria-pressed="false">Ask</button>
+                </div>
+                <span class="ag-ws" id="agent-ws-wrap" hidden>
+                  <label for="agent-ws-select">Workspace</label>
+                  <select id="agent-ws-select" aria-label="Workspace"></select>
+                </span>
+                <span class="badge" id="agent-mode-hint">Plain chat (no tools)</span>
+              </div>
+              <div class="skills-bar" id="skills-bar" hidden>
+                <span class="skills-lbl">Skills</span>
+                <div class="skills-chips" id="skills-chips" role="group" aria-label="Read-only SKILL.md chips"></div>
+              </div>
+            </div>
+            <div class="attach-preview" id="attach-preview" hidden></div>
+            <div class="composer-row">
+              <textarea id="prompt-input" rows="3" placeholder="Ask the local model&hellip; (Ctrl+Enter to send)" aria-label="Prompt"></textarea>
+              <button type="button" id="send-btn" class="primary">Send</button>
+              <button type="button" id="stop-btn" disabled>Stop</button>
+            </div>
+            <div class="composer-foot">
+              <span class="composer-hint" id="composer-hint">Ctrl+Enter to send</span>
+              <span class="chk"><input type="checkbox" id="enter-send-chk"> <label for="enter-send-chk">Enter sends</label></span>
+            </div>
+            <p class="msg-line" id="chat-msg" role="status" aria-live="polite"></p>
+          </div>
         </div>
-        <div class="composer-row">
-          <textarea id="prompt-input" rows="3" placeholder="Ask the local model&hellip;" aria-label="Prompt"></textarea>
-          <button type="button" id="send-btn" class="primary">Send</button>
-          <button type="button" id="stop-btn" disabled>Stop</button>
-        </div>
-        <p class="msg-line" id="chat-msg" role="status" aria-live="polite"></p>
       </div>
     </section>
 
@@ -439,6 +1090,34 @@ pre.snippet-body {
       </div>
     </section>
 
+    <!-- Metrics panel -->
+    <section id="panel-metrics" role="tabpanel" aria-labelledby="tab-metrics" tabindex="0" hidden>
+      <div class="card">
+        <h2>Live metrics</h2>
+        <p class="muted">
+          Live: the last 10 minutes, one reading every 2 s. Last hour: one reading every 10 s. From
+          <span class="mono">GET /ui/api/metrics</span> (read-only): the copies' own <span class="mono">/metrics</span>
+          (latency percentiles are worked out from the changes in its histograms) and the cards' sensors. The server takes
+          readings only while this tab is open (it stops 30 s after the last look), so the hour view holds only the time
+          this page was being watched; the charts pause while the browser tab is hidden.
+        </p>
+        <div class="mx-bar">
+          <button type="button" class="tiny mx-view" id="mx-view-live" aria-pressed="true">Last 10 min</button>
+          <button type="button" class="tiny mx-view" id="mx-view-hour" aria-pressed="false">Last hour</button>
+          <span class="mx-gap"></span>
+          <button type="button" class="tiny" id="mx-dl-csv">Download CSV</button>
+          <button type="button" class="tiny" id="mx-dl-json">Download JSON</button>
+        </div>
+        <div class="card-grid" id="mx-tiles"></div>
+        <p class="msg-line" id="mx-msg" role="status" aria-live="polite"></p>
+      </div>
+      <div class="mx-grid" id="mx-charts"></div>
+      <div class="card section-space">
+        <h2>Cards now</h2>
+        <div id="mx-cards" class="mx-scroll"><p class="muted">Not loaded yet.</p></div>
+      </div>
+    </section>
+
     <!-- Setup panel -->
     <section id="panel-setup" role="tabpanel" aria-labelledby="tab-setup" tabindex="0" hidden>
       <div class="card">
@@ -447,6 +1126,13 @@ pre.snippet-body {
           Endpoints and the key <em>file path</em> only. The key itself is read from the file by your own
           shell or Python process &mdash; it is never pasted into these snippets, never stored by this page,
           and never sent anywhere except this local endpoint.
+        </p>
+        <p class="muted" id="setup-connect-note">
+          <strong>Connect your tools:</strong> point OpenAI-compatible coding tools and chat clients
+          (Codex CLI, OpenCode, Cline, Continue, Open WebUI, Aider, or Claude Code via a local
+          Anthropic-to-OpenAI proxy) at <span class="mono">api_base_url</span> below and read the
+          Bearer key from <span class="mono">key_file_path</span> (never in URLs or logs).
+          Copy-paste setups: <span class="mono">docs/connect.md</span> in the B-Line repository.
         </p>
         <div class="setup-meta" id="setup-meta"></div>
         <div id="setup-snippets"></div>
@@ -476,1231 +1162,46 @@ pre.snippet-body {
         <div id="model-list-wrap"><p class="muted">Not loaded yet.</p></div>
       </div>
     </section>
+
+    <!-- Benchmark panel -->
+    <section id="panel-bench" role="tabpanel" aria-labelledby="tab-bench" tabindex="0" hidden>
+      <div class="card">
+        <h2>Benchmark</h2>
+        <p class="muted">
+          Runs <span class="mono">xenithium-bench</span>'s quick suite against this endpoint (about 3 minutes: decode,
+          1 / 4 / 8 users at once, prompt reads to 32K, decode at 32K). It sends real requests, so anyone else using the
+          server sees it slower meanwhile. That is all this tab can do: start, stop, and read the results
+          (<span class="mono">POST / GET /ui/api/bench</span>).
+        </p>
+        <div class="models-tools">
+          <button type="button" id="bench-start">Run the quick benchmark</button>
+          <button type="button" id="bench-stop" class="ghost" disabled>Stop</button>
+          <button type="button" id="bench-refresh" class="ghost">Refresh</button>
+        </div>
+        <p class="msg-line" id="bench-msg" role="status" aria-live="polite"></p>
+        <pre class="snippet-body" id="bench-log" tabindex="0" hidden></pre>
+      </div>
+      <div class="card section-space">
+        <h2>Results</h2>
+        <div id="bench-results"><p class="muted">No run yet.</p></div>
+      </div>
+    </section>
   </section>
+
+  <div class="img-lightbox" id="img-lightbox" role="dialog" aria-modal="true" aria-label="Image preview" hidden>
+    <img id="lightbox-img" alt="Full image preview">
+    <div class="img-lightbox-bar">
+      <span id="lightbox-caption"></span>
+      <button type="button" id="lightbox-close" class="tiny">Close</button>
+    </div>
+  </div>
 </main>
 
-<footer class="app-footer">B-Line, built on Niluthon's Xenithium · Local only · No telemetry</footer>
-
-<script>
-/* =====================================================================================
-   B-Line single-file UI - Parts 2, 3 and 4.
-   Zero external URLs, zero <script src>, zero stylesheet links, zero eval,
-   zero document.write, zero innerHTML (all DOM built with createElement + textContent).
-
-   Security invariants (see item 2 §2.4 of the task):
-     * the API key is held ONLY in sessionStorage("bline_api_key") for this tab;
-     * the only persisted preference is localStorage("bline_theme");
-     * model / reasoning text is rendered with textContent only;
-     * Client Setup snippets carry the key FILE PATH (key_file_path) and the placeholder
-       <API_KEY_FROM_FILE> - never the key content, and never the browser storage.
-   ===================================================================================== */
-(function () {
-  "use strict";
-
-  /* ------------------------------ endpoints & constants ------------------------------ */
-  var END_MODELS = "/v1/models";
-  var END_CHAT = "/v1/chat/completions";
-  var END_STATUS = "/ui/api/status";
-  var END_PICKER = "/ui/api/models";
-  var END_HEALTH = "/health";
-  var POLL_MS = 2000;          /* §2.6: /ui/api/status polled every 2 s */
-  var MAX_HISTORY = 40;        /* messages kept in the conversation sent to the model */
-  var PLACEHOLDER_KEY_PATH = "<API_KEY_FROM_FILE>";
-  var PLACEHOLDER_BASE = "<API_BASE_URL>";
-
-  /* ------------------------------------ DOM helpers ---------------------------------- */
-  function $(id) { return document.getElementById(id); }
-  function el(tag, cls, text) {
-    var n = document.createElement(tag);
-    if (cls) { n.className = cls; }
-    if (text !== undefined && text !== null) { n.textContent = String(text); }
-    return n;
-  }
-  function clearNode(node) { while (node && node.firstChild) { node.removeChild(node.firstChild); } }
-  function setHidden(node, hidden) {
-    if (!node) { return; }
-    if (hidden) { node.setAttribute("hidden", ""); } else { node.removeAttribute("hidden"); }
-  }
-  function setText(node, text) { if (node) { node.textContent = (text === null || text === undefined) ? "" : String(text); } }
-  function setMsg(node, text, kind) {
-    if (!node) { return; }
-    node.textContent = text || "";
-    node.className = "msg-line" + (kind ? " " + kind : "");
-  }
-  function num(v, digits) {
-    if (v === null || v === undefined || typeof v !== "number" || !isFinite(v)) { return "n/a"; }
-    return v.toFixed(digits === undefined ? 1 : digits);
-  }
-  function intStr(v) {
-    if (v === null || v === undefined || typeof v !== "number" || !isFinite(v)) { return "n/a"; }
-    return String(Math.round(v));
-  }
-  function pct(v) {
-    if (v === null || v === undefined || typeof v !== "number" || !isFinite(v)) { return "n/a"; }
-    return (v * 100).toFixed(1) + "%";
-  }
-
-  /* --------------------------------- key storage ------------------------------------
-     sessionStorage("bline_api_key") is the only place the key lives in the browser.
-     It is never mirrored into a variable that outlives a request, never logged, and
-     never written to the Setup snippets. */
-  function readKey() {
-    try { return sessionStorage.getItem("bline_api_key") || ""; } catch (err) { return ""; }
-  }
-  function storeKey(k) {
-    try { sessionStorage.setItem("bline_api_key", k); return true; } catch (err) { return false; }
-  }
-  function wipeKey() {
-    try { sessionStorage.removeItem("bline_api_key"); } catch (err) { /* storage blocked */ }
-  }
-  function bearer(k) {
-    return { "Authorization": "Bearer " + (k === undefined ? readKey() : k) };
-  }
-
-  /* ------------------------------------- state -------------------------------------- */
-  var state = {
-    authed: false,
-    models: [],
-    model: "",
-    history: [],
-    status: null,
-    statusOk: false,
-    pollTimer: null,
-    healthTimer: null,
-    healthOk: null,
-    inflight: null,     /* AbortController for the running stream */
-    streaming: false
-  };
-
-  /* ================================ Part 2: auth gate ================================ */
-  function setHealth(ok, label) {
-    state.healthOk = ok;
-    var dot = $("health-dot");
-    var txt = $("health-text");
-    if (dot) {
-      dot.className = "health-dot" + (ok === true ? " ok" : (ok === false ? " bad" : ""));
-    }
-    setText(txt, label || (ok === true ? "endpoint up" : (ok === false ? "endpoint unreachable" : "checking")));
-  }
-
-  function checkHealth() {
-    /* /health needs no key on either the router or bline-ui. */
-    fetch(END_HEALTH, { method: "GET", cache: "no-store" }).then(function (resp) {
-      setHealth(resp.ok, resp.ok ? "endpoint up" : "no healthy copy");
-    }).catch(function () {
-      setHealth(false, "endpoint unreachable");
-    });
-  }
-
-  function populateModels(list) {
-    state.models = Array.isArray(list) ? list : [];
-    var sel = $("model-select");
-    clearNode(sel);
-    var i, id;
-    for (i = 0; i < state.models.length; i += 1) {
-      id = modelIdOf(state.models[i]);
-      if (!id) { continue; }
-      sel.appendChild(el("option", null, id));
-    }
-    if (state.models.length === 0) {
-      sel.appendChild(el("option", null, "(no models reported)"));
-      state.model = "";
-    } else {
-      if (!state.model || indexOfId(state.model) < 0) { state.model = modelIdOf(state.models[0]); }
-      sel.value = state.model;
-    }
-    renderModelTable();
-  }
-
-  function modelIdOf(m) {
-    if (typeof m === "string") { return m; }
-    if (m && typeof m.id === "string") { return m.id; }
-    return "";
-  }
-  function indexOfId(id) {
-    var i;
-    for (i = 0; i < state.models.length; i += 1) {
-      if (modelIdOf(state.models[i]) === id) { return i; }
-    }
-    return -1;
-  }
-
-  function renderModelTable() {
-    var wrap = $("model-list-wrap");
-    if (!wrap) { return; }
-    clearNode(wrap);
-    if (state.models.length === 0) {
-      wrap.appendChild(el("p", "muted", "No models returned by " + END_MODELS + "."));
-      return;
-    }
-    var table = el("table", "models");
-    var thead = el("thead");
-    var hrow = el("tr");
-    hrow.appendChild(el("th", null, "Model id"));
-    hrow.appendChild(el("th", null, "Owned by"));
-    hrow.appendChild(el("th", null, "Created"));
-    thead.appendChild(hrow);
-    table.appendChild(thead);
-    var tbody = el("tbody");
-    var i, m, tr;
-    for (i = 0; i < state.models.length; i += 1) {
-      m = state.models[i];
-      tr = el("tr");
-      tr.appendChild(el("td", "mono", modelIdOf(m) || "?"));
-      tr.appendChild(el("td", null, (m && m.owned_by) ? String(m.owned_by) : "-"));
-      tr.appendChild(el("td", null, (m && m.created) ? String(m.created) : "-"));
-      tbody.appendChild(tr);
-    }
-    table.appendChild(tbody);
-    wrap.appendChild(table);
-  }
-
-  /* Verify the typed key with GET /v1/models, then open the app. */
-  function verifyAndUnlock(key) {
-    var btn = $("connect-btn");
-    if (btn) { btn.disabled = true; }
-    setMsg($("gate-msg"), "Checking the key against " + END_MODELS + " ...", null);
-
-    fetch(END_MODELS, { method: "GET", headers: bearer(key), cache: "no-store" }).then(function (resp) {
-      if (resp.status === 401 || resp.status === 403) {
-        setHealth(true, "reachable, key rejected");
-        setMsg($("gate-msg"), "That key was rejected (HTTP " + resp.status + "). Re-enter the key from the " +
-          "file the installer printed - do not add quotes or spaces.", "bad");
-        if (btn) { btn.disabled = false; }
-        return null;
-      }
-      if (!resp.ok) {
-        setHealth(false, "endpoint error");
-        setMsg($("gate-msg"), "Endpoint returned HTTP " + resp.status + " on " + END_MODELS + ".", "bad");
-        if (btn) { btn.disabled = false; }
-        return null;
-      }
-      return resp.json().then(function (data) {
-        var list = (data && Array.isArray(data.data)) ? data.data : [];
-        storeKey(key);
-        state.authed = true;
-        populateModels(list);
-        enterApp();
-        setHealth(true, "endpoint up");
-        startPolling();
-        checkStatusOnce();
-        refreshModels();
-      });
-    }).catch(function () {
-      setHealth(false, "endpoint unreachable");
-      setMsg($("gate-msg"), "Cannot reach this B-Line endpoint. Start the router (multi-copy) or bline-ui.py " +
-        "(single-copy) and reload.", "bad");
-      if (btn) { btn.disabled = false; }
-    });
-  }
-
-  function enterApp() {
-    setHidden($("auth-gate"), true);
-    setHidden($("app"), false);
-    setHidden($("lock-btn"), false);
-    /* verifyAndUnlock() disables the button while checking; never leave it
-       stuck disabled, or a later lock/unlock cycle cannot be submitted. */
-    var btn = $("connect-btn");
-    if (btn) { btn.disabled = false; }
-    var input = $("key-input");
-    if (input) { input.value = ""; }
-    if (state.history.length === 0) {
-      renderSystemMsg("Connected. Model: " + (state.model || "none") + ". Streams come from the local endpoint.");
-    }
-  }
-
-  function lockDown() {
-    stopStream(true);
-    stopPolling();
-    wipeKey();
-    state.authed = false;
-    state.models = [];
-    state.model = "";
-    state.history = [];
-    state.status = null;
-    state.statusOk = false;
-    pk.data = null;
-    pk.filter = "all";
-    renderPicker();
-    setMsg($("models-msg"), "", null);
-    setText($("models-stamp"), "");
-    clearNode($("chat-log"));
-    populateModels([]);
-    clearNode($("summary-cards"));
-    clearNode($("copy-cards"));
-    clearNode($("gpu-cards"));
-    clearNode($("setup-meta"));
-    clearNode($("setup-snippets"));
-    setHidden($("app"), true);
-    setHidden($("lock-btn"), true);
-    setHidden($("auth-gate"), false);
-    /* a disabled connect button swallows the click, so the gate would be
-       unusable after Lock without a page reload */
-    var btn = $("connect-btn");
-    if (btn) { btn.disabled = false; }
-    setMsg($("gate-msg"), "Locked. The key was removed from this tab.", null);
-    checkHealth();
-  }
-
-  /* ========================= Part 3: streaming chat + reasoning ===================== */
-  /* SSE framing algorithm (the Python auditor duplicates exactly this):
-       1. decode each chunk with TextDecoder and append the text to a string buffer, after
-          normalising SSE line terminators (CR LF, and a lone CR, both become LF) so the
-          framing scan has exactly one rule;
-       2. while the buffer contains "\n\n": the event is everything before it, and the
-          buffer becomes everything after it;
-       3. inside one event, split on "\n", drop a trailing "\r", drop lines that start
-          with ":" (keep-alive comments), and collect the value after "data:" minus one
-          optional leading space; join the collected values with "\n";
-       4. a joined value of "[DONE]" ends the stream; anything else is JSON.parse-d and
-          read at choices[0].delta.reasoning / .reasoning_content / .content plus usage.
-     Nothing here ever touches innerHTML, eval or document.write. */
-  function normalizeEol(text) {
-    /* CR LF and a lone CR both become LF so the event scan has one rule. A raw CR cannot
-       occur inside a JSON string literal (it would be escaped there), so this is safe. */
-    return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-  }
-
-  function sseDrain(buf, chunkText) {
-    var out = [];
-    var s = normalizeEol(buf + chunkText);
-    var i;
-    while ((i = s.indexOf("\n\n")) !== -1) {
-      out.push(s.slice(0, i));
-      s = s.slice(i + 2);
-    }
-    return { events: out, rest: s };
-  }
-
-  function sseDataOf(block) {
-    var lines = block.split("\n");
-    var data = [];
-    var i, line;
-    for (i = 0; i < lines.length; i += 1) {
-      line = lines[i];
-      if (line.charAt(line.length - 1) === "\r") { line = line.slice(0, -1); }
-      if (line === "") { continue; }
-      if (line.charAt(0) === ":") { continue; }              /* SSE comment / keep-alive */
-      if (line.indexOf("data:") === 0) {
-        var v = line.slice(5);
-        if (v.charAt(0) === " ") { v = v.slice(1); }
-        data.push(v);
-      }
-    }
-    return data.join("\n");
-  }
-
-  /* Read one SSE payload of a chat stream. Returns a small record of what it carried. */
-  function applySSEPayload(payload) {
-    var rec = { done: false, reasoning: "", content: "", usage: null, finish: "", error: "" };
-    if (payload === "") { return rec; }
-    if (payload === "[DONE]") { rec.done = true; return rec; }
-    var obj;
-    try { obj = JSON.parse(payload); } catch (err) { rec.error = "malformed-json"; return rec; }
-    var choices = (obj && Array.isArray(obj.choices)) ? obj.choices : [];
-    var c0 = choices.length ? choices[0] : null;
-    var delta = (c0 && c0.delta) ? c0.delta : {};
-    if (typeof delta.reasoning === "string") { rec.reasoning = delta.reasoning; }
-    else if (typeof delta.reasoning_content === "string") { rec.reasoning = delta.reasoning_content; }
-    if (typeof delta.content === "string") { rec.content = delta.content; }
-    if (c0 && typeof c0.finish_reason === "string") { rec.finish = c0.finish_reason; }
-    if (obj && obj.usage && typeof obj.usage === "object") { rec.usage = obj.usage; }
-    return rec;
-  }
-
-  /* Build the assistant message DOM: collapsible reasoning + body + tools + stats. */
-  function beginAssistantTurn() {
-    var art = el("article", "msg assistant");
-    var det = el("details", "reasoning");
-    det.setAttribute("hidden", "");
-    var sum = el("summary", null, "Thinking... (0s)");
-    det.appendChild(sum);
-    var reason = el("div", "reason-body");
-    det.appendChild(reason);
-
-    var body = el("div", "msg-body");
-    var textNode = document.createTextNode("");
-    var caret = el("span", "caret");
-    body.appendChild(textNode);
-    body.appendChild(caret);
-
-    var tools = el("div", "msg-tools");
-    tools.setAttribute("hidden", "");
-    var stats = el("span", "turn-stats");
-    tools.appendChild(stats);
-
-    art.appendChild(det);
-    art.appendChild(body);
-    art.appendChild(tools);
-    $("chat-log").appendChild(art);
-
-    return {
-      root: art, details: det, summary: sum, reason: reason, body: body,
-      textNode: textNode, caret: caret,
-      tools: tools, stats: stats,
-      reasoning: "", content: "", usage: null, finish: "",
-      t0: (performance && performance.now ? performance.now() : Date.now()),
-      tFirst: 0
-    };
-  }
-
-  function turnSeconds(turn) {
-    var now = (performance && performance.now ? performance.now() : Date.now());
-    return Math.max(0, (now - turn.t0) / 1000);
-  }
-
-  function appendReasoning(turn, text) {
-    if (!text) { return; }
-    if (turn.reasoning === "") {
-      setHidden(turn.details, false);
-    }
-    turn.reasoning += text;
-    turn.reason.textContent = turn.reasoning;
-    setText(turn.summary, "Thinking... (" + Math.floor(turnSeconds(turn)) + "s)");
-  }
-
-  function appendContent(turn, text) {
-    if (!text) { return; }
-    if (turn.content === "" && !turn.tFirst) { turn.tFirst = turnSeconds(turn); }
-    turn.content += text;
-    /* A single text node whose nodeValue is replaced wholesale: model output is never
-       parsed as markup, and no previous chunk can survive or duplicate. */
-    turn.textNode.nodeValue = turn.content;
-  }
-
-  function finishAssistantTurn(turn, aborted, errorMsg) {
-    if (turn.caret && turn.caret.parentNode) { turn.caret.parentNode.removeChild(turn.caret); }
-    setText(turn.summary, "Thought for " + num(turnSeconds(turn), 1) + "s");
-    setHidden(turn.details, false);
-    setHidden(turn.tools, false);
-
-    var secs = Math.max(turnSeconds(turn), 1e-6);
-    var gen = (turn.usage && typeof turn.usage.completion_tokens === "number")
-      ? turn.usage.completion_tokens : null;
-    var prompt = (turn.usage && typeof turn.usage.prompt_tokens === "number")
-      ? turn.usage.prompt_tokens : null;
-    var tps = gen !== null ? (gen / secs) : null;
-    var bits = [];
-    bits.push("prompt " + (prompt !== null ? prompt : "n/a"));
-    bits.push("completion " + (gen !== null ? gen : turn.content.length));
-    bits.push(num(tps, 1) + " tok/s");
-    bits.push(num(secs, 1) + "s");
-    if (turn.finish) { bits.push("finish: " + turn.finish); }
-    if (aborted) { bits.push("stopped by user"); }
-    turn.stats.textContent = bits.join(" \u00b7 ");
-
-    if (errorMsg) {
-      var err = el("div", "err-line", errorMsg);
-      turn.tools.parentNode.insertBefore(err, turn.tools.nextSibling);
-    }
-    if (turn.reasoning) {
-      turn.tools.appendChild(copyButton(function () { return turn.reasoning; }, "Copy thinking"));
-    }
-    turn.tools.appendChild(copyButton(function () { return turn.content; }, "Copy reply"));
-  }
-
-  function renderSystemMsg(text) {
-    var art = el("article", "msg system");
-    art.appendChild(el("div", "msg-role", "system"));
-    art.appendChild(el("div", "msg-body", text));
-    $("chat-log").appendChild(art);
-  }
-
-  function renderUserMsg(text) {
-    var art = el("article", "msg user");
-    art.appendChild(el("div", "msg-role", "you"));
-    art.appendChild(el("div", "msg-body", text));
-    var tools = el("div", "msg-tools");
-    tools.appendChild(copyButton(function () { return text; }, "Copy"));
-    art.appendChild(tools);
-    $("chat-log").appendChild(art);
-  }
-
-  /* Clipboard with a fallback for non-secure contexts (loopback http). */
-  function copyText(text, btn) {
-    function feedback(okFlag) {
-      if (!btn) { return; }
-      btn.textContent = okFlag ? "Copied" : "Copy failed";
-      setTimeout(function () { btn.textContent = btn.getAttribute("data-label") || "Copy"; }, 1600);
-    }
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(function () { feedback(true); },
-        function () { feedback(legacyCopy(text)); });
-    } else {
-      feedback(legacyCopy(text));
-    }
-  }
-  function legacyCopy(text) {
-    var ta = el("textarea", "copy-helper");
-    ta.value = text;
-    ta.setAttribute("readonly", "");
-    ta.style.position = "fixed";
-    ta.style.top = "-1000px";
-    ta.style.opacity = "0";
-    document.body.appendChild(ta);
-    ta.select();
-    var ok = false;
-    try { ok = document.execCommand("copy"); } catch (err) { ok = false; }
-    document.body.removeChild(ta);
-    return ok;
-  }
-  function copyButton(getText, label) {
-    var b = el("button", "tiny ghost", label || "Copy");
-    b.type = "button";
-    b.setAttribute("data-label", label || "Copy");
-    b.addEventListener("click", function () { copyText(String(getText()), b); });
-    return b;
-  }
-
-  /* Map the UI controls onto the request fields. */
-  function buildChatBody(model, messages) {
-    var body = {
-      model: model,
-      messages: messages,
-      stream: true,
-      stream_options: { include_usage: true }
-    };
-    var effort = $("effort-select") ? $("effort-select").value : "medium";
-    var thinking = $("thinking-chk") ? $("thinking-chk").checked : true;
-    body.enable_thinking = thinking;
-    body.reasoning_effort = thinking ? effort : "minimal";
-    return body;
-  }
-
-  function setBusy(busy) {
-    state.streaming = busy;
-    var send = $("send-btn"), stop = $("stop-btn");
-    if (send) { send.disabled = busy; }
-    if (stop) { stop.disabled = !busy; }
-  }
-
-  function stopStream(silent) {
-    if (state.inflight) {
-      try { state.inflight.abort(); } catch (err) { /* already settled */ }
-    }
-    if (!silent) { setMsg($("chat-msg"), "Stopping the stream ...", null); }
-  }
-
-  function sendChat() {
-    if (state.streaming) { return; }
-    var input = $("prompt-input");
-    var text = input ? input.value.trim() : "";
-    if (!text) { setMsg($("chat-msg"), "Type something first.", "warn"); return; }
-    if (!state.model) { setMsg($("chat-msg"), "No model selected - the endpoint returned no models.", "warn"); return; }
-
-    setMsg($("chat-msg"), "", null);
-    renderUserMsg(text);
-    state.history.push({ role: "user", content: text });
-    if (input) { input.value = ""; }
-
-    var turn = beginAssistantTurn();
-    var ctrl = new AbortController();
-    state.inflight = ctrl;
-    setBusy(true);
-
-    fetch(END_CHAT, {
-      method: "POST",
-      headers: bearer(),
-      body: JSON.stringify(buildChatBody(state.model, state.history.slice(-MAX_HISTORY))),
-      signal: ctrl.signal,
-      cache: "no-store"
-    }).then(function (resp) {
-      if (!resp.ok) {
-        return resp.text().then(function (t) {
-          var m = httpErrorText(resp.status, t);
-          finishAssistantTurn(turn, false, m);
-          if (resp.status === 401) {
-            setMsg($("chat-msg"), "The key was rejected mid-session (401). Lock and re-enter it.", "bad");
-          } else {
-            setMsg($("chat-msg"), m, "bad");
-          }
-          return null;
-        });
-      }
-      if (!resp.body || !resp.body.getReader) {
-        finishAssistantTurn(turn, false, "This browser gave no readable stream body.");
-        return null;
-      }
-      var reader = resp.body.getReader();
-      var decoder = new TextDecoder("utf-8");
-      var buf = "";
-
-      function pump() {
-        return reader.read().then(function (r) {
-          if (r.done) { return true; }
-          var drained = sseDrain(buf, decoder.decode(r.value, { stream: true }));
-          buf = drained.rest;
-          var i, rec;
-          for (i = 0; i < drained.events.length; i += 1) {
-            rec = applySSEPayload(sseDataOf(drained.events[i]));
-            if (rec.error) { continue; }
-            if (rec.usage) { turn.usage = rec.usage; }
-            if (rec.finish) { turn.finish = rec.finish; }
-            appendReasoning(turn, rec.reasoning);
-            appendContent(turn, rec.content);
-          }
-          return false;
-        });
-      }
-
-      function loop() {
-        return pump().then(function (finished) {
-          if (finished) { return; }
-          return loop();
-        });
-      }
-
-      return loop().then(function () {
-        try { decoder.decode(new Uint8Array(0), { stream: false }); } catch (err) { /* flush */ }
-        if (buf !== "") {                        /* trailing event without a blank line */
-          var rec = applySSEPayload(sseDataOf(buf));
-          appendReasoning(turn, rec.reasoning);
-          appendContent(turn, rec.content);
-          if (rec.usage) { turn.usage = rec.usage; }
-          buf = "";
-        }
-        finishAssistantTurn(turn, false, "");
-        state.history.push({ role: "assistant", content: turn.content });
-      });
-    }).catch(function (err) {
-      if (err && (err.name === "AbortError")) {
-        finishAssistantTurn(turn, true, "");
-      } else {
-        finishAssistantTurn(turn, false, "Stream failed: " + (err && err.message ? err.message : String(err)));
-      }
-    }).then(function () {
-      state.inflight = null;
-      setBusy(false);
-    });
-  }
-
-  function httpErrorText(status, bodyText) {
-    var detail = "";
-    if (bodyText) {
-      try {
-        var j = JSON.parse(bodyText);
-        if (j && j.error && j.error.message) { detail = String(j.error.message); }
-      } catch (err) { detail = String(bodyText).slice(0, 200); }
-    }
-    if (status === 401) { return "401 unauthorized - the key is wrong or was rotated."; }
-    if (status === 403) { return "403 forbidden - this key may not use the endpoint."; }
-    if (status === 429) { return "429 all copies are at capacity - try again in a moment."; }
-    if (status === 503) { return "503 no healthy copy right now - check the Status tab."; }
-    return "HTTP " + status + (detail ? " - " + detail : "");
-  }
-
-  /* ===================== Part 4: status dashboard + client setup ==================== */
-  function startPolling() {
-    if (state.pollTimer) { return; }
-    state.pollTimer = setTimeout(pollTick, POLL_MS);
-  }
-  function stopPolling() {
-    if (state.pollTimer) { clearTimeout(state.pollTimer); state.pollTimer = null; }
-  }
-  function pollTick() {
-    state.pollTimer = null;
-    if (!state.authed) { return; }
-    if (document.hidden) { return; }        /* §2.6: never poll while the tab is hidden */
-    checkStatusOnce(function () {
-      if (state.authed && !document.hidden) { state.pollTimer = setTimeout(pollTick, POLL_MS); }
-    });
-  }
-
-  function checkStatusOnce(done) {
-    fetch(END_STATUS, { headers: bearer(), cache: "no-store" }).then(function (resp) {
-      if (resp.status === 401) {
-        state.statusOk = false;
-        setMsg($("status-msg"), "401 on " + END_STATUS + " - lock and re-enter the key.", "bad");
-        if (done) { done(); }
-        return null;
-      }
-      if (!resp.ok) {
-        state.statusOk = false;
-        setMsg($("status-msg"), "Status endpoint returned HTTP " + resp.status +
-          " (this endpoint lands in a later subtask).", "warn");
-        if (done) { done(); }
-        return null;
-      }
-      return resp.json().then(function (payload) {
-        state.status = payload;
-        state.statusOk = true;
-        setMsg($("status-msg"), "Live \u00b7 polled every 2 s \u00b7 schema v" +
-          ((payload && payload.schema_version) !== undefined ? payload.schema_version : "?"), null);
-        renderStatus(payload);
-        renderSetupPanel(payload);
-        if (done) { done(); }
-      });
-    }).catch(function () {
-      state.statusOk = false;
-      setMsg($("status-msg"), "Cannot reach " + END_STATUS + " - the UI is being served without the " +
-        "status endpoint, or the endpoint went down.", "warn");
-      if (done) { done(); }
-    });
-  }
-
-  function statCard(key, value, unit) {
-    var c = el("div", "card stat");
-    c.appendChild(el("div", "k", key));
-    c.appendChild(el("div", "v", value));
-    if (unit) { c.appendChild(el("div", "u", unit)); }
-    return c;
-  }
-
-  function renderStatus(payload) {
-    var p = (payload && typeof payload === "object") ? payload : {};
-    var copies = Array.isArray(p.copies) ? p.copies : [];
-    var upCount = 0, i;
-    for (i = 0; i < copies.length; i += 1) { if (copies[i] && copies[i].up === true) { upCount += 1; } }
-
-    var sum = $("summary-cards");
-    clearNode(sum);
-    sum.appendChild(statCard("Mode", p.mode ? String(p.mode) : "unknown", ""));
-    sum.appendChild(statCard("Healthy copies", upCount + " / " + copies.length, ""));
-    sum.appendChild(statCard("Total decode", num(p.total_decode_tps, 1), "tok/s"));
-    sum.appendChild(statCard("Waiting queue", intStr(p.waiting), "requests"));
-
-    var cc = $("copy-cards");
-    clearNode(cc);
-    if (copies.length === 0) {
-      cc.appendChild(el("p", "muted", "No copies reported by this endpoint."));
-    }
-    for (i = 0; i < copies.length; i += 1) { cc.appendChild(renderCopyCard(copies[i])); }
-
-    renderGpuSection(p.gpus);
-  }
-
-  function renderCopyCard(c) {
-    var copy = (c && typeof c === "object") ? c : {};
-    var card = el("div", "card copy-card");
-
-    var head = el("div", "copy-head");
-    head.appendChild(el("strong", null, copy.name ? String(copy.name) : "copy"));
-    var badge = el("span", "badge " + (copy.up === true ? "up" : "down"),
-      copy.up === true ? "healthy" : "down");
-    head.appendChild(badge);
-    if (copy.up === true && copy.metrics_ok !== true) {
-      head.appendChild(el("span", "badge warn", "metrics unavailable"));
-    }
-    card.appendChild(head);
-
-    if (copy.up !== true) {
-      if (copy.last_error) { card.appendChild(el("div", "err-line", String(copy.last_error))); }
-      card.appendChild(el("div", "kv-text", "url: " + (copy.url ? String(copy.url) : "n/a")));
-      return card;
-    }
-
-    if (copy.metrics_ok !== true) {
-      card.appendChild(el("div", "kv-text",
-        "decode tps n/a \u00b7 kv n/a \u00b7 prefix n/a (scrape failed for this copy)"));
-      if (copy.last_error) { card.appendChild(el("div", "err-line", String(copy.last_error))); }
-      return card;
-    }
-
-    var grid = el("div", "card-grid");
-    grid.appendChild(statCard("Decode", num(copy.decode_tps, 1), "tok/s"));
-    grid.appendChild(statCard("Running", intStr(copy.running) + " / " + intStr(copy.slots),
-      "inflight " + intStr(copy.inflight)));
-    grid.appendChild(statCard("Prefix hit", pct(copy.prefix_hit_rate), ""));
-    grid.appendChild(statCard("RSS", num(copy.rss_gib, 1), "GiB"));
-    card.appendChild(grid);
-
-    var bar = el("div", "kvbar");
-    var fill = el("span");
-    var perc = (typeof copy.kv_used_perc === "number" && isFinite(copy.kv_used_perc)) ? copy.kv_used_perc : 0;
-    fill.style.width = Math.max(0, Math.min(100, perc * 100)).toFixed(1) + "%";
-    if (perc >= 0.9) { fill.className = "full"; } else if (perc >= 0.75) { fill.className = "hot"; }
-    bar.appendChild(fill);
-    card.appendChild(bar);
-    card.appendChild(el("div", "kv-text", "KV " + pct(copy.kv_used_perc) + " \u00b7 " +
-      intStr(copy.kv_used_tokens) + " / " + intStr(copy.kv_pool_tokens) + " tokens"));
-
-    if (copy.last_error) { card.appendChild(el("div", "err-line", String(copy.last_error))); }
-    return card;
-  }
-
-  function renderGpuSection(gpus) {
-    var wrap = $("gpu-cards");
-    if (!wrap) { return; }
-    clearNode(wrap);
-    if (!Array.isArray(gpus) || gpus.length === 0) {
-      wrap.appendChild(el("p", "muted", "Card sensors not exposed here"));
-      return;
-    }
-    var i, g, card, grid;
-    for (i = 0; i < gpus.length; i += 1) {
-      g = (gpus[i] && typeof gpus[i] === "object") ? gpus[i] : {};
-      card = el("div", "card copy-card");
-      card.appendChild(el("div", "copy-head", "card " + (g.card !== undefined ? g.card : "?") +
-        " \u00b7 " + (g.bdf ? String(g.bdf) : "no BDF")));
-      grid = el("div", "card-grid");
-      grid.appendChild(statCard("Package", num(g.temp_pkg_c, 1), "\u00b0C"));
-      grid.appendChild(statCard("VRAM", num(g.temp_vram_c, 1), "\u00b0C"));
-      grid.appendChild(statCard("Power", num(g.power_w, 1), (g.cap_w !== null && g.cap_w !== undefined)
-        ? "W of " + num(g.cap_w, 0) + " W cap" : "W"));
-      grid.appendChild(statCard("Fan", intStr(g.fan_rpm), "rpm"));
-      card.appendChild(grid);
-      wrap.appendChild(card);
-    }
-  }
-
-  /* ------------------------------ Client Setup tab ----------------------------------
-     Templates below carry the key FILE PATH (key_file_path from /ui/api/status) and the
-     placeholder <API_KEY_FROM_FILE>. They never reference browser storage and never carry
-     key material. The curl form uses shell-internal $(cat ...) expansion: no printf
-     subprocess with the key in argv. */
-  function keyPathForDisplay(payload) {
-    var p = (payload && typeof payload === "object" && typeof payload.key_file_path === "string"
-      && payload.key_file_path) ? payload.key_file_path : PLACEHOLDER_KEY_PATH;
-    return p;
-  }
-  function baseUrlForDisplay(payload) {
-    var b = (payload && typeof payload === "object" && typeof payload.api_base_url === "string"
-      && payload.api_base_url) ? payload.api_base_url : PLACEHOLDER_BASE;
-    return b;
-  }
-
-  function shQuote(v) {
-    return "'" + String(v).replace(/'/g, "'\\''") + "'";
-  }
-
-  function snippetCurl(base, keyPath, model) {
-    return "# The key is read from the file by the shell itself: $(cat ...) is expanded inside\n" +
-      "# the shell, so no helper process carries it and nothing here prints the key.\n" +
-      "# <API_KEY_FROM_FILE> = the path in key_file_path below.\n" +
-      "curl " + base + "/chat/completions \\\n" +
-      "  -H \"Authorization: Bearer $(cat " + shQuote(keyPath) + ")\" \\\n" +
-      "  -H \"Content-Type: application/json\" \\\n" +
-      "  -d '{\"model\":\"" + model + "\"," +
-      "\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]," +
-      "\"stream\":true,\"stream_options\":{\"include_usage\":true}}'\n";
-  }
-
-  function snippetPython(base, keyPath, model) {
-    return "# openai SDK for Python (pip install openai). The key is read from the file at\n" +
-      "# call time: open(...) names the path in key_file_path below - the key value is\n" +
-      "# never hardcoded, never echoed, and never taken from the browser.\n" +
-      "from openai import OpenAI\n" +
-      "\n" +
-      "client = OpenAI(\n" +
-      "    base_url=\"" + base + "\",\n" +
-      "    api_key=open(" + JSON.stringify(String(keyPath)) + ", encoding=\"utf-8\").read().strip(),\n" +
-      ")\n" +
-      "\n" +
-      "stream = client.chat.completions.create(\n" +
-      "    model=" + JSON.stringify(String(model)) + ",\n" +
-      "    messages=[{\"role\": \"user\", \"content\": \"Hello\"}],\n" +
-      "    stream=True,\n" +
-      "    stream_options={\"include_usage\": True},\n" +
-      ")\n" +
-      "\n" +
-      "for chunk in stream:\n" +
-      "    if chunk.choices and chunk.choices[0].delta.content:\n" +
-      "        print(chunk.choices[0].delta.content, end=\"\", flush=True)\n";
-  }
-
-  function snippetSettings(base, keyPath, model) {
-    /* Endpoint description only - a card you can paste into a client config file. */
-    return "{\n" +
-      "  \"base_url\": \"" + base + "\",\n" +
-      "  \"model\": \"" + model + "\",\n" +
-      "  \"key_file\": \"" + keyPath + "\",\n" +
-      "  \"key_file_path_note\": \"read the key from this path at call time; the file is owned by you\",\n" +
-      "  \"stream\": true,\n" +
-      "  \"tls\": false,\n" +
-      "  \"note\": \"loopback endpoint; this card contains no secret\"\n" +
-      "}\n";
-  }
-
-  function buildSetupSnippets(base, keyPath, model) {
-    return [
-      { title: "curl (key read from the file by the shell)", lang: "bash", text: snippetCurl(base, keyPath, model) },
-      { title: "Python client (key read from the file)", lang: "python", text: snippetPython(base, keyPath, model) },
-      { title: "App settings card (no secret inside)", lang: "json", text: snippetSettings(base, keyPath, model) }
-    ];
-  }
-
-  function renderSetupPanel(payload) {
-    var p = (payload && typeof payload === "object") ? payload : {};
-    var base = baseUrlForDisplay(p);
-    var keyPath = keyPathForDisplay(p);
-    var model = state.model || "<MODEL_ID>";
-
-    var meta = $("setup-meta");
-    clearNode(meta);
-    meta.appendChild(metaField("api_base_url", base));
-    meta.appendChild(metaField("key_file_path", keyPath));
-    meta.appendChild(metaField("active model", model));
-    meta.appendChild(metaField("credit", p.credit ? String(p.credit) : "B-Line"));
-
-    var host = $("setup-snippets");
-    clearNode(host);
-    var snips = buildSetupSnippets(base, keyPath, model);
-    var i, block, head, pre;
-    for (i = 0; i < snips.length; i += 1) {
-      block = el("div", "snippet");
-      head = el("div", "snippet-head");
-      head.appendChild(el("h3", null, snips[i].title));
-      head.appendChild(copyButton(function (s) { return function () { return s.text; }; }(snips[i]), "Copy"));
-      block.appendChild(head);
-      pre = el("pre", "snippet-body", snips[i].text);
-      pre.setAttribute("tabindex", "0");
-      block.appendChild(pre);
-      host.appendChild(block);
-    }
-  }
-
-  function metaField(k, v) {
-    var d = el("div");
-    d.appendChild(el("div", "k", k));
-    d.appendChild(el("div", "v", v));
-    return d;
-  }
-
-  /* ========================= Part 5: model picker (item 5 §5.4) =======================
-     GET /ui/api/models (Bearer, read-only) -> hardware banner, filter pills, one card per
-     catalog entry with its fit badge, sizes, cards, measured speeds + doc note, licence
-     note and installed/active chips. "Copy install command" only puts
-     "scripts/bline-ctl.sh models install <id>" on the clipboard via navigator.clipboard;
-     the page itself never installs, downloads or executes anything over HTTP. Everything
-     here renders with createElement + textContent only: zero innerHTML, zero external
-     URLs, no new POST endpoint, no new browser storage. */
-  var FIT_META = {
-    "fits":         { label: "Fits",          cls: "up" },
-    "fits-slower":  { label: "Fits (slower)", cls: "warn" },
-    "needs-disk":   { label: "Needs disk",    cls: "warn" },
-    "does-not-fit": { label: "Does not fit",  cls: "down" }
-  };
-  var PICKER_FILTERS = [
-    { id: "all",       label: "All" },
-    { id: "fits",      label: "Fits my box" },
-    { id: "bline",     label: "B-Line Qwen4" },
-    { id: "xenithium", label: "Other Xenithium" }
-  ];
-  var pk = { data: null, filter: "all", loading: false };
-
-  function gibText(v) {
-    return (typeof v === "number" && isFinite(v)) ? intStr(v) + " GiB" : "?";
-  }
-  function cardSummary(hw) {
-    var cards = (hw && hw.cards) || [];
-    var counts = {}, order = [], i, c, name, vram;
-    for (i = 0; i < cards.length; i += 1) {
-      c = cards[i] || {};
-      name = String(c.model || c.name || "card");
-      vram = (c.card_vram_gib !== undefined) ? c.card_vram_gib : c.vram_gib;
-      if (typeof vram === "number" && isFinite(vram) && name.indexOf("GB") < 0) {
-        name += " (" + intStr(vram) + " GB)";
-      }
-      if (counts[name] === undefined) { counts[name] = 0; order.push(name); }
-      counts[name] += 1;
-    }
-    if (!order.length) { return "no Intel Arc Pro card"; }
-    var out = [];
-    for (i = 0; i < order.length; i += 1) { out.push(counts[order[i]] + " x " + order[i]); }
-    return out.join(", ");
-  }
-  function renderHardwareBanner(hw) {
-    var wrap = $("hw-banner");
-    if (!wrap) { return; }
-    clearNode(wrap);
-    hw = (hw && typeof hw === "object") ? hw : {};
-    var cards = Array.isArray(hw.cards) ? hw.cards : [];
-    var vramTotal = 0, i;
-    for (i = 0; i < cards.length; i += 1) {
-      vramTotal += Number((cards[i] || {}).card_vram_gib) || 0;
-    }
-    var stats = [
-      ["Cards", String(cards.length), cardSummary(hw)],
-      ["VRAM", cards.length ? intStr(vramTotal) + " GB" : "n/a", "sum of the detected cards"],
-      ["RAM available", gibText(hw.ram_available_gib),
-       (hw.ram_total_gib !== undefined && hw.ram_total_gib !== null) ? gibText(hw.ram_total_gib) + " total" : ""],
-      ["Free disk", gibText(hw.disk_free_gib), "where the models land"]
-    ];
-    for (i = 0; i < stats.length; i += 1) {
-      var stat = el("div", "stat");
-      stat.appendChild(el("div", "k", stats[i][0]));
-      stat.appendChild(el("div", "v", stats[i][1]));
-      if (stats[i][2]) { stat.appendChild(el("div", "u", stats[i][2])); }
-      wrap.appendChild(stat);
-    }
-  }
-  function groupOf(entry) {
-    var mode = entry && entry.install_mode;
-    if (mode === "upstream_download") { return "xenithium"; }
-    if (mode === "bline_install_sh") { return "bline"; }
-    return (entry && entry.tier) === "bline" ? "bline" : "xenithium";
-  }
-  function passFilter(entry) {
-    var fit = (entry && entry.fit) || {};
-    if (pk.filter === "fits") { return fit.status === "fits" || fit.status === "fits-slower"; }
-    if (pk.filter === "bline") { return groupOf(entry) === "bline"; }
-    if (pk.filter === "xenithium") { return groupOf(entry) === "xenithium"; }
-    return true;
-  }
-  function sizeLine(entry) {
-    var dl = (entry.download_gib === undefined || entry.download_gib === null)
-      ? "?" : (entry.download_gib_approx ? "~" : "") + intStr(entry.download_gib);
-    var disk = (entry.disk_need_gib === undefined || entry.disk_need_gib === null)
-      ? "?" : intStr(entry.disk_need_gib);
-    return dl + " GB download, " + disk + " GB on disk";
-  }
-  function cardLine(entry) {
-    var supported = Array.isArray(entry.cards_supported) ? entry.cards_supported : [];
-    var ram = entry.ram_gib_by_tp || {};
-    var keys = [], k;
-    for (k in ram) { if (Object.prototype.hasOwnProperty.call(ram, k)) { keys.push(k); } }
-    keys.sort();
-    var floor = [];
-    for (var i = 0; i < keys.length; i += 1) {
-      floor.push(intStr(ram[keys[i]]) + " GiB on " + keys[i] + (keys[i] === "1" ? " card" : " cards"));
-    }
-    var line = "cards " + (supported.length ? supported.join(", ") : "?") + " supported, " +
-      (entry.cards_recommended !== undefined && entry.cards_recommended !== null ? intStr(entry.cards_recommended) : "?") +
-      " recommended, " +
-      (entry.min_vram_per_card_gib !== undefined && entry.min_vram_per_card_gib !== null ? intStr(entry.min_vram_per_card_gib) : "?") +
-      " GB min per card";
-    return floor.length ? line + "; RAM floor " + floor.join(", ") : line;
-  }
-  function plainReason(fit) {
-    var reasons = (fit && fit.reasons) || [];
-    if (reasons.length) { return String(reasons[0]); }
-    var notes = (fit && fit.notes) || [];
-    return notes.length ? String(notes[0]) : "";
-  }
-  function installCmdFor(entry) {
-    var id = (entry && entry.id) ? String(entry.id) : "";
-    return (entry && typeof entry.install_cmd === "string" && entry.install_cmd)
-      ? entry.install_cmd
-      : "cd <your B-Line folder> && scripts/bline-ctl.sh models install " + id;
-  }
-  function modelCard(entry) {
-    var fit = (entry && entry.fit) || {};
-    var meta = FIT_META[fit.status] || { label: String(fit.status || "unknown"), cls: "" };
-    var card = el("article", "model-card");
-    card.appendChild(el("h3", null, entry.name || entry.id || "?"));
-    card.appendChild(el("div", "model-sub", (entry.id || "?") + (entry.variant ? " · " + entry.variant : "")));
-    var chips = el("div", "msg-tools");
-    chips.appendChild(el("span", "badge" + (meta.cls ? " " + meta.cls : ""), meta.label));
-    if (entry.installed) { chips.appendChild(el("span", "chip on", "installed")); }
-    if (entry.active) { chips.appendChild(el("span", "chip live", "active")); }
-    card.appendChild(chips);
-    var reason = plainReason(fit);
-    if (reason) { card.appendChild(el("p", "fit-reason", reason)); }
-    var specs = el("div", "model-specs");
-    specs.appendChild(el("div", null, sizeLine(entry)));
-    specs.appendChild(el("div", null, cardLine(entry)));
-    card.appendChild(specs);
-    var speeds = (entry.measured_speeds && typeof entry.measured_speeds === "object") ? entry.measured_speeds : null;
-    if (speeds) {
-      var sp = el("div", "model-speeds");
-      var k, any = false;
-      for (k in speeds) {
-        if (!Object.prototype.hasOwnProperty.call(speeds, k) || k === "source" || !speeds[k]) { continue; }
-        any = true;
-        sp.appendChild(el("div", null, "measured " + k.replace(/_/g, " ") + ": " + speeds[k]));
-      }
-      if (speeds.source) { sp.appendChild(el("div", "src", "source: " + speeds.source)); }
-      if (any || speeds.source) { card.appendChild(sp); }
-    }
-    if (entry.license_note) {
-      var lic = el("details", "model-lic");
-      lic.appendChild(el("summary", null, "Licence note"));
-      lic.appendChild(el("p", null, entry.license_note));
-      card.appendChild(lic);
-    }
-    var foot = el("div", "model-foot");
-    foot.appendChild(el("code", null, installCmdFor(entry)));
-    foot.appendChild(copyButton(function () { return installCmdFor(entry); }, "Copy install command"));
-    card.appendChild(foot);
-    return card;
-  }
-  function renderPicker() {
-    var grid = $("model-grid");
-    var pills = $("model-pills");
-    var i, btn;
-    if (pills) {
-      clearNode(pills);
-      for (i = 0; i < PICKER_FILTERS.length; i += 1) {
-        btn = el("button", "tiny ghost", PICKER_FILTERS[i].label);
-        btn.type = "button";
-        btn.setAttribute("aria-pressed", pk.filter === PICKER_FILTERS[i].id ? "true" : "false");
-        btn.setAttribute("data-filter", PICKER_FILTERS[i].id);
-        btn.addEventListener("click", function (ev) {
-          pk.filter = ev.currentTarget.getAttribute("data-filter") || "all";
-          renderPicker();
-        });
-        pills.appendChild(btn);
-      }
-    }
-    if (!grid) { return; }
-    clearNode(grid);
-    var data = pk.data;
-    var models = (data && Array.isArray(data.models)) ? data.models : [];
-    renderHardwareBanner(data ? data.hardware : null);
-    if (!models.length) {
-      grid.appendChild(el("p", "muted", pk.data ? "No models in the payload." : "Not loaded yet - press Refresh."));
-      return;
-    }
-    var shown = 0;
-    for (i = 0; i < models.length; i += 1) {
-      if (!passFilter(models[i])) { continue; }
-      shown += 1;
-      grid.appendChild(modelCard(models[i]));
-    }
-    if (!shown) {
-      grid.appendChild(el("p", "muted", "No models match this filter."));
-    }
-  }
-  function refreshModels() {
-    if (!state.authed || pk.loading) { return; }
-    pk.loading = true;
-    var btn = $("models-refresh");
-    if (btn) { btn.disabled = true; }
-    setMsg($("models-msg"), "Loading the model catalog ...", null);
-    fetch(END_PICKER, { method: "GET", headers: bearer(), cache: "no-store" }).then(function (resp) {
-      if (resp.status === 401 || resp.status === 403) {
-        setMsg($("models-msg"), "The endpoint rejected the key (HTTP " + resp.status + "). Lock and re-enter it.", "bad");
-        return null;
-      }
-      if (!resp.ok) {
-        setMsg($("models-msg"), "Endpoint returned HTTP " + resp.status + " on " + END_PICKER + ".", "bad");
-        return null;
-      }
-      return resp.json().then(function (data) {
-        pk.data = (data && typeof data === "object") ? data : null;
-        renderPicker();
-        setMsg($("models-msg"), "", null);
-        setText($("models-stamp"), "fetched " + END_PICKER + " at " + new Date().toTimeString().slice(0, 8));
-      });
-    }).catch(function () {
-      setMsg($("models-msg"), "Cannot reach " + END_PICKER + " on this endpoint.", "bad");
-    }).then(function () {
-      pk.loading = false;
-      if (btn) { btn.disabled = false; }
-    });
-  }
-  function wirePicker() {
-    var btn = $("models-refresh");
-    if (btn) { btn.addEventListener("click", refreshModels); }
-    renderPicker();
-  }
-
-  /* ---------------------------------- tabs & wiring ---------------------------------- */
-  var TAB_IDS = ["chat", "status", "setup", "models"];
-
-  function selectTab(name) {
-    var i, tab, panel;
-    for (i = 0; i < TAB_IDS.length; i += 1) {
-      tab = $("tab-" + TAB_IDS[i]);
-      panel = $("panel-" + TAB_IDS[i]);
-      if (tab) { tab.setAttribute("aria-selected", TAB_IDS[i] === name ? "true" : "false"); }
-      setHidden(panel, TAB_IDS[i] !== name);
-    }
-    if (name === "setup" && state.authed) { checkStatusOnce(); }
-    if (name === "models" && state.authed) { refreshModels(); }
-  }
-
-  function wireTabs() {
-    var i;
-    for (i = 0; i < TAB_IDS.length; i += 1) {
-      (function (name) {
-        var tab = $("tab-" + name);
-        if (tab) {
-          tab.addEventListener("click", function () { selectTab(name); });
-        }
-      }(TAB_IDS[i]));
-    }
-  }
-
-  function currentTheme() {
-    return document.documentElement.getAttribute("data-theme") || "dark";
-  }
-  function toggleTheme() {
-    var next = currentTheme() === "dark" ? "light" : "dark";
-    document.documentElement.setAttribute("data-theme", next);
-    try { localStorage.setItem("bline_theme", next); } catch (err) { /* storage blocked */ }
-    labelThemeButton();
-  }
-  function labelThemeButton() {
-    var b = $("theme-toggle");
-    if (b) { b.textContent = currentTheme() === "dark" ? "Light mode" : "Dark mode"; }
-  }
-
-  function init() {
-    labelThemeButton();
-    wireTabs();
-    wirePicker();
-    selectTab("chat");
-
-    $("connect-btn").addEventListener("click", function () {
-      var k = $("key-input").value.trim();
-      if (!k) { setMsg($("gate-msg"), "Paste the key first.", "warn"); return; }
-      verifyAndUnlock(k);
-    });
-    $("key-input").addEventListener("keydown", function (ev) {
-      if (ev.key === "Enter") { $("connect-btn").click(); }
-    });
-    $("lock-btn").addEventListener("click", lockDown);
-    $("theme-toggle").addEventListener("click", toggleTheme);
-    $("send-btn").addEventListener("click", sendChat);
-    $("stop-btn").addEventListener("click", function () { stopStream(false); });
-    $("prompt-input").addEventListener("keydown", function (ev) {
-      if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); sendChat(); }
-    });
-    $("model-select").addEventListener("change", function () {
-      state.model = $("model-select").value;
-    });
-
-    document.addEventListener("visibilitychange", function () {
-      if (document.hidden) { stopPolling(); } else if (state.authed) { startPolling(); checkStatusOnce(); }
-    });
-
-    checkHealth();
-    setInterval(function () { if (!document.hidden) { checkHealth(); } }, 10000);
-
-    /* Auto-unlock if this tab already holds a key (reload, not a new tab). */
-    if (readKey()) {
-      verifyAndUnlock(readKey());
-    }
-  }
-
-  /* Exposed surface for an offline test harness (fixtures through the same code paths)
-     and for browser automation. The aliases are the documented names of the flows. */
-  window.BLine = {
-    normalizeEol: normalizeEol,
-    sseDrain: sseDrain,
-    sseDataOf: sseDataOf,
-    applySSEPayload: applySSEPayload,
-    buildChatBody: buildChatBody,
-    buildSetupSnippets: buildSetupSnippets,
-    renderStatus: renderStatus,
-    renderDashboard: renderStatus,
-    httpErrorText: httpErrorText,
-    verifyAndUnlock: verifyAndUnlock,
-    authenticate: verifyAndUnlock,
-    login: verifyAndUnlock,
-    lockDown: lockDown,
-    lock: lockDown,
-    logout: lockDown,
-    checkStatusOnce: checkStatusOnce,
-    startPolling: startPolling,
-    stopPolling: stopPolling,
-    stopStream: stopStream,
-    sendChat: sendChat,
-    toggleTheme: toggleTheme,
-    selectTab: selectTab,
-    refreshModels: refreshModels,
-    renderPicker: renderPicker,
-    pickerState: pk,
-    state: state
-  };
-
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", init);
-  } else {
-    init();
-  }
-}());
-</script>
+<footer class="app-footer">B-Line, built on Niluthon's Xenithium &middot; Local only &middot; No telemetry</footer>
+
+<script src="/ui/assets/app.js"></script>
+<script src="/ui/assets/agent.js"></script>
+<script src="/ui/assets/agent-web.js"></script>
+<script src="/ui/assets/chat.js"></script>
 </body>
 </html>

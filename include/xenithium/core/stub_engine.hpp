@@ -57,7 +57,7 @@ class StubEngine final : public Engine {
     size_t pos = 0;  // into the script
     int32_t generated = 0;
     bool prefilled = false;
-    std::chrono::steady_clock::time_point t_submit, t_admit;
+    std::chrono::steady_clock::time_point t_submit, t_admit, t_last{}, t_first_tok{};  // t_last: its previous step's tokens (the inter-token latency)
   };
   struct Submit {
     uint64_t id;

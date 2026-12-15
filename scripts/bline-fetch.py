@@ -38,6 +38,8 @@ import urllib.request
 
 EXIT_OK, EXIT_FAIL, EXIT_USAGE, EXIT_PARTIAL = 0, 1, 2, 3
 HEX64 = re.compile(r"\A[0-9a-f]{64}\Z")
+GIT_BLOB_PREFIX = "git-blob:"
+GIT_BLOB_LINE = re.compile(r"\A#\s*blob[ \t]+([0-9a-fA-F]{40})[ \t]+(.+?)\s*\Z")
 LFS_MAGIC = b"version https://git-lfs.github.com/spec/v1"
 LFS_MAX = 1024          # a git-LFS pointer file is about 130 bytes
 CHUNK = 1 << 20
@@ -64,15 +66,27 @@ def validate_relpath(rel):
 
 
 def load_manifest(path):
-    """sha256sum format ('<64 hex>  <path>') -> [(sha, relpath)]. One parser, one rule set: BOM and CRLF accepted,
-    '*' binary marker accepted, anything else (a short hash, a path with '..', a duplicate) is an error."""
+    """sha256sum format ('<64 hex>  <path>') -> [(digest, relpath)]. One parser, one rule set: BOM and CRLF accepted,
+    '*' binary marker accepted, '#' comments ignored except '# blob <40 hex git-sha1> <path>' (small non-LFS files in
+    Hugging Face manifests, verified by git blob sha1). Anything else (a short hash, '..', a duplicate) is an error."""
     try:
         text = open(path, encoding="utf-8-sig", newline=None).read()
     except OSError as e:
         raise UsageError("cannot read the checksum list %s: %s" % (path, e))
     out, seen = [], set()
     for n, line in enumerate(text.splitlines(), 1):
-        if not line.strip():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            bm = GIT_BLOB_LINE.match(stripped)
+            if not bm:
+                continue
+            rel = validate_relpath(bm.group(2))
+            if rel in seen:
+                raise UsageError("%s lists %s twice" % (path, rel))
+            seen.add(rel)
+            out.append((GIT_BLOB_PREFIX + bm.group(1).lower(), rel))
             continue
         m = re.match(r"\A([0-9a-fA-F]{64})[ \t]+\*?(.+?)\s*\Z", line)
         if not m:
@@ -180,6 +194,23 @@ def sha256_file(path):
         for blk in iter(lambda: fh.read(CHUNK), b""):
             h.update(blk)
     return h.hexdigest()
+
+
+def git_blob_sha1_file(path):
+    """Git blob object id ('blob <bytes>\\0<content>') for small non-LFS files listed via '# blob <sha1> <path>'."""
+    size = os.path.getsize(path)
+    h = hashlib.sha1()
+    h.update(("blob %d\0" % size).encode("ascii"))
+    with open(path, "rb") as fh:
+        for blk in iter(lambda: fh.read(CHUNK), b""):
+            h.update(blk)
+    return h.hexdigest()
+
+
+def digest_file(path, want):
+    if want.startswith(GIT_BLOB_PREFIX):
+        return GIT_BLOB_PREFIX + git_blob_sha1_file(path)
+    return sha256_file(path)
 
 
 def is_lfs_pointer(path):
@@ -313,7 +344,7 @@ def fetch_from_mirror(mirror, rel, final, want_sha, size, a, prog, idx, count, b
                     raise FetchError("connection closed after %d of %d bytes" % (have, total_file))
         except urllib.error.HTTPError as e:
             if e.code == 416 and os.path.isfile(part):
-                if sha256_file(part) == want_sha:
+                if digest_file(part, want_sha) == want_sha:
                     have = os.path.getsize(part)
                 else:
                     os.remove(part)
@@ -338,12 +369,16 @@ def fetch_from_mirror(mirror, rel, final, want_sha, size, a, prog, idx, count, b
             os.remove(part)
             return "%s is a git-LFS pointer, not the file itself (the mirror serves pointers; use another mirror)" % rel
         if size and os.path.getsize(part) != size:
+            got_size = os.path.getsize(part)
             os.remove(part)
-            return "%s is %d bytes, the sizes list says %d" % (rel, os.path.getsize(part) if os.path.exists(part) else -1, size)
-        got = sha256_file(part)
+            return "%s is %d bytes, the sizes list says %d" % (rel, got_size, size)
+        got = digest_file(part, want_sha)
         if got != want_sha:
             os.remove(part)
-            return "sha256 mismatch for %s from %s (expected %s..., got %s...); the bad copy was deleted" % (rel, host, want_sha[:12], got[:12])
+            kind = "git-blob sha1" if want_sha.startswith(GIT_BLOB_PREFIX) else "sha256"
+            exp_short = want_sha[len(GIT_BLOB_PREFIX):][:12] if want_sha.startswith(GIT_BLOB_PREFIX) else want_sha[:12]
+            got_short = got[len(GIT_BLOB_PREFIX):][:12] if got.startswith(GIT_BLOB_PREFIX) else got[:12]
+            return "%s mismatch for %s from %s (expected %s..., got %s...); the bad copy was deleted" % (kind, rel, host, exp_short, got_short)
         os.replace(part, final)
         return None
     return "%s (after %d tries)" % (last, a.retries)
@@ -355,7 +390,7 @@ def file_ok(final, want_sha, size):
         return False
     if size is not None and os.path.getsize(final) != size:
         return False
-    return not is_lfs_pointer(final) and sha256_file(final) == want_sha
+    return not is_lfs_pointer(final) and digest_file(final, want_sha) == want_sha
 
 
 def cmd_download(a):
@@ -388,7 +423,7 @@ def cmd_download(a):
             failed.append((rel, reasons))
             continue
         done_bytes += size or os.path.getsize(final)
-        prog.line("[%d/%d] %s  done, sha256 ok" % (i, len(allf), rel), force=True)
+        prog.line("[%d/%d] %s  done, %s ok" % (i, len(allf), rel, "git-blob" if sha.startswith(GIT_BLOB_PREFIX) else "sha256"), force=True)
     if t["sums_file"] and not failed:
         # the repo's own checksum list is this very list (the installer compares them): written here, not fetched
         sf = safe_target(a.dest, validate_relpath(t["sums_file"]))
@@ -414,7 +449,7 @@ def place(src, final, want_sha, mode):
             if os.path.lexists(final):
                 os.remove(final)
             os.link(src, final)
-            if sha256_file(final) != want_sha:   # the original changed between the check and the link
+            if digest_file(final, want_sha) != want_sha:   # the original changed between the check and the link
                 os.remove(final)
                 raise FetchError("%s changed while it was linked; not used" % src)
             return "linked"
@@ -424,14 +459,22 @@ def place(src, final, want_sha, mode):
             if mode == "link":
                 raise FetchError("cannot link %s here (another disk?); use --mode copy" % src)
     part = final + ".part"
-    h = hashlib.sha256()
-    with open(src, "rb") as i, open(part, "wb") as o:
-        for blk in iter(lambda: i.read(CHUNK), b""):
-            h.update(blk)
-            o.write(blk)
-    if h.hexdigest() != want_sha:
-        os.remove(part)
-        raise FetchError("%s changed while it was copied" % src)
+    if want_sha.startswith(GIT_BLOB_PREFIX):
+        with open(src, "rb") as i, open(part, "wb") as o:
+            for blk in iter(lambda: i.read(CHUNK), b""):
+                o.write(blk)
+        if digest_file(part, want_sha) != want_sha:
+            os.remove(part)
+            raise FetchError("%s changed while it was copied" % src)
+    else:
+        h = hashlib.sha256()
+        with open(src, "rb") as i, open(part, "wb") as o:
+            for blk in iter(lambda: i.read(CHUNK), b""):
+                h.update(blk)
+                o.write(blk)
+        if h.hexdigest() != want_sha:
+            os.remove(part)
+            raise FetchError("%s changed while it was copied" % src)
     os.replace(part, final)
     return "copied"
 
@@ -482,10 +525,20 @@ def cmd_import_local(a):
         print("skipped %s: a git-LFS pointer, not the weights (run 'git lfs pull' there)" % p)
     found = 0
     for p, size in cands:
-        if not any(sha for sha, _ in pending.get(size, [])):
+        items = list(pending.get(size, []))
+        if not items:
             continue
-        got = sha256_file(p)
-        for sha, rel in list(pending.get(size, [])):
+        got_sha = None
+        got_blob = None
+        for sha, rel in items:
+            if sha.startswith(GIT_BLOB_PREFIX):
+                if got_blob is None:
+                    got_blob = GIT_BLOB_PREFIX + git_blob_sha1_file(p)
+                got = got_blob
+            else:
+                if got_sha is None:
+                    got_sha = sha256_file(p)
+                got = got_sha
             if sha == got:
                 how = place(p, safe_target(a.dest, rel), sha, a.mode)
                 print("%s %s -> %s" % (how, p, rel))
@@ -511,8 +564,8 @@ def cmd_make_sizes(a):
     lines = []
     for sha, rel in t["manifest"]:
         p = os.path.join(a.dir, *rel.split("/"))
-        if not os.path.isfile(p) or sha256_file(p) != sha:
-            raise FetchError("%s is missing or does not match its sha256: not writing a sizes list from a bad copy" % rel)
+        if not os.path.isfile(p) or digest_file(p, sha) != sha:
+            raise FetchError("%s is missing or does not match its checksum: not writing a sizes list from a bad copy" % rel)
         lines.append("%d  %s" % (os.path.getsize(p), rel))
     out = a.out or t["manifest_path"] + ".sizes"
     with open(out, "w") as fh:

@@ -33,6 +33,7 @@ variables.
 - Known gap still open: W4A8 block prefill instances for the 256-wide routed experts are missing, so the TP4 preset
   uses `--prefill-moe w4a16` as a workaround.
 
+## 1.0.0 (13 Dec 2026, Eastern)
 ## Docs only (Dec 2026, Eastern): the optional DBlaze-FT drafter
 
 No engine, script or preset change; works on **B-Line rc9 or later** (no new tag needed). B-Line is our modified fork of
@@ -56,6 +57,247 @@ tok/s, -0.25 %, and 113.8 vs 113.4 tok/s per user, +0.3 %). All replies identica
 as-is but need the same feature tap for this speed-up (not measured there). Pages: `README.md`, `docs/drafting.md` (new
 section with the tables), `docs/qwen4-35b-a3b.md`, `docs/b70-cookbook.md` (step 4, comparison table, credits),
 `CHANGES.md`.
+
+
+B-Line is our modified fork of Niluthon's Xenithium (Apache-2.0). B-Line 1.0.0 folds in the unreleased rc11
+candidate and brings together the web chat page, opt-in jailed agent tools, live Metrics and Benchmark tabs,
+unified TUI launcher, Windows 11 WSL2 mode, async Tier-2 spill index writes, a one-command installer with its
+own downloader and measured model table, a host doctor, prebuilt/Docker packaging recipes, opt-in high-throughput
+modes, security hardening, and three community contributions. Everything marked opt-in is off by default; on the
+default path, answers match rc9.
+
+### Web UI and chat (on by default)
+
+- **One port for everything:** `scripts/install.sh` runs the web UI and the API on one port by default:
+  `http://<host>:<port>/ui` is the dashboard, `http://<host>:<port>/v1` is the API, and `/` redirects to
+  `/ui`. `--ui-port` still splits the two and `--no-ui` starts neither. `bline-ctl.sh ui` prints the URL
+  and the key file path (never the key).
+- **Per-model reasoning effort:** `/v1/models` lists each model's `reasoning_efforts` and
+  `default_reasoning_effort`, and the chat page offers them per model in its dropdown.
+- **Conversations that stay on your machine:** a sidebar with history, search, rename and delete;
+  per-chat system prompt; presets; sampling controls (temperature, top-p, max tokens); a context-window
+  meter read from `max_model_len`; one-click Markdown and JSON export; and scrubbed import. On loopback
+  binds chats are stored atomically on disk under `$BLINE_HOME/chats/`; on shared non-loopback binds they
+  stay in browser-local IndexedDB, so teammates never see each other's chats.
+- **Vision and file attachments:** paste, drag or pick PNG/JPEG/WebP images (only when the model reports
+  `image` in `architecture.input_modalities`) and UTF-8 text/code files. Images go through a SHA-256
+  media cache that checks the Bearer key before any read or write; exports are scrubbed of keys and
+  local paths.
+- **Strict CSP:** all JavaScript is served from the five allow-listed `/ui/assets/*.js` files
+  (theme, app, chat, agent, agent-web) under `script-src 'self'` — zero inline scripts, zero external
+  URLs, no `'unsafe-inline'` for scripts.
+
+### Metrics and Benchmark tabs (folded in from rc11)
+
+- **Web page: a Metrics tab.** Live charts of the last 10 minutes (a reading every 2 s) plus a "Last hour" view
+  (360 readings of 10 s in bounded memory) and CSV / JSON download: decode speed (all requests and per request),
+  prefill next to decode speed (trailing 30 s average), requests running / waiting, requests started and ended per
+  second by finish reason, KV cache use, prefix-cache hit rate, engine steps per second, tokens per step with the
+  drafter, p50 / p90 / p99 of TTFT, ITL, end-to-end and queue time, prompt and output lengths, each card's power,
+  temperature and busy share, and Tier-2 spill saves / restores / index moves and preemptions, with tiles and table
+  views (plain SVG, no library, colour-blind checked, light and dark). New read-only `GET /ui/api/metrics` behind the
+  API key with a bounded 300-reading ring (`?since=N`), started only when watched and stopping 30 s after the last
+  read (zero polling when unwatched).
+- **D3-safe multi-GPU polling and histogram accuracy:** `GpuLive.read()` skips D3-suspended GPUs
+  (`power/runtime_status == "suspended"`, zero wake), `read_gpu_hwmon()` caches static sysfs discovery for 60 s,
+  and `DrmVram` caches DRM fdinfo for 6 s (3x lower kernel BO-walk overhead; live Metrics tab UI CPU ~0.8–1.1%
+  with `-0.41%` decode / `-0.69%` step overhead on Arc Pro B70). The `/metrics` endpoint adds
+  `vllm:inter_token_latency_seconds`, `vllm:request_time_per_output_token_seconds`, `vllm:request_prompt_tokens`,
+  `vllm:request_generation_tokens`, and `vllm:request_success_total{finished_reason}`; `kBoundsItl` adds 1 ms bounds
+  from 20 to 50 ms (66 bounds total, keeping every vLLM `le`) and `BatchEngine::spec_step()` merges parallel worker
+  ITL observations on the engine thread (fixing the unsynchronized increment race; live M3 p50/p90/p99 match client
+  ITL within `-0.08% / +0.07% / -0.27%`, 8/8 histogram invariants `diff=0.0`).
+- **Web page: a Benchmark tab.** Runs `xenithium-bench run --suite quick` against the page's own port (about 3 min)
+  and displays the headline table (decode, mixes, 1 / 4 / 8 users, prompt reads, decode at 32K, quality, tokens per
+  joule). New `GET` / `POST /ui/api/bench` behind the key accepts only `{"action": "start"}` or `{"action": "stop"}`
+  (one run at a time; key passed only via `XEN_BENCH_API_KEY` env, redacted from logs; whitelisted headline fields).
+
+### Opt-in agent tools, web, skills and MCP (off by default)
+
+- **Jailed workspace tools:** `bline-ctl.sh agent enable DIR...` allow-lists folders for an agent loop
+  in the web page. Plan mode is read-only; Ask mode shows every write as a unified diff and waits for
+  Approve/Deny. Every open runs inside a kernel-enforced jail (`openat2` with a fail-closed `O_NOFOLLOW`
+  fallback) that hard-denies `$BLINE_HOME`, the key file, `~/.ssh` and friends. Zero tools register and
+  every `/ui/api/agent/*` route returns 403 unless the admin enables it in `$BLINE_HOME/agent.json`.
+- **Safe web fetch and search:** `web_fetch` and `web_search` block loopback, private, link-local and
+  cloud-metadata ranges (including POSIX 1-/2-/3-/4-part shorthand IPv4 literals), pin the resolved IP per
+  hop, re-check every redirect (restricting cross-host redirects to approved hosts when `web_allowed_domains`
+  is empty and restricting `allow_origin` strictly to hop 0), and require per-host approval in Ask mode.
+  Search works key-less through DuckDuckGo's HTML endpoint or an admin-configured SearXNG.
+- **Read-only skills:** `$BLINE_HOME/skills/<slug>/SKILL.md` files are validated, loaded and shown as
+  toggleable chips; they are never executed as code.
+- **MCP client:** a Python-stdlib JSON-RPC 2.0 client for stdio and Streamable HTTP servers that reads
+  Claude Desktop's `mcpServers` format; secret-looking environment variables are scrubbed from child
+  processes, stdio process groups are cleanly reaped on close, and every tool call goes through Ask
+  approval in Ask mode.
+- Docs: `docs/agent.md` and `docs/agent-web.md`.
+
+### Engine reliability, Tier-2 spill, WSL2 and 24 GB presets (folded in from rc11)
+
+- **No pause for everyone while the Tier-2 spill index is written:** with Tier-2 KV spill on (`--kv-spill-dir`,
+  `XEN_KV_SPILL_DIR`, or the installer's copies), `<spill dir>/index.bin` is now written on its own thread
+  (`KvSpillIndexFlusher` in `kv_spill.hpp`) with temporary file, `fsync`, rename, and directory `fsync`, coalescing
+  saves without stalling the scheduler thread. Measured on 2 x B70, 16 users with spill on and concurrent NVMe write
+  load: 10-second windows with fewer than 150 decode steps dropped from 7 of 116 (rc9) to 0 of 118 (median per-user
+  speed 57.4 -> 60.5 tok/s; 28/28 answers identical after restart). Failed index writes keep the last valid index,
+  log rate-limited errors, and increment `xenithium:kv_spill_index_write_failures_total`; clean stop (`SIGTERM`)
+  writes the final index on the stopping thread with no artificial time cap so parked conversations persist across
+  restarts.
+- **Windows 11 + WSL2 mode (`docs/wsl.md`):** built on [a Reddit r/IntelArc user's WSL2 report](https://www.reddit.com/r/IntelArc/comments/1ygd7sl/comment/19tunbdefk536/)
+  (Arc Pro B60 24 GB under Windows 11 + WSL2 + Docker, Level Zero through `/dev/dxg`, no `xe` driver; not tested by
+  us on Windows). Auto-detected via `/dev/dxg` + Microsoft kernel or absent `xe` driver (`util/wsl.hpp`, override
+  `XEN_WSL` / `--wsl auto|on|off`): estimates free VRAM from Level Zero total minus tracked allocations and
+  `XEN_WSL_VRAM_MARGIN_GIB` (default 1.0 GiB), caps unset context/KV pool at `XEN_WSL_CONTEXT_CAP` (default 131072)
+  to prevent silent spill into shared system RAM, runs an internal 1-token idle keep-alive (`XEN_WSL_KEEPALIVE_S`,
+  default 30 s in WSL2 mode) with mismatch detection (`xenithium:idle_keepalive_mismatches_total`), adds a
+  punctuation-repeat garbage guard (`xenithium:garbage_replies_total`), and auto-adds `compose.wsl.yaml` in
+  `scripts/docker.sh`.
+- **One 24 GB card presets:** `qwen4-35b-a3b-24gb` (text) and `qwen4-35b-a3b-24gb-vision` for Arc Pro B60
+  (128K context/KV pool, 4 slots, `XEN_RESERVE=1.6`, hot-expert ceiling 9,500 text / 8,500 vision), selectable via
+  `PRESET=qwen4-35b-a3b-24gb scripts/b70/serve-1card.sh`.
+- **Optional DBlaze-FT drafter documentation:** documents `nxtlvltech/DBlaze-FT-Qwen4-35B-A3B` (Apache-2.0, weights
+  on Hugging Face, none in this repo; retrain of RadixArk's `Qwen4-35B-A3B-Dflash2` on Qwen4 answers to NVIDIA's
+  public `Nemotron-Agentic-v1` and `Nemotron-Post-Training-Dataset-v2` CC BY 4.0 datasets). Drop-in via `DRAFTER=`
+  / `XEN_DRAFTER_MODEL` with `--drafter-feat-tap 1`; RadixArk's drafter remains the default. Measured on 2 x B70
+  (BottleCap ThinkingCap int4, 1 user): +14.7% agent conversations (314.5 -> 360.7 tok/s), +17.0% tool calls
+  (335 -> 392), +6.1% short thinking-off, flat on thinking-on chat/code/maths/prose and sampled bench; +11.3% stock
+  Qwen4 and +8.2% Swift agent work; rc9 chart re-measure -0.9% to +3.3% (within noise; 16-user alone 1,075 vs 1,078
+  tok/s); byte-identical replies (`docs/drafting.md`).
+
+### Installer, CLI, updater and doctor
+
+- **Step 1 model table with measured speeds (`scripts/bline-recommend.py`, `scripts/data/expected-speed.json`):**
+  after detecting cards and RAM, Step 1 displays fitting models with measured tok/s for that exact card type and
+  count plus their documented source (unmeasured combinations read "not measured", never estimated); Enter picks
+  the default.
+- **Native downloader (default):** models and drafters are fetched by `scripts/bline-fetch.py` — Python
+  standard library only, no `pipx` or `hf` install required — with progress and ETA, resume, mirror
+  fallback and a sha256 check of every file. `--downloader hf` keeps the old route.
+- **`bline-ctl.sh doctor [--live|--json]`:** read-only host and server diagnostics (driver, cards, VRAM,
+  ports, key file, `/health`, common fixes); works with or without a layout. `bline-ctl.sh -h`, `--help`
+  and `help` print the full usage.
+- **Update with live progress:** `bline-ctl.sh update` streams the build output and keeps the layout's
+  environment (`XEN_ONEAPI`, `XEN_DNNL_ROOT`, …) across the upgrade.
+- **Fits more machines:** per-TP VRAM fit in the model picker, small-card support (`--small-cards` for
+  Arc B580 12 GB, B570 10 GB and B50 16 GB), low-RAM 32 GB desktops, Qwen3.8-Flash-Next wired into the
+  catalog at pinned revisions, and the DFlash2 drafter licence note updated (RadixArk, Apache-2.0).
+- **`xenithium-launch`** is built by `scripts/b70/build.sh`, and the Docker image runs the full host
+  test gate (`ctest -L host`, no exclusions).
+
+### Prebuilt engine tarballs and Docker image
+
+- **Prebuilt engine tarballs (`docs/releasing.md`):** `scripts/b70/build-release.sh` takes `--variant`
+  (default `bmg`, unified B70/B65/B60, or `b60` for `e211`-only) and `--pci-ids` (default `e223,e222,e211`), writes
+  `<out-dir>/SHA256SUMS` listing every tarball in the output dir, and records `BLINE_GIT_DESCRIBE`.
+  `scripts/install.sh` checks compatibility at the start of step 2: when a published pin fits this host, step 2
+  installs the runtime libraries only (`scripts/install-deps.sh --runtime`: oneAPI 2026.2 runtime without compiler
+  plus `libze1`, alongside NEO 26.44) and skips build tools and `ze-loader` source compile. For 1.0.0,
+  `scripts/data/engine-release.json` ships with the honest unpublished `PLACEHOLDER` pin (no prebuilt engine tarball
+  is published yet), so `bline-engine-fetch.py` refuses it strictly (accepts shape only with `--allow-placeholder`),
+  and `install.sh` prints `no prebuilt engine published yet` and compiles cleanly from source until CI publishes
+  icpx-built tarballs.
+- **Prebuilt Docker image and release CI (`docs/docker.md`):** `compose.yaml` defaults to
+  `ghcr.io/nxtlvlyt/b-line:v1.0.0` (`XEN_IMAGE` overrides); `scripts/docker.sh pull` fetches it once published, and
+  `scripts/docker.sh build` builds locally right away. `scripts/docker.sh --profile ui up -d` adds the hardened `ui`
+  profile service (loopback-only port, read-only API key, `devices: []`, `python3` in runtime deps, `./.bline-home`
+  pre-created owned by your user). `docker/Dockerfile` ships `LICENSE` and `NOTICE` plus OCI labels
+  (`org.xenithium=1` kept) and runs all host tests as a hard gate. `ci/release-artifacts.yml` (staged under
+  `ci/` for 1.0.0; it lands in `.github/workflows/` in a follow-up alongside prebuilt downloads) packs
+  `bmg` and `b60` tarballs, verifies `SHA256SUMS` and manifests, builds the image, and pushes GHCR images on `v*`
+  tags when CI is enabled. Tests: `tests/install/test-docker.py`, `tests/install/test-prebuilt.py`,
+  `tests/install/test-install.sh`.
+
+### Unified TUI launcher and Chat tab
+
+- **B-Line unified mode (`docs/launcher.md`):** `bline-ctl.sh launch` (plus `--dry-run`) and `scripts/launch.sh`
+  open `xenithium-launch` against `$BLINE_HOME/layout` and `$BLINE_HOME/copies.env` (`--env`, `--standalone`, or an
+  explicit `--bline-home` keep standalone behavior); `s` saves layout-owned keys atomically to `layout` (including
+  front-door port updates without moving single-copy backend ports onto the UI port) without duplicating them into
+  `copies.env`, and `r`/`x` drive `bline-ctl.sh start`/`stop`.
+- **Re-enabled Chat tab (`3`) and `status --watch`:** Chat tab (`1`-`4`: Settings, Logs, Chat, Benchmark) streams
+  conversations using Bearer auth read from the key file (never displayed or logged) and the served model field;
+  `bline-ctl.sh status --watch` redraws status periodically. Tests: `launch` host gate (`44` `bline:` checks),
+  `tests/install/test-tui-unify.sh`.
+
+### Documentation and Connect your tools
+
+- The README opens with a 3-step Quick Start on the first screen, the reunited Qwen4 results table, the
+  Documentation Index, and new community Replications rows (including issue #20 by `mike-kfed` with 34/34 quality
+  checks and issue #6 community rows by `ufaf0052` in `docs/b70-cookbook.md`).
+- New `docs/connect.md`: copy-paste setups for Codex CLI, OpenCode, Cline, Continue, Open WebUI, Aider,
+  Claude Code (through a local Anthropic-to-OpenAI proxy), Python and `curl` — the key stays in the key
+  file, never in URLs or logs. The `/ui` Setup tab points at it.
+- `scripts/bline-ctl.sh connect` wires a coding tool to this install in one command (`connect list`, `codex`,
+  `opencode`, `continue`, `cline`, `aider`, `openwebui`; `--dry-run` by default, `--write` or `--check`): it prints
+  the snippet and the launch line and never prints or writes the raw API key. The `/ui` Setup tab carries the same
+  tools as copy-paste cards (Codex CLI, OpenCode, Continue, Aider).
+- Broken internal links and stale references (rc8/rc9 wording, dead anchors) are fixed;
+  `tests/install/test-docs.py` checks them all.
+
+### Opt-in high-throughput engine modes (all off by default)
+
+- **17 to 32 slots on one or two cards (`XEN_SLOTS_WIDE=1`, off by default):** raises total throughput at high
+  concurrency at the cost of slower per-user speed above 16 streams (drafting turns off above 16 active streams).
+  Requires `XEN_STEP_ROWS=32` (refused with 16-row steps or >32 slots; ~0.10 GiB/slot/card on 1 card, ~0.05 on 2).
+  Measured (12 Dec, Arc Pro B70, rc9 vs flag): 2 cards 1,178 -> 1,248 tok/s total at 32 users (+5.9%), 1 card 810 ->
+  850 (+4.9%). Also exposed in `xenithium-launch` under Capacity & memory.
+- **Test-time MoE top-k (`XEN_MOE_TOPK` / `--moe-topk N`, qwen38):** route with N (1..16) experts per token instead
+  of the checkpoint's default, with `XEN_MOE_TOPK_NORM=token_alpha` rescaling routed weights per token (arXiv
+  2612.13386, Eq. 4). Opt-in only (1 card k=4 + `token_alpha` measured 1,040 vs 866 tok/s at 16 users thinking-off,
+  trading longer thinking / slightly lower accuracy; k=8 remains the default).
+- **Confidence rows and wide layouts (`XEN_CONF_LOGIT_BINS=1`, `XEN_CONF_ROWS_WIDE=1`):** bins the acceptance table
+  on `logit(q)` and lets 9–16 streams draft 3 rows each on 32-row steps. Combined with `XEN_SLOTS_WIDE=1` and
+  `XEN_MOE_TOPK=4` + `token_alpha`, measured 1,512 tok/s at 32 users on 2 cards (+16.7% vs 1,296 default) and 1,145
+  tok/s at 32 users on 1 card (+29% vs 888). Graph VRAM floor limits long-context pre-record when enabled.
+
+### Security hardening and reliability fixes
+
+- **Authenticated loopback HTTP hardening:** `scripts/bline-connect.py`, `scripts/bline-doctor.py`, and
+  `scripts/bline_update_lib.py` use a no-proxy, no-redirect HTTP opener so `HTTP_PROXY` or 3xx redirects can never
+  receive a Bearer API key; backup files open with `O_CREAT | O_EXCL | O_NOFOLLOW` mode `0600`; IPv6 URLs are
+  bracketed; `bline-connect.py continue --write` preserves YAML structure across 0-/2-/4-space indents, nested
+  `models:`, empty `models: []`, and comments.
+- **Clean shutdown and child reaping:** `bline-router.py` / `bline-ui.py` `SIGTERM` shuts down active agent turns
+  and reaps `_RegexMatchWorker` processes; MCP `StdioTransport.close()` reaps process-group grandchildren on clean
+  EOF; `_check_regex_safe()` fixes false positives/negatives and broken-pipe silent-zero errors in `grep_text`;
+  brand-new chats assign `chat_id` on Turn 1 so per-chat web approval does not prompt twice; `/ui/api/status`
+  polling runs only while the Status tab is active and uses D3-safe GPU hwmon reads.
+- **Test-suite stability:** `xenithium-test-moe` accepts bf16 rounding-midpoint flips verified against router scores
+  (`route-flip-host`, 1899/1899 PASS on 2 cards); `test-update-core.py` is deterministic (20/20); the `bench` host
+  gate handles containers where `HOME` basename differs from the login name (issue #6, `ufaf0052`).
+
+### Community contributions
+
+- **Opt-in API output token cap** (`XEN_MAX_OUTPUT_TOKENS` / `--max-output-tokens`, "Max output" in the
+  launcher): caps generated tokens, reasoning included, for Chat Completions, Responses and Completions;
+  `0` disables the cap; `/v1/models` reports it when enabled. PR #19 by **Tan Wei Xuan (`TanWeiXuan`)**.
+- **`--default-thinking` / `XEN_DEFAULT_THINKING`:** what a chat request that names no thinking field gets —
+  `off` answers straight away, `low` / `high` / `xhigh` thinks at that effort (the flag wins over the
+  environment variable, and a request's own field wins over both). PR #23 by **Derik Nel (`deriknel`)**.
+- **`XEN_DEPS_DEBS` Docker build-arg:** reuse pre-fetched locked PPA `.deb` files in container builds
+  (Podman only — `docker build` has no `--volume`); it covers the locked PPA `.deb` files only. PR #24
+  by **Niklas Lönn (`nilo85`)**, including follow-up documentation commit `5ed832c`.
+
+### Credits
+
+- **Community PRs & reports (1.0.0 and earlier):** **Tan Wei Xuan (`TanWeiXuan`)** (PR #19, opt-in API output token
+  cap); **Derik Nel (`deriknel`)** (PR #23 `--default-thinking`, earlier PR #13 and issue #12); **Niklas Lönn
+  (`nilo85`)** (PR #24 and follow-up `5ed832c`, `XEN_DEPS_DEBS`); and earlier contributors already listed in the
+  rc sections below including **bodogfoo** (PR #17, issue #15), **Archmonger** (PR #8), **ufaf0052** (issue #6),
+  **dzbodula** (issue #11), **mike-kfed** (issue #20), and the author of the
+  [Reddit r/IntelArc WSL2 report](https://www.reddit.com/r/IntelArc/comments/1ygd7sl/comment/19tunbdefk536/).
+- **Upstream & model/dataset credits:** **RadixArk** (Apache-2.0): `Qwen4-35B-A3B-Dflash2` base drafter;
+  **NVIDIA** (CC BY 4.0): public datasets (`Nemotron-Agentic-v1`, `Nemotron-Post-Training-Dataset-v2`) used for the
+  optional DBlaze-FT drafter; **BottleCap** (Apache-2.0): ThinkingCap checkpoint used in drafter measurements;
+  **the Qwen team**: `Qwen4-35B-A3B` (Apache-2.0) and `Qwen3.8-Flash-Next` (`qwen-community-1.0`); **Intel**
+  (AutoRound `Qwen3.8-Flash-Next-W4A16-AutoRound`); **Inco AI** (Apache-2.0, `Qwen3.8-Flash-Next-DFlash2`);
+  **Xe Serve** (Apache-2.0, small-card RAM-expert idea); **Julius Brussee** (Apache-2.0, `/caveman` voice).
+- **Strata / Niko1221** (MIT, `github.com/Niko1221/Strata`): UX ideas adapted for the chat core (atomic
+  file-per-chat persistence with revision-conflict backups), the SHA-256 auth-gated media cache, and the
+  opt-in agent and skills UX (pre-execute approval gate, loop guards, polite-search pacing, "Used skill"
+  badges, secret scrubbing). Strata's own stack is deliberately not copied.
+- B-Line is **our modified fork of Niluthon's Xenithium** (Apache-2.0); upstream and Niluthon have not
+  contributed to or endorsed any of it.
 
 ## rc9 (Dec 2026, Eastern, unreleased): Tier-2 reload fix (a session could be restored from another one's saved state), spill index across restarts, media input fixes
 
@@ -306,6 +548,9 @@ from `config.json`. Details and the bring-up order: `docs/qwen4-35b-a3b.md`.
   message (`<|im_end|>`, `<think>`, ...) stays text and can no longer become a control token. Also for Jinja templates
   that add system turns after the effort turn. `xenithium-render-tokens --flat` shows the old behaviour.
 - `--effort-raise 0|1` / `XEN_EFFORT_RAISE` (default 0): `high` and an unset effort render as `xhigh`.
+- `--default-thinking on|off|low|high|xhigh` / `XEN_DEFAULT_THINKING` (default `on`, the template decides): what a chat
+  request that sends neither `enable_thinking` nor a reasoning effort gets. A request's own field wins; `--effort-raise`
+  and `XEN_THINKING_BUDGET_TABLE` follow it. `xenithium-render-tokens --default-thinking` shows the same prompt.
 - Opt-in "fast" preset (`"preset": "fast"` in a chat request, or `--preset-default fast` / `XEN_PRESET_DEFAULT`, default off): half the thinking budget plus a short-voice system prefix; never on tool turns or with the request's own system prompt unless `preset_with_system`. Voice text from github.com/JuliusBrussee/caveman (Apache-2.0, NOTICE). See `docs/fast-preset.md`; gate `fast-preset-host`.
 - Bake: `rtn`, `check-layout`, `synth` and `assemble --act-bits 16 --natives optional` take the expert shape and layer
   count from the source config; `assemble` copies `tokenizer-compat/`.

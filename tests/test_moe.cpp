@@ -26,6 +26,7 @@
 #include "xenithium/kernels/moe/moe.hpp"
 #include "xenithium/kernels/moe/moe_cpu.hpp"
 #include "xenithium/kernels/moe/moe_rows.hpp"
+#include "route_tol.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/rt/fabric.hpp"
@@ -1440,57 +1441,40 @@ void test_cpu(xenithium::Fabric &f, const Model &m0, const char *tag) {
   for (int c = 0; c < 2; ++c) free_card(f, d[c]);
 }
 
-// Routing of moe_rows vs the decode path, with a tolerance for genuine near ties. A row passes when its top-k ids are
-// equal (weights then equal to 1e-5 per expert id), or when the two id SETS differ only by experts whose fp32 router
-// logits (moe_rows' own, `lg` = this row's logits) are within 2^-8 relative of each other (sorted logits of the swapped
-// experts paired up): the two paths sum the router in a different order, so a tie can fall either way. The weights of
-// such a row are not compared (they follow the chosen set). Every mismatching row is printed with its ids and logits.
+// Routing of moe_rows vs the decode path (c593). Both rank the router's fp32 logits after rounding each to bf16, and the two
+// router GEMMs sum in different orders, so a logit within a few fp32 ulps of a bf16 rounding midpoint rounds differently in
+// the two paths: that expert's weight moves one bf16 step (~1.6 %), or it swaps with / passes a neighbour. route_tol::judge
+// (route_tol.hpp) accepts such a row ("boundary") only when every router logit of the row agrees to 2^-12 and each path's ids
+// and weights are the bf16-key route of its OWN logits; anything else is a real routing difference. The shared gate: each
+// path's sigmoid must be that of its own bf16-rounded gate logit. Every row that is not an exact match is printed, with
+// both paths' ids, weights and the largest logit gap (also the weights-only rows the old check failed without a word).
 struct RouteCheck {
   bool ok = true;
-  int ties = 0;  // rows accepted as near ties
+  int ties = 0;  // rows accepted as boundary flips
 };
-RouteCheck route_check(const std::vector<int32_t> &rids, const std::vector<float> &rtw, const std::vector<int32_t> &dids, const std::vector<float> &dtw,
-                       const std::vector<float> &logits, int router_n, int K, int M, const char *tag) {
+RouteCheck route_check(const std::vector<int32_t> &rids, const std::vector<float> &rtw, const std::vector<float> &rsg, const std::vector<float> &rlog,
+                       const std::vector<int32_t> &dids, const std::vector<float> &dtw, const std::vector<float> &dsg, const std::vector<float> &dlog,
+                       int router_n, int E, int K, int M, const char *tag) {
   RouteCheck rc;
+  double worst_gap = 0;
   for (int r = 0; r < M; ++r) {
-    const int32_t *ri = &rids[static_cast<size_t>(r) * K], *di = &dids[static_cast<size_t>(r) * K];
-    const float *rw = &rtw[static_cast<size_t>(r) * K], *dw = &dtw[static_cast<size_t>(r) * K];
-    if (std::equal(ri, ri + K, di)) {  // same ids, same order: weights per position
-      for (int j = 0; j < K; ++j) rc.ok &= std::fabs(rw[j] - dw[j]) <= 1e-5f;
-      continue;
-    }
-    std::vector<int32_t> a(ri, ri + K), b(di, di + K);
-    std::sort(a.begin(), a.end());
-    std::sort(b.begin(), b.end());
-    bool row_ok = true;
-    bool is_tie = false;
-    if (a == b) {  // same set, other order: weights per expert id
-      for (int j = 0; j < K; ++j)
-        for (int i = 0; i < K; ++i)
-          if (ri[j] == di[i]) row_ok &= std::fabs(rw[j] - dw[i]) <= 1e-5f;
-    } else {
-      std::vector<int32_t> only_r, only_d;
-      std::set_difference(a.begin(), a.end(), b.begin(), b.end(), std::back_inserter(only_r));
-      std::set_difference(b.begin(), b.end(), a.begin(), a.end(), std::back_inserter(only_d));
-      const float *lg = &logits[static_cast<size_t>(r) * router_n];
-      auto by_logit = [&](std::vector<int32_t> &v) { std::sort(v.begin(), v.end(), [&](int32_t x, int32_t y) { return lg[x] < lg[y]; }); };
-      by_logit(only_r);
-      by_logit(only_d);
-      row_ok = only_r.size() == only_d.size();
-      for (size_t i = 0; row_ok && i < only_r.size(); ++i) {
-        const double l1 = lg[only_r[i]], l2 = lg[only_d[i]];
-        row_ok &= std::fabs(l1 - l2) <= std::ldexp(std::max(std::fabs(l1), std::fabs(l2)), -8);
-      }
-      is_tie = row_ok;
-    }
-    if (is_tie) ++rc.ties;
-    rc.ok &= row_ok;
-    std::printf("  [route %s] %s row %d: moe_rows ids", row_ok ? (is_tie ? "near tie, accepted" : "order only, accepted") : "MISMATCH", tag, r);
-    for (int j = 0; j < K; ++j) std::printf(" %d(%.6g)", ri[j], logits[static_cast<size_t>(r) * router_n + ri[j]]);
-    std::printf(" | decode ids");
-    for (int j = 0; j < K; ++j) std::printf(" %d(%.6g)", di[j], logits[static_cast<size_t>(r) * router_n + di[j]]);
+    const size_t ro = static_cast<size_t>(r) * router_n, ko = static_cast<size_t>(r) * K;
+    const auto v = route_tol::judge(&rids[ko], &rtw[ko], &rlog[ro], &dids[ko], &dtw[ko], &dlog[ro], E, K);
+    worst_gap = std::max(worst_gap, v.max_gap);
+    // the gate logit is entry E of the row; router_n (the row stride) is E + 1 padded to 16
+    const bool sg_ok = route_tol::gate_ok(rsg[static_cast<size_t>(r)], &rlog[ro], E) && route_tol::gate_ok(dsg[static_cast<size_t>(r)], &dlog[ro], E);
+    rc.ok &= v.kind != route_tol::Kind::bad && sg_ok;
+    rc.ties += v.kind == route_tol::Kind::boundary;
+    if (v.kind == route_tol::Kind::exact && sg_ok) continue;
+    std::printf("  [route %s%s] %s row %d (largest logit gap %.2e at expert %d%s%s): moe_rows",
+                v.kind == route_tol::Kind::bad || !sg_ok ? "MISMATCH" : v.kind == route_tol::Kind::boundary ? "boundary flip, accepted" : "order only, accepted",
+                sg_ok ? "" : ", shared gate", tag, r, v.max_gap, v.worst_expert, v.why.empty() ? "" : ": ", v.why.c_str());
+    for (int j = 0; j < K; ++j) std::printf(" %d(%.6g w %.5f)", rids[ko + j], rlog[ro + rids[ko + j]], rtw[ko + j]);
+    std::printf(" | decode");
+    for (int j = 0; j < K; ++j) std::printf(" %d(%.6g w %.5f)", dids[ko + j], dlog[ro + dids[ko + j]], dtw[ko + j]);
     std::printf("\n");
   }
+  std::printf("  [route summary] %s: %d of %d rows boundary flips, largest logit gap %.2e (tolerance %.2e)\n", tag, rc.ties, M, worst_gap, 1.0 / 4096);
   return rc;
 }
 
@@ -1789,6 +1773,7 @@ void test_rows(xenithium::Fabric &f, const Model &m0, const char *tag, int M) {
   // decode slices (waits per slice to read the routing record)
   std::vector<int32_t> dids(static_cast<size_t>(M) * K);
   std::vector<float> dtw(dids.size());
+  std::vector<float> dlog(static_cast<size_t>(M) * d[0].w.router.n), dsg(static_cast<size_t>(M));  // the decode router's fp32 logits and shared gates
   for (int sl = 0; sl * 4 < M; ++sl) {
     const int rows = std::min(4, M - 4 * sl);
     for (int c = 0; c < C; ++c)
@@ -1797,6 +1782,8 @@ void test_rows(xenithium::Fabric &f, const Model &m0, const char *tag, int M) {
     for (int c = 0; c < C; ++c) f.compute(c).wait_and_throw();
     k::MoeRoute rt;
     f.compute(0).memcpy(&rt, d[0].sc.route, sizeof rt).wait();
+    f.compute(0).memcpy(&dlog[static_cast<size_t>(4 * sl) * d[0].w.router.n], d[0].sc.logits, static_cast<size_t>(rows) * d[0].w.router.n * 4).wait();
+    for (int r = 0; r < rows; ++r) dsg[static_cast<size_t>(4 * sl + r)] = rt.shared_gate[r];
     for (int r = 0; r < rows; ++r)
       for (int j = 0; j < K; ++j) {
         dids[static_cast<size_t>(4 * sl + r) * K + j] = rt.ids[r][j];
@@ -1818,7 +1805,9 @@ void test_rows(xenithium::Fabric &f, const Model &m0, const char *tag, int M) {
   f.compute(0).memcpy(rtw.data(), rs[0].topw, rtw.size() * 4).wait();
   std::vector<float> rlog(static_cast<size_t>(M) * d[0].w.router.n);
   f.compute(0).memcpy(rlog.data(), rs[0].logits, rlog.size() * 4).wait();
-  const RouteCheck rcheck = route_check(rids, rtw, dids, dtw, rlog, d[0].w.router.n, K, M, tag);
+  std::vector<float> rsg(static_cast<size_t>(M));
+  f.compute(0).memcpy(rsg.data(), rs[0].sg, rsg.size() * 4).wait();
+  const RouteCheck rcheck = route_check(rids, rtw, rsg, rlog, dids, dtw, dsg, dlog, d[0].w.router.n, m.s.experts, K, M, tag);
   const bool route = rcheck.ok;
   const auto dec16 = read16(f.compute(0), odec[0], static_cast<size_t>(M) * H);
   std::vector<float> dec(dec16.size());
@@ -1961,7 +1950,10 @@ void test_rows(xenithium::Fabric &f, const Model &m0, const char *tag, int M) {
   std::snprintf(what, sizeof what, "%s rows %d: out vs the decode path on 4-row slices %s", tag, M, cmp_text(cmp).c_str());
   // A near-tie row takes another expert in one path, so its outputs differ by more than summation order: the bound is
   // then worst <= 1/64 and, for a short call (n <= 4096 elements), up to 5 % of the elements (else the usual 1 %).
-  expect(rcheck.ties == 0 ? cmp_ok(cmp) : (cmp.scaled <= 1.0 / 64 && cmp.off * 100 <= cmp.n * (cmp.n <= 4096 ? 5u : 1u)), what);
+  // A short call (n <= 4096 elements: one or a few rows) has too few elements for the 1 % rule: one bf16 flip in one expert's
+  // h moves every output element of its row a little, so a single row of 2048 shows 2-3 % differing elements (c593).
+  expect(rcheck.ties == 0 ? (cmp.scaled <= 1.0 / 128 && cmp.off * 100 <= cmp.n * (cmp.n <= 4096 ? 5u : 1u))
+                          : (cmp.scaled <= 1.0 / 64 && cmp.off * 100 <= cmp.n * (cmp.n <= 4096 ? 5u : 1u)), what);
   std::snprintf(what, sizeof what, "%s rows %d: both cards bit-identical, run-to-run bit-identical, no mailbox error", tag, M);
   expect(same && again == a && err == 0, what);
   std::snprintf(what, sizeof what, "%s rows %d: split into two calls (at M / 4, at about M / 2) == one call, bit for bit", tag, M);
@@ -3188,6 +3180,21 @@ int main() {
         test_cards(f, tp, "qwen4 dims, TP");
       }
       for (int M : {1, 37, 300}) test_rows(f, q4, "qwen4 dims, moe_rows", M);
+      // c587: the opt-in test-time top-k with token_alpha (moe_topk_norm.hpp): the route's picks and weights against the host
+      // reference (moe_route_row_ref, itself checked against Eq. 4 by test-moe-topk-host) in decode, the wide steps, two cards and
+      // the prompt path (moe_rows), at 4 / 12 / 16 experts per token (norm_k = k_train 8) and 16 plain.
+      const int topk_cases[4][2] = {{4, 8}, {12, 8}, {16, 8}, {16, 0}};  // {experts per token, norm_k (k_train for token_alpha, else 0)}
+      for (const auto &tc : topk_cases) {
+        const int r = tc[0], nk = tc[1];
+        Model v = q4;
+        v.s.topk = r;
+        v.s.norm_k = nk;
+        const std::string tag = "qwen4 dims, top-" + std::to_string(r) + (nk ? " token_alpha" : " plain");
+        test_one(f, v, tag.c_str());
+        test_wide(f, v, tag.c_str());
+        if (two) test_cards(f, v, tag.c_str());
+        test_rows(f, v, tag.c_str(), 37);
+      }
     }
     test_w8_all(f, two);
     if (loader.size() >= static_cast<size_t>(k::kWireCardsMax)) {  // TP4 (160 columns per card, the four-card wires)

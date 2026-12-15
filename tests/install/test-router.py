@@ -77,6 +77,16 @@ try:
     spec = importlib.util.spec_from_file_location("bline_router", ROUTER); mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
     H = mod.make_handler(None, KEY, types.SimpleNamespace(client_timeout=1))
     check("router handler sets TCP_NODELAY (disable_nagle_algorithm)", getattr(H, "disable_nagle_algorithm", False) is True)
+    # F14a: the handler carries the teardown main() calls on SIGTERM, and it is safe with nothing started
+    fn0 = getattr(H, "shutdown_resources", None)
+    raised0 = None
+    try:
+        if fn0 is not None:
+            fn0()
+    except Exception as e:
+        raised0 = type(e).__name__
+    check("F14a: make_handler attaches a shutdown_resources that runs clean with nothing started",
+          callable(fn0) and raised0 is None, (callable(fn0), raised0))
     # 1 non-stream passthrough + 2 key check + 8 /v1/models
     bp = [backend("b%d" % i) for i in range(3)]
     ports = [p for p, _ in bp]
@@ -254,7 +264,14 @@ try:
 
     b8 = backend("ui8")
     rp8, _ = router([b8[0]], errfile=os.path.join(work, "router8.err"))
-    # 1 the shell: no key, 200, text/html, the security headers, and never the key itself
+    # 1 the shell: no key, 200, text/html, the security headers, and never the key itself; GET / -> 302 /ui
+    st0, hd0, body0 = ui_get(rp8, "/")
+    check("GET / without a key: 302 redirect to /ui with UI security headers",
+          st0 == 302 and hd0.get("Location") == "/ui" and body0 == b"" and all(hd0.get(k) == v for k, v in SEC.items()),
+          (st0, hd0.get("Location"), len(body0)))
+    st0h, hd0h, body0h = ui_get(rp8, "/", method="HEAD")
+    check("HEAD / without a key: 302 redirect to /ui, empty body",
+          st0h == 302 and hd0h.get("Location") == "/ui" and body0h == b"", (st0h, hd0h.get("Location")))
     st, hd, body = ui_get(rp8, "/ui")
     check("GET /ui without a key: 200 text/html", st == 200 and hd.get("Content-Type") == "text/html; charset=utf-8", (st, hd.get("Content-Type")))
     check("GET /ui carries the section 2.4 security headers", all(hd.get(k) == v for k, v in SEC.items()), {k: hd.get(k) for k in SEC})
@@ -289,19 +306,346 @@ try:
           KEY not in log8 and "Bearer" not in log8 and "Authorization" not in log8,
           {"key_in_log": KEY in log8, "bearer_in_log": "Bearer" in log8, "lines": len(log8.splitlines())})
     check("router log shows the /ui routes were served",
-          all(s in log8 for s in ("/ui 200", "/ui/api/status 401", "/ui/api/status 200")),
-          {s: s in log8 for s in ("/ui 200", "/ui/api/status 401", "/ui/api/status 200")})
+          all(s in log8 for s in ("/ 302", "/ui 200", "/ui/api/status 401", "/ui/api/status 200")),
+          {s: s in log8 for s in ("/ 302", "/ui 200", "/ui/api/status 401", "/ui/api/status 200")})
     # 4 --no-ui turns both routes off (they fall through to the router's 404)
     rp8b, _ = router([b8[0]], ["--no-ui"], errfile=os.path.join(work, "router8b.err"))
+    st0b, _, _ = ui_get(rp8b, "/")
     st, _, _ = ui_get(rp8b, "/ui")
     st2, _, _ = ui_get(rp8b, "/ui/api/status", key=KEY)
-    check("--no-ui: /ui and /ui/api/status are gone (404)", st == 404 and st2 == 404, (st, st2))
+    check("--no-ui: /, /ui and /ui/api/status are gone (404)", st0b == 404 and st == 404 and st2 == 404, (st0b, st, st2))
     # 5 a missing shell degrades to 404; the status route does not read the shell, so it still works
     rp8c, _ = router([b8[0]], ["--ui-path", os.path.join(work, "no-such-index.html")], errfile=os.path.join(work, "router8c.err"))
     st, _, body = ui_get(rp8c, "/ui")
     st2, _, _ = ui_get(rp8c, "/ui/api/status", key=KEY)
     check("--ui-path missing: /ui is 404 NotFoundError, /ui/api/status still 200",
           st == 404 and json.loads(body)["error"]["type"] == "NotFoundError" and st2 == 200, (st, st2))
+
+    # --- c643 F17: /ui/api/agent/turn must take the vision upload the Web UI allows (4 images x 6 MiB raw is
+    # ~32 MiB of base64 in the JSON, and /v1/chat/completions accepts it). The old cap was 4 MiB. ------------
+    def agent_setup(tag):
+        h = os.path.join(work, "agent-" + tag)
+        os.makedirs(h, mode=0o700, exist_ok=True)
+        ws = os.path.join(work, "ws-" + tag)
+        os.makedirs(ws, exist_ok=True)
+        cfg = os.path.join(h, "agent.json")
+        with open(cfg, "w") as f:
+            json.dump({"enabled": True, "workspaces": [ws], "max_rounds": 4, "approval_timeout_s": 5.0}, f)
+        os.chmod(cfg, 0o600)
+        return ["--bline-home", h, "--sysfs", "", "--procfs", "", "--health-interval", "60",
+                "--health-fails", "2", "--agent-keepalive", "3600"]
+
+    def vision_turn(port, pad):
+        """POST /ui/api/agent/turn with a base64 image of `pad` bytes: (status, content-type, sse lines)."""
+        body = json.dumps({"model": "qwen4-35b-a3b", "mode": "chat", "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "what is in this image?"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * pad}}]}]}).encode()
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+        try:
+            c.request("POST", "/ui/api/agent/turn", body=body,
+                      headers={"Authorization": "Bearer " + KEY, "Content-Type": "application/json"})
+            r = c.getresponse()
+            st, ctype = r.status, r.getheader("Content-Type")
+            lines = []
+            while st == 200:
+                ln = r.fp.readline()
+                if not ln:
+                    break
+                lines.append(ln)
+            return st, ctype, lines
+        except OSError as e:
+            # a server that refuses the body before reading it closes the connection under the sendall
+            return "refused-before-body:%s" % type(e).__name__, None, []
+        finally:
+            c.close()
+
+    ag_port, _ = backend("ag17")
+    rp9, _ = router([ag_port], agent_setup("f17"))
+    st9, ctype9, lines9 = vision_turn(rp9, 5 * 1024 * 1024)
+    check("F17: a 5 MiB agent turn (base64 image) is answered 200 SSE, not 413 (the old cap was 4 MiB)",
+          st9 == 200 and (ctype9 or "").startswith("text/event-stream") and any(b"turn_end" in x for x in lines9),
+          (st9, ctype9, len(lines9)))
+    # over the 36 MiB cap: the Content-Length is checked before the body is read, so the header alone is enough
+    s9 = socket.create_connection(("127.0.0.1", rp9), timeout=10)
+    s9.sendall(("POST /ui/api/agent/turn HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\n"
+                "Content-Type: application/json\r\nContent-Length: 38000000\r\n\r\n" % KEY).encode())
+    head9 = s9.recv(4096)
+    while b"\r\n\r\n" in head9 and len(head9) < 8192:
+        more = s9.recv(4096)
+        if not more:
+            break
+        head9 += more
+    s9.close()
+    check("F17: a 38000000-byte agent turn body is refused with 413 (the cap is 36 MiB, not 256)",
+          head9.startswith(b"HTTP/1.1 413") and b"36 MiB" in head9, head9[:120])
+
+    # --- c643 F14a: SIGTERM must tear the children down. The benchmark runs in its own session
+    # (start_new_session=True) and spawns a child of its own, so a router that dies on the signal leaves
+    # both behind. Checked on bline-router.py AND on bline-ui.py, which shares the handler. ------------------
+    def pid_running(pid):
+        try:
+            with open("/proc/%d/stat" % pid) as f:
+                return f.read().rsplit(") ", 1)[1].split()[0] not in ("Z", "X")
+        except OSError:
+            return False
+
+    bench_script = os.path.join(work, "fake-bench")
+    pidfile = os.path.join(work, "bench.pids")
+    with open(bench_script, "w") as f:
+        f.write("#!/usr/bin/env python3\n"
+                "import os, subprocess, sys, time\n"
+                "kid = subprocess.Popen(['sleep', '300'])\n"
+                "with open(os.environ['BLINE_FAKE_BENCH_PIDS'], 'w') as fh:\n"
+                "    fh.write('%d %d %d\\n' % (os.getpid(), os.getpgid(0), kid.pid))\n"
+                "time.sleep(300)\n")
+    os.chmod(bench_script, 0o755)
+    UI_SCRIPT = os.path.join(HERE, "..", "..", "scripts", "bline-ui.py")
+    errfiles = []   # kept open: the child writes its teardown log here, the test reads it after the exit
+    for tag, script in (("router", ROUTER), ("ui", UI_SCRIPT)):
+        open(pidfile, "w").write("")
+        runs = os.path.join(work, "runs-" + tag)
+        os.makedirs(runs, exist_ok=True)
+        bport, _ = backend(tag + "14")
+        rp = free_port()
+        errf = os.path.join(work, "sigterm-%s.err" % tag)
+        errh = open(errf, "w")
+        errfiles.append(errh)
+        p = spawn([sys.executable, "-I", script, "--listen", "127.0.0.1:%d" % rp, "--key-file", keyfile,
+                   "--health-interval", "0.5", "--health-fails", "1", "--backend", "http://127.0.0.1:%d" % bport,
+                   "--bench-bin", bench_script, "--bench-runs", runs], stderr=errh,
+                  env=dict(os.environ, BLINE_FAKE_BENCH_PIDS=pidfile))
+        wait_port(rp)
+        c = http.client.HTTPConnection("127.0.0.1", rp, timeout=10)
+        c.request("POST", "/ui/api/bench", body=json.dumps({"action": "start"}).encode(),
+                  headers={"Authorization": "Bearer " + KEY, "Content-Type": "application/json"})
+        st_b = c.getresponse().read()
+        c.close()
+        end = time.time() + 5
+        pids = []
+        while time.time() < end:
+            txt = open(pidfile).read().split()
+            if len(txt) == 3:
+                pids = [int(x) for x in txt]
+                break
+            time.sleep(0.05)
+        check("F14a %s: the fake benchmark started in its own session" % tag,
+              len(pids) == 3 and pid_running(pids[0]) and pid_running(pids[2]), (st_b[:60], pids))
+        t0 = time.time()
+        p.send_signal(signal.SIGTERM)
+        try:
+            rc = p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            rc = "still running after 5 s"
+            p.kill()
+            p.wait()
+        dt = time.time() - t0
+        check("F14a %s: SIGTERM ends the server cleanly (exit 0) within 5 s" % tag, rc == 0, (rc, round(dt, 2)))
+        left = [x for x in pids if pid_running(x)]
+        check("F14a %s: the benchmark and the child it spawned are gone (no orphan session left)" % tag,
+              not left, {"pids": pids, "left": left})
+        for x in left:
+            try:
+                os.kill(x, signal.SIGKILL)
+            except OSError:
+                pass
+        # the teardown log of a clean stop: a benchmark that died on the SIGTERM is the desired outcome, so no
+        # ProcessLookupError and no "shutdown: bench ..." line may appear in stderr
+        err_txt = open(errf).read()
+        check("F14a %s: clean SIGTERM teardown logs no ProcessLookupError and no 'shutdown: bench' line" % tag,
+              "ProcessLookupError" not in err_txt and "shutdown: bench" not in err_txt, err_txt[-400:])
+
+    # --- c643 F18: a benchmark that is ONE process (no children of its own) leaves an empty process group the
+    # moment it exits on SIGTERM, and os.killpg on a group with no members raises ProcessLookupError. That used to
+    # be logged on every clean stop. The teardown must treat a dead group as success, not as an error. ----------
+    solo_script = os.path.join(work, "fake-bench-solo")
+    with open(solo_script, "w") as f:
+        f.write("#!/usr/bin/env python3\n"
+                "import os, time\n"
+                "with open(os.environ['BLINE_FAKE_BENCH_PIDS'], 'w') as fh:\n"
+                "    fh.write('%d\\n' % os.getpid())\n"
+                "time.sleep(300)\n")
+    os.chmod(solo_script, 0o755)
+    open(pidfile, "w").write("")
+    sbport, _ = backend("solo18")
+    srp = free_port()
+    serr = os.path.join(work, "sigterm-solo.err")
+    srh = open(serr, "w")
+    errfiles.append(srh)
+    sp = spawn([sys.executable, "-I", ROUTER, "--listen", "127.0.0.1:%d" % srp, "--key-file", keyfile,
+                "--health-interval", "0.5", "--health-fails", "1", "--backend", "http://127.0.0.1:%d" % sbport,
+                "--bench-bin", solo_script, "--bench-runs", os.path.join(work, "runs-solo")], stderr=srh,
+               env=dict(os.environ, BLINE_FAKE_BENCH_PIDS=pidfile))
+    wait_port(srp)
+    c = http.client.HTTPConnection("127.0.0.1", srp, timeout=10)
+    c.request("POST", "/ui/api/bench", body=json.dumps({"action": "start"}).encode(),
+              headers={"Authorization": "Bearer " + KEY, "Content-Type": "application/json"})
+    c.getresponse().read()
+    c.close()
+    end = time.time() + 5
+    solo = []
+    while time.time() < end:
+        txt = open(pidfile).read().split()
+        if len(txt) == 1:
+            solo = [int(txt[0])]
+            break
+        time.sleep(0.05)
+    check("F18: the one-process fake benchmark started in its own session",
+          len(solo) == 1 and pid_running(solo[0]), solo)
+    sp.send_signal(signal.SIGTERM)
+    try:
+        rc18 = sp.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        rc18 = "still running after 5 s"
+        sp.kill()
+        sp.wait()
+    check("F18: SIGTERM ends the server cleanly (exit 0) with a one-process benchmark", rc18 == 0, rc18)
+    err18 = open(serr).read()
+    check("F18: a clean stop of a one-process benchmark logs no ProcessLookupError and no 'shutdown: bench' line",
+          "ProcessLookupError" not in err18 and "shutdown: bench" not in err18, err18[-400:])
+
+    # --- c643 F18b: with XEN_ROUTER_MAX_BODY capped below 1 MiB the agent-turn 413 must name the limit in bytes:
+    # "%d MiB" % (max_turn // 1048576) prints "0 MiB" for any cap under 1 MiB. Over HTTP the generic body cap
+    # (n > MAX_BODY, refused before the route is reached) answers first, so the agent-turn wording is checked on
+    # the module's own formatter; the request below proves the sub-1 MiB cap is honoured end to end. -----------
+    bb18, _ = backend("b18b")
+    rb18 = free_port()
+    pb18 = spawn([sys.executable, "-I", ROUTER, "--listen", "127.0.0.1:%d" % rb18, "--key-file", keyfile,
+                  "--backend", "http://127.0.0.1:%d" % bb18] + agent_setup("f18b"),
+                 env=dict(os.environ, XEN_ROUTER_MAX_BODY=str(512 * 1024)))
+    wait_port(rb18)
+    sb = socket.create_connection(("127.0.0.1", rb18), timeout=10)
+    sb.settimeout(2.0)
+    # the cap is checked from Content-Length before the body is read, so the header alone is enough
+    sb.sendall(("POST /ui/api/agent/turn HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\n"
+                "Content-Type: application/json\r\nContent-Length: 600000\r\n\r\n" % KEY).encode())
+    buf18 = b""
+    try:
+        while len(buf18) < 8192:
+            more = sb.recv(4096)
+            if not more:
+                break
+            buf18 += more
+            if b"\r\n\r\n" in buf18 and len(buf18) > 200:
+                break
+    except OSError:
+        pass   # the server may close, or go quiet after the answer: what arrived is what the client saw
+    sb.close()
+    check("F18b: a 600000-byte agent turn under a 512 KiB cap is refused 413 and never says '0 MiB'",
+          buf18.startswith(b"HTTP/1.1 413") and b"0 MiB" not in buf18, buf18[:200])
+    check("F18b: the agent-turn cap reads '36 MiB' at 36 MiB and exact bytes under 1 MiB (never '0 MiB')",
+          mod.turn_limit_text(36 * 1024 * 1024) == "36 MiB"
+          and mod.turn_limit_text(1024 * 1024) == "1 MiB"
+          and mod.turn_limit_text(512 * 1024) == "524288 bytes"
+          and mod.turn_limit_text(1048575) == "1048575 bytes",
+          [mod.turn_limit_text(x) for x in (36 * 1024 * 1024, 1024 * 1024, 512 * 1024, 1048575)])
+
+    # --- c649 N2: SIGTERM must not orphan an in-flight grep worker -------------------------------
+    # SLOW_PAT is 16 sequential quantifiers with no nested group, so it PASSES _check_regex_safe, yet
+    # it backtracks for ~5.9 s inside the _RegexMatchWorker child on "a"*16+"!" (measured twice:
+    # 5.90 s / 5.87 s). A real child is therefore alive when SIGTERM lands, and shutdown_resources()
+    # has to kill it: the turn runs on a daemon handler thread that never reaches its own finally:.
+    SLOW_PAT = "a*" * 16 + "b"
+
+    def children_of(pid, only_c=True):
+        """Live child pids of `pid`; only_c keeps just the `-c` children (the grep worker)."""
+        out = []
+        for e in os.listdir("/proc"):
+            if not e.isdigit():
+                continue
+            try:
+                with open("/proc/%s/stat" % e) as f:
+                    ppid = int(f.read().rsplit(") ", 1)[1].split()[1])
+                if ppid != int(pid):
+                    continue
+                if only_c and b"-c" not in open("/proc/%s/cmdline" % e, "rb").read():
+                    continue
+                out.append(int(e))
+            except (OSError, IndexError, ValueError):
+                continue
+        return out
+
+    n2_home = os.path.join(work, "n2-home")
+    n2_ws = os.path.join(work, "n2-ws")
+    os.makedirs(n2_home, mode=0o700, exist_ok=True)
+    os.makedirs(n2_ws, exist_ok=True)
+    with open(os.path.join(n2_ws, "bomb.txt"), "w") as f:
+        f.write("a" * 16 + "!\n")
+    n2_cfg = os.path.join(n2_home, "agent.json")
+    with open(n2_cfg, "w") as f:
+        json.dump({"enabled": True, "workspaces": [n2_ws], "max_rounds": 4,
+                   "approval_timeout_s": 5.0, "grep_regex_timeout_s": 30}, f)
+    os.chmod(n2_cfg, 0o600)
+    n2_port = free_port()
+    n2_backend = spawn([sys.executable, "-I", FAKE, "--port", str(n2_port), "--name", "n2ag",
+                        "--key-file", keyfile, "--script-mode"])
+    wait_port(n2_port)
+    c = http.client.HTTPConnection("127.0.0.1", n2_port, timeout=10)
+    c.request("POST", "/fake/script", body=json.dumps({"turns": [
+        {"tool_calls": [{"id": "n2g1", "name": "grep_text",
+                         "arguments": {"query": SLOW_PAT, "regex": True, "path": "bomb.txt"}}]},
+        {"content": "done"}]}).encode(), headers={"Content-Type": "application/json"})
+    c.getresponse().read(); c.close()
+    n2rp = free_port()
+    n2err = os.path.join(work, "sigterm-n2.err")
+    n2h = open(n2err, "w")     # kept open for the life of the test: the child writes its log here
+    n2p = spawn([sys.executable, "-I", ROUTER, "--listen", "127.0.0.1:%d" % n2rp, "--key-file", keyfile,
+                 "--health-interval", "60", "--health-fails", "2",
+                 "--backend", "http://127.0.0.1:%d" % n2_port, "--bline-home", n2_home,
+                 "--sysfs", "", "--procfs", ""], stderr=n2h)
+    wait_port(n2rp)
+    n2_stop = threading.Event()
+
+    def n2_turn():
+        try:
+            cc = http.client.HTTPConnection("127.0.0.1", n2rp, timeout=60)
+            cc.request("POST", "/ui/api/agent/turn",
+                       body=json.dumps({"model": "qwen4-35b-a3b", "mode": "plan",
+                                        "messages": [{"role": "user", "content": "grep the bomb"}]}).encode(),
+                       headers={"Authorization": "Bearer " + KEY, "Content-Type": "application/json"})
+            rr = cc.getresponse()
+            while not n2_stop.is_set() and rr.fp.readline():
+                pass
+            cc.close()
+        except OSError:
+            pass
+
+    n2_th = threading.Thread(target=n2_turn, daemon=True)
+    n2_th.start()
+    kids = []
+    end = time.time() + 15
+    while time.time() < end and not kids:
+        kids = children_of(n2p.pid)
+        time.sleep(0.05)
+    check("N2: a real _RegexMatchWorker child is running under the router during the turn",
+          bool(kids) and all(pid_running(x) for x in kids), kids)
+    n2_stop.set()
+    n2p.send_signal(signal.SIGTERM)
+    time.sleep(1.5)
+    fast_orphans = [x for x in kids if pid_running(x)]
+    check("N2: 1.5 s after SIGTERM every grep worker child is already dead (not mid-backtrack)",
+          not fast_orphans, {"kids": kids, "still_running": fast_orphans})
+    t0 = time.time()
+    try:
+        rc_n2 = n2p.wait(timeout=20)
+    except subprocess.TimeoutExpired:
+        rc_n2 = "still running after 20 s"
+        n2p.kill()
+        n2p.wait()
+    dt_n2 = time.time() - t0
+    late_orphans = [x for x in kids if pid_running(x)]
+    check("N2: SIGTERM ends the router cleanly (exit 0) with 0 orphaned grep workers",
+          rc_n2 == 0 and not late_orphans, {"rc": rc_n2, "dt": round(dt_n2, 2), "kids": kids,
+                                            "orphans": late_orphans})
+    for x in kids:
+        if pid_running(x):
+            try:
+                os.kill(x, signal.SIGKILL)
+            except OSError:
+                pass
+    n2_th.join(5)
+    n2log = open(n2err).read()
+    check("N2: the clean SIGTERM teardown logs no 'shutdown: agent.close' failure",
+          "shutdown: agent.close" not in n2log, n2log[-300:])
 
     # key file empty -> refuses to start
     open(os.path.join(work, "empty"), "w").write("\n")

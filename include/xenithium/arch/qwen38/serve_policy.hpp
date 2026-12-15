@@ -23,10 +23,13 @@ namespace xenithium::arch::qwen38 {
 // same rows on four cards (their 4-128-row shapes: the W8 wide decode runs 64- and 128-row steps like int4); on one or
 // two cards they keep 4-32 rows (the wide shapes need the four-card expert TP).
 inline constexpr int kDefaultStepRows = kernels::kStepRows16, kDefaultStepRowsTp4 = kernels::kStepRows64;
-inline int q38_step_rows(const serve::Options &o, ExpertFormat wfmt) {
-  (void)wfmt;
+inline int step_rows_of(const serve::Options &o) {
   const int dflt = o.tp == 4 ? kDefaultStepRowsTp4 : kDefaultStepRows;
   return o.step_rows_or(dflt);
+}
+inline int q38_step_rows(const serve::Options &o, ExpertFormat wfmt) {
+  (void)wfmt;
+  return step_rows_of(o);
 }
 
 // The prefill experts' form when --prefill-moe is auto. Four cards take W4A8: their block kernels read int8 x and h on

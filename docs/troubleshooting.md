@@ -17,7 +17,7 @@ Contents: [many users are slow](#many-users-are-slow) - [slow first token](#slow
 [peer mailbox error](#the-server-stops-with-zecontextmakememoryresident-failed) - [clock and ASPM step](#clock-and-aspm-step-does-nothing-or-is-refused) -
 [kernel](#kernel-problems) - [device lost on kernel 7.0](#device_lost-after-tens-of-minutes-on-kernel-70) - [containers](#start-refused-because-of-a-container) - [one-card crash on a long prompt](#one-card-server-crashes-on-a-long-prompt) -
 [answers from another conversation, KV spill on](#answers-from-another-conversation-or-minutes-at-a-quarter-of-the-speed-kv-spill-on-rc8-and-older) -
-[low RAM](#install-stops-on-ram-or-the-machine-swaps) - [setup and installer](#setup-and-installer-problems)
+[low RAM](#install-stops-on-ram-or-the-machine-swaps) - [replies of "!!!!!", WSL2](#replies-of--or-a-keep-alive-warning-windows-wsl2) - [setup and installer](#setup-and-installer-problems)
 
 ## Many users are slow
 
@@ -232,13 +232,30 @@ one chosen for it, once the folder held `--kv-spill-records` conversations (64 b
 rc8 has it (CHANGES.md, rc9).
 
 **Check.** `grep -cE 'runs again from token 0|outgrew the KV capacity' ~/.local/share/bline/logs/*.log` (or your server's
-log). On rc9, `curl -s http://127.0.0.1:8000/metrics | grep kv_spill_index_moved` (use your port) counts the reloads that
+log). On rc9 and later, `curl -s http://127.0.0.1:8000/metrics | grep kv_spill_index_moved` (use your port) counts the reloads that
 older releases would have done on the wrong record.
 
-**Fix.** Update to rc9 (`scripts/bline-ctl.sh update`). Until then, turn the spill off: `spill_gib=off` in
+**Fix.** Update to the latest release (rc9 or later) with `scripts/bline-ctl.sh update`. Until then, turn the spill off: `spill_gib=off` in
 `~/.local/share/bline/layout`, then `scripts/bline-ctl.sh stop` and `start`; with your own launch, drop `--kv-spill-dir`
 (and `XEN_KV_SPILL_DIR`), or add `--kv-spill-records 0`, which stops the bound that moves the records (the list of saved
 conversations then grows without a bound).
+
+## Replies of "!!!!!", or a keep-alive WARNING (Windows, WSL2)
+
+**Symptom.** Under Windows 11 + WSL2 the first reply after some idle minutes is garbage (`!!!!!`), and every reply after it
+too, until a restart. The log may show `server: WARNING: a reply is N x token ... in a row: garbage output` or
+`server: WARNING the idle keep-alive's check answered token ..., not ... as before`.
+
+**Likely cause.** Windows paged the idle card's memory out and it came back wrong (a Reddit r/IntelArc user's WSL2 report:
+after about 4 minutes idle; a 1-token request every 45 s prevented it). **Not reproduced** by us: we have no Arc card on
+Windows.
+
+**Check.** `grep -E "WSL2 mode|keep-alive|garbage" <the server log>`: is WSL2 mode on, is the keep-alive on (`every 30 s
+idle`), did a check fail? `curl -s http://127.0.0.1:8000/metrics | grep -E "idle_keepalive|garbage_replies"`.
+
+**Fix.** Restart the server. Keep the keep-alive on (`XEN_WSL_KEEPALIVE_S` unset or 30; `0` turns it off), and if WSL2
+mode was not detected, set `XEN_WSL=1`. Keep the distro alive too (`.wslconfig` `instanceIdleTimeout=-1`). All of it:
+[wsl.md](wsl.md).
 
 ## Install stops on RAM, or the machine swaps
 

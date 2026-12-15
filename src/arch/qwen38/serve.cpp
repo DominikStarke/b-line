@@ -13,8 +13,10 @@
 #include <sstream>
 #include <string_view>
 
+#include "xenithium/arch/common/dflash.hpp"
 #include "xenithium/arch/common/drafter_archs.hpp"
 #include "xenithium/arch/common/vision.hpp"
+#include "xenithium/arch/qwen38/decode_tuning.hpp"
 #include "xenithium/arch/qwen38/model.hpp"
 #include "xenithium/arch/qwen38/serve_policy.hpp"
 #include "xenithium/arch/qwen38/step_model.hpp"
@@ -46,8 +48,13 @@ serve::VisionPlan vision_plan(const serve::Options &o, const model::ModelConfig 
 ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cfg) {
   if (o.prefill_gemm == "onednn-all")  // (qwen35's int4 trunk only; this arch's trunk is int8)
     throw serve::OptionError("--prefill-gemm onednn-all: every int4 prefill GEMM on oneDNN is built for the dense 27B (qwen35); arch qwen38 takes onednn|esimd");
-  const Config tc0 = Config::parse(cfg);
+  Config tc0 = Config::parse(cfg);
   check_expert_forms(o, tc0);
+  try {  // the opt-in test-time top-k against this checkpoint's k_train and expert count (refused here, before any card work)
+    tc0.apply_moe_topk(o.moe_topk, kernels::moe_topk_norm_parse(o.moe_topk_norm));
+  } catch (const std::invalid_argument &e) {
+    throw serve::OptionError(e.what());
+  }
   ModelOptions mo;
   mo.slots = o.slots;
   const int sr = q38_step_rows(o, tc0.wfmt);
@@ -122,6 +129,8 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
     mo.dflash_feat_tap = o.drafter_feat_tap;
     mo.dflash_dense_bytes = o.q38_drafter_int4 != 0 ? 4 : 1;  // opt-in int4 g128 RTN + fused w4a16 swiglu (default int8)
   }
+  mo.moe_topk = o.moe_topk;  // opt-in test-time top-k (0 = the checkpoint's); validated above
+  mo.moe_topk_norm = kernels::moe_topk_norm_parse(o.moe_topk_norm);
   // a KV pool shared by the slots; auto = at least min(slots, 4) contexts, each counted at most at the trained
   // positions, and at least one whole context (past the trained positions the max context runs on YaRN)
   mo.kv_pool_tokens = o.kv_pool_tokens >= 0 ? o.kv_pool_tokens : serve::shared_pool_auto(o.slots, o.context, Config::parse(cfg).max_positions);
@@ -143,6 +152,37 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   return mo;
 }
 
+// XEN_SLOTS_WIDE (17..32 slots on one or two cards): the checks both the load and --plan run, before anything loads.
+// Read only when slots > 16 on one or two cards (slots_wide_on); without the flag nothing here runs and the Model refuses
+// such a count with its own message, as before. "" = fine.
+std::string wide_slots_problem(const serve::Options &o) {
+  if (!slots_wide_on(o.slots, o.tp, std::getenv("XEN_SLOTS_WIDE"))) return "";
+  return slots_problem(o.slots, o.tp, step_rows_of(o), true);
+}
+
+// The VRAM each slot above 16 takes per card on one or two cards, from the allocations (compute_slot_vram), in GiB.
+// The drafter's sizes come from its config.json (a drafter that cannot be read counts as RadixArk's 5-layer one).
+double wide_slot_gib(const serve::Options &o, const Config &c, bool dflash, const ModelOptions &mo) {
+  SlotVramSpec sp;
+  sp.cards = o.tp;
+  sp.linear_layers = c.layers - c.full_layers();
+  sp.qsa_layers = c.full_layers();
+  sp.gdn_nk = c.lin_k_heads, sp.gdn_nv = c.lin_v_heads, sp.gdn_dk = c.lin_k_dim, sp.gdn_dv = c.lin_v_dim;
+  sp.hidden = c.hidden, sp.hc_streams = c.hc;
+  sp.context = o.context;
+  sp.has_dflash = dflash;
+  if (dflash) {
+    sp.dflash_ctx_defer = mo.dflash_ctx_defer;
+    try {
+      const arch::DFlashConfig dc = arch::DFlashConfig::load(mo.dflash_dir);
+      sp.dflash_layers = dc.layers, sp.dflash_kv_heads = dc.kv_heads, sp.dflash_head_dim = dc.head_dim, sp.dflash_window = dc.window;
+      sp.dflash_hidden = dc.hidden, sp.dflash_target_layers = static_cast<int>(dc.target_layers.size());
+    } catch (const std::exception &) {
+    }
+  }
+  return static_cast<double>(compute_slot_vram(sp).total) / 1073741824.0;
+}
+
 // --plan: the memory a launch will have, before it. An ESTIMATE of the load's own arithmetic, per card:
 //   room    = the card - the weights - the runtime (scratch, states, graphs, staging) - the reserve
 //   KV pool = a number: that many tokens; auto: the room every routed expert leaves (room - all experts), at least
@@ -160,7 +200,8 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   serve::Options oo = o;
   oo.hot_rank.clear();  // the ranking does not move the counts
   const ModelOptions mo = model_options(oo, cfg);
-  const auto c = Config::parse(cfg);
+  auto c = Config::parse(cfg);
+  c.apply_moe_topk(mo.moe_topk, mo.moe_topk_norm);  // sv.moe_topk below sizes the step scratch by the test-time count
   const int sr = q38_step_rows(o, c.wfmt);
   double step128_extra_gib = 0.0;
   if (sr > kernels::kStepRows64) {
@@ -197,8 +238,15 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
     step128_extra_gib = static_cast<double>(std::max<int64_t>(0, step_vram_delta_vs64(sv))) / G;
   }
   // + the 64-row step's scratch (+ exact 128-row step delta when opted in)
+  // the fitted 0.0525 GiB per slot holds for the first 16; each slot above 16 (XEN_SLOTS_WIDE, one or two cards) is counted
+  // from the allocations: about 0.1 GiB on one card with the drafter, 0.05 on two (compute_slot_vram)
+  double wide_extra_gib = 0.0;
+  if (o.slots > kernels::kSegs16 && o.tp != 4) {
+    if (const std::string why = wide_slots_problem(o); !why.empty()) throw serve::OptionError(why);
+    wide_extra_gib = (o.slots - kernels::kSegs16) * (wide_slot_gib(o, c, !mo.dflash_dir.empty(), mo) - 0.0525);
+  }
   const double kRuntimeGiB = 1.153 + 0.0525 * o.slots + 0.000533 * std::max(0, chunk_rows - 512) +
-                             (sr > kernels::kStepRows32 ? 0.42 : 0.0) + step128_extra_gib;
+                             (sr > kernels::kStepRows32 ? 0.42 : 0.0) + step128_extra_gib + wide_extra_gib;
   const auto ck = model::Checkpoint::open(o.model_dir);
   const auto arch = model::open_arch(cfg);
   model::DeployParams p;
@@ -263,6 +311,16 @@ class Backend final : public serve::Backend {
       throw serve::OptionError("--mtp-depth takes 1.." + std::to_string(StepModelAdapter::kDepth) + " (the MTP depth of one decoding sequence)");
     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
     const auto cards = serve::cards_for(*loader_, o_.tp, o_.card, "qwen38", true, true);  // TP2 + EP2, TP1 or TP4
+    if (o_.slots > kernels::kSegs16 && o_.tp != 4) {  // XEN_SLOTS_WIDE: the limit and the step budget, then the memory, before anything loads
+      if (const std::string why = wide_slots_problem(o_); !why.empty()) throw serve::OptionError(why);
+      if (slots_wide_on(o_.slots, o_.tp, std::getenv("XEN_SLOTS_WIDE"))) {
+        const ModelOptions pm = model_options(o_, cfg);
+        (void)plan(o_, cfg, {});  // throws (the model, or the KV pool, does not fit the card) with the GiB short
+        const double per = wide_slot_gib(o_, Config::parse(cfg), !pm.dflash_dir.empty(), pm);
+        std::fprintf(stderr, "server: XEN_SLOTS_WIDE=1: %d slots; each slot above 16 takes about %.3f GiB per card (GDN states, drafter rings, buffers), %.2f GiB in all\n", o_.slots, per,
+                     (o_.slots - kernels::kSegs16) * per);
+      }
+    }
     const ModelOptions mo = model_options(o_, cfg);
     // queue profiling only for XEN_PF_PROFILE (its phase splits read event times)
     fab_ = std::make_unique<Fabric>(*loader_, cards, util::env_flag("XEN_PF_PROFILE"));
@@ -283,6 +341,9 @@ class Backend final : public serve::Backend {
     if (ls.w4_overrides > 0)  // --w4-tensors / --gdn-w4 int4*
       std::fprintf(stderr, "server: %d dense matrices as int4 g128 (%s%s)\n", ls.w4_overrides,
                    o_.w4_tensors.empty() ? ("--gdn-w4 " + o_.gdn_w4).c_str() : ("--w4-tensors " + o_.w4_tensors).c_str(), (std::string(o_.w4_mse ? ", MSE clip" : "") + (o_.w4_rot ? ", Hadamard-128 basis (--w4-rot 1)" : "")).c_str());
+    if (o_.moe_topk != 0)  // opt-in test-time MoE top-k (--moe-topk): never printed on the default path
+      std::fprintf(stderr, "server: MoE top-k %d routed experts per token instead of the checkpoint's, weights %s (--moe-topk / --moe-topk-norm; Ebing and Glavas 2026, Eq. 4)\n",
+                   o_.moe_topk, o_.moe_topk_norm.empty() ? "none" : o_.moe_topk_norm.c_str());
     if (m.has_dflash() && o_.drafter_feat_shift != 0) std::fprintf(stderr, "server: DFlash feature taps one layer earlier (--drafter-feat-shift 1)\n");
     if (m.has_dflash()) std::fprintf(stderr, "server: DFlash features = %s\n", o_.drafter_feat_tap ? "the attention input (HC mix) of the next layer (--drafter-feat-tap 1)" : "the mean of the HC streams");
     if (ls.hot_asked >= 0)
@@ -324,6 +385,12 @@ class Backend final : public serve::Backend {
     std::fprintf(stderr, "server: steps of up to %d rows (%s)\n", adapter_->max_rows(),
                  format_step_vram_line(ls.step_vram, ls.step_vram_64, ls.host_staged, ls.pair_direct).c_str());
     if (o_.conf_rows != 0 && m.has_dflash()) model_->dflash()->keep_draft_probs(true);  // --conf-rows: what the steps rank by
+    if (o_.conf_rows != 0 && m.has_dflash() && xenithium::util::env_flag("XEN_CONF_ROWS_WIDE")) {  // opt-in: 9-16 streams on 32-row steps
+      const double extra = core::conf::parse_extra_ms(std::getenv("XEN_CONF_EXTRA_MS"), StepModelAdapter::kConfWideExtraMs);
+      adapter_->set_conf_wide(true, extra);
+      std::fprintf(stderr, "server: rows by the drafts' confidence at %d-%d streams (XEN_CONF_ROWS_WIDE; %s, +%.2f ms per step in the pick)\n", StepModelAdapter::kConfWideFrom,
+                   StepModelAdapter::kConfWideTo, adapter_->max_rows() == kernels::kStepRows32 ? "32-row steps" : "needs --step-rows 32: no effect on this budget", extra);
+    }
     std::fprintf(stderr, "server: KV %s, %lld tokens (%.2f / %.2f GiB on the cards); one request up to %lld tokens (max_model_len)\n",
                  m.kv_shared() ? "pool shared by the slots" : "fixed per slot", static_cast<long long>(m.kv_pool_tokens()), m.kv_bytes(0) / 1073741824.0,
                  m.kv_bytes(m.cards() - 1) / 1073741824.0, static_cast<long long>(m.capacity()));
@@ -372,6 +439,8 @@ class Backend final : public serve::Backend {
     m.set_learning(true);
     std::fprintf(stderr, "server: warm-up took %.0f ms (step graphs recorded %d, drafter graphs %d)\n", ms, m.graphs_recorded() - g0, m.mtp_graphs_recorded() - d0);
     serve::log_warm_up_wire_errors(m.wire_errors());
+    if (o_.slots > kernels::kSegs16 && slots_wide_on(o_.slots, o_.tp, std::getenv("XEN_SLOTS_WIDE")))  // for the card check: the free VRAM against the per-slot figure above
+      std::fprintf(stderr, "server: XEN_SLOTS_WIDE=1: VRAM free on the tighter card after warm-up %.3f GiB\n", serve::vram_free_gib(*loader_, *fab_));
     // The same graphs at every longer QSA bound bucket, recorded without running, so the first request past 65,536
     // tokens (131,072, ...) does not record them. With --conf-rows the layout set comes between: first the buckets
     // the layouts cover (up to kLayoutBoundMax), then the layouts there, then the longer buckets. The graph VRAM the

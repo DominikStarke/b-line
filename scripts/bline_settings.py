@@ -16,7 +16,7 @@ REFUSE, FAILED = 2, 1        # the exit codes this module reports through Settin
 # Engine switches documented in docs/server-env.md that start-server.sh does not always name:
 # the frozen allowlist (exact names and prefixes).
 ALLOWED_XEN = {"XEN_PLE_RESIDENT", "XEN_KV_FP4_QAT", "XEN_UNCOMPRESSED", "XEN_EFFORT_RAISE",
-               "XEN_THINKING_BUDGET", "XEN_W8_ONE_CARD"}
+               "XEN_THINKING_BUDGET", "XEN_W8_ONE_CARD", "XEN_SLOTS_WIDE"}
 ALLOWED_PREFIXES = ("XEN_PF_", "XEN_TRAINED_QSA_")
 XEN_TOKEN_RE = re.compile(r"XEN_[A-Z0-9_]+")
 XEN_ASSIGN_RE = re.compile(r"^\s*(?:export\s+)?(XEN_[A-Z0-9_]+)=")

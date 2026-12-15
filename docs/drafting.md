@@ -32,70 +32,53 @@ Then pass the folder to the server as `XEN_DRAFTER_MODEL` (the serve scripts tak
 
 ## DBlaze-FT: a drafter tuned for agent and tool work (optional)
 
-**Credit:** DBlaze-FT-Qwen4-35B-A3B (Apache-2.0) is a retrain of RadixArk's DFlash2 drafter
-([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), Apache-2.0): the architecture,
-design and starting weights are RadixArk's. The training prompts are NVIDIA's public datasets
-([nvidia/Nemotron-Agentic-v1](https://huggingface.co/datasets/nvidia/Nemotron-Agentic-v1) and
-[nvidia/Nemotron-Post-Training-Dataset-v2](https://huggingface.co/datasets/nvidia/Nemotron-Post-Training-Dataset-v2);
-[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) on every row we trained on; no private data); every answer it
-learned from was written by a Qwen4 model. The target is Alibaba Cloud's Qwen team's `Qwen4-35B-A3B` (Apache-2.0),
-measured as BottleCap AI's [ThinkingCap-Qwen4-35B-A3B](https://huggingface.co/bottlecapai/ThinkingCap-Qwen4-35B-A3B)
-(Apache-2.0), stock Qwen4 and Swift (all 4-bit). Training used SpecForge (sgl-project, MIT) with our Intel GPU patches.
-The engine is B-Line, our modified fork of Niluthon's Xenithium (Apache-2.0). None of them has reviewed or endorsed this
-model. The weights are on Hugging Face, **not in this repository**; the model page has the full method, the data
-manifest (`DATA-MANIFEST.json`) and the Apache-2.0 `LICENSE` and `NOTICE`.
+**Credit:** DBlaze-FT-Qwen4-35B-A3B is a retrain of RadixArk's `Qwen4-35B-A3B-Dflash2` base drafter (Apache-2.0): the
+architecture and the starting weights are RadixArk's. The training prompts are NVIDIA's public datasets
+(Nemotron-Agentic-v1 and Nemotron-Post-Training-Dataset-v2; CC BY 4.0 on every row we trained on); every answer it
+learned from was written by a Qwen4 model. The target is the Qwen team's Qwen4-35B-A3B, measured as BottleCap's
+ThinkingCap checkpoint, stock Qwen4 and Swift (all 4-bit). The engine is B-Line, our modified fork of Niluthon's
+Xenithium. The weights are on Hugging Face, **not in this repository**; the model page has the full method, the data
+and the licence.
 
 | | |
 |---|---|
-| Model | DBlaze-FT-Qwen4-35B-A3B: the same DFlash 2 block drafter (5 layers, about 395M parameters, one BF16 safetensors file) |
+| Model | DBlaze-FT-Qwen4-35B-A3B: the same DFlash 2 block drafter (5 layers, about 395M parameters, BF16) |
 | Link | <https://huggingface.co/nxtlvltech/DBlaze-FT-Qwen4-35B-A3B> |
-| Revision | `e51eddfdceab82247fa024e14487ce8f47d159cf` (12 Dec 2026; the weights are those of the first upload; later revisions changed only the model card and `SHA256SUMS`) |
-| Licence | Apache-2.0 (`LICENSE` and `NOTICE` on the Hugging Face page); training prompts CC BY 4.0 (NVIDIA) |
-| Works with | **B-Line rc9 or later** (and other engines that load RadixArk's Qwen4 DFlash2 drafter; see "Other engines" below) |
-| Training | RadixArk's drafter (`cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7`) retrained on Qwen4 models' answers to NVIDIA's public prompts (76,668 rows, all CC BY 4.0), with `--drafter-feat-tap 1` features |
-| Folder | Its `config.json` equals RadixArk's (keeping `"quantization_config": null`), so it is a drop-in for the drafter folder: nothing else changes |
+| Revision | `e51eddfdceab82247fa024e14487ce8f47d159cf` (12 Dec 2026; the weights are those of the first upload; later revisions changed only the model card and its checksum list) |
+| Training | RadixArk's drafter retrained on Qwen4 models' answers to NVIDIA's public prompts, with `--drafter-feat-tap 1` features |
+| Folder | Its `config.json` equals RadixArk's, so it is a drop-in for the drafter folder: nothing else changes |
 | Default | **RadixArk's drafter stays the default** (the catalog, the installer and the serve scripts); DBlaze-FT is opt-in |
 
 **When to use it.** Agent and tool-calling work: it gets more guesses accepted per step on agent conversations and tool
-calls (+14.7 % and +17.0 % below). Short thinking-off replies gain +6.1 %. On chat, code, maths and prose with thinking
-on (-0.2 %), and on sampled benchmark text (-0.2 % thinking on, +0.9 % thinking off), it is as fast as RadixArk's
-drafter within noise. Replies are identical byte for byte to RadixArk's drafter's in every comparison we ran (a drafter
-only proposes; the target model decides).
+calls (about +15 % and +17 % below). Short thinking-off replies gain about 6 %. On chat, code, maths and prose with
+thinking on, and on sampled benchmark text, it is as fast as RadixArk's drafter. Replies are identical to RadixArk's
+drafter's in every comparison we ran (a drafter only proposes; the model decides).
 
-**Get it and use it (B-Line rc9 or later).**
+**Get it and use it.**
 
 ```bash
 hf download nxtlvltech/DBlaze-FT-Qwen4-35B-A3B --revision e51eddfdceab82247fa024e14487ce8f47d159cf \
   --local-dir ~/models-src/DBlaze-FT-Qwen4-35B-A3B   # about 0.8 GB, BF16
 (cd ~/models-src/DBlaze-FT-Qwen4-35B-A3B && sha256sum -c SHA256SUMS)
 # model.safetensors: cc242be6e4a6933f2c87b6855414304241b413d746ca3d5de9bd111ae1429d2c
-
-# two cards (B-Line rc9 or later)
 CARDS=0,1 MODEL=~/models/qwen4-35b-a3b-w4 DRAFTER=~/models-src/DBlaze-FT-Qwen4-35B-A3B scripts/b70/serve-2card.sh
-# one card (B-Line rc9 or later)
-CARD=0 MODEL=~/models/qwen4-35b-a3b-w4 DRAFTER=~/models-src/DBlaze-FT-Qwen4-35B-A3B scripts/b70/serve-1card.sh
 ```
 
-Works on **B-Line rc9 or later**. `DRAFTER=` is the variable `scripts/b70/serve-1card.sh` and
-`scripts/b70/serve-2card.sh` take: they export `XEN_DRAFTER_MODEL=$DRAFTER` and `XEN_DRAFTER_CUT=0` and start
-`scripts/start-server.sh` with `--drafter-feat-tap 1 --step-rows 32 --decode-wire bf16`. On
-`scripts/b70/serve-smallcard.sh` (which also passes `--drafter-feat-tap 1`) or your own `scripts/start-server.sh`
-launch, set `XEN_DRAFTER_MODEL=~/models-src/DBlaze-FT-Qwen4-35B-A3B` (and pass **`--drafter-feat-tap 1`** when calling
-`scripts/start-server.sh` directly). **`--drafter-feat-tap 1` is required**: it was trained on that tap (the input the
-next layer's attention reads), so with `--drafter-feat-tap 0` it reads different numbers than it was trained on and
-guesses worse. Our results also used B-Line's defaults `XEN_DRAFTER_INT4=1` and `XEN_EFFORT_RAISE=1`. Go back to
-RadixArk's drafter by pointing `DRAFTER=` (or `XEN_DRAFTER_MODEL=`) at its folder.
+`DRAFTER=` is the same variable the serve scripts already take (it becomes `XEN_DRAFTER_MODEL`); on your own launch,
+set `XEN_DRAFTER_MODEL=~/models-src/DBlaze-FT-Qwen4-35B-A3B`. **`--drafter-feat-tap 1` is required**: it was trained on
+that tap, so give it the same features; with `--drafter-feat-tap 0` it reads different numbers than it was trained on
+and guesses worse. `serve-1card.sh`, `serve-2card.sh` and `serve-smallcard.sh` pass it already. Go back to RadixArk's
+drafter by pointing `DRAFTER=` at its folder.
 
 **Other engines.** It loads as-is wherever RadixArk's Qwen4 DFlash 2 drafter runs (same format, same config). For the
-speed-up measured here the engine must feed it the same features as B-Line's tap 1 (for target layers 19, 23, 27, 31
-and 35, the learned mix of the 4 residual streams that the next layer's attention reads, not the plain mean of the 4
-streams); without that change we have not measured what speed-up remains. Answers stay the target model's either way.
+speed-up measured here the engine must feed it the same features as B-Line's tap 1 (for each target layer, the input
+the next layer's attention reads, not the plain mean of the 4 streams); without that change we have not measured what
+speed-up remains. Answers stay the target model's either way.
 
-**Measured on ThinkingCap** (12 Dec 2026; 2 x Arc Pro B70, tensor parallel 2, B-Line rc8 plus the Tier-2 reload fix that
-is in B-Line rc9, ThinkingCap in B-Line's 4-bit format, 1M-token context, int8/int4 KV cache, 16 slots, the same cards;
-run order RadixArk, DBlaze-FT, an earlier version of it, RadixArk again). One user; decode tok/s and tokens per
-verification step; RadixArk's figure is the mean of its two runs, which differed by up to 2 % in tok/s (and up to 8 % in
-tokens per step on the sampled sets), so changes under about 2 % are noise. All 112 greedy and fixed-seed replies were
+**Measured on ThinkingCap** (2 x Arc Pro B70, tensor parallel 2, B-Line rc8 plus the Tier-2 reload fix that is in rc9,
+ThinkingCap int4, 1M-token context, 16 slots, the same cards; run order RadixArk, DBlaze-FT, an earlier version of it,
+RadixArk again). One user; decode tok/s and tokens per verification step; RadixArk's figure is the mean of its two runs,
+which differed by up to 2 % in tok/s, so changes under about 2 % are noise. All 112 greedy and fixed-seed replies were
 identical to RadixArk's, byte for byte:
 
 | What was asked | RadixArk, tok/s | DBlaze-FT, tok/s | Change | Tokens per step |
@@ -114,10 +97,10 @@ identical to RadixArk's, byte for byte:
 The agent conversations come from the same NVIDIA dataset as the training prompts but were held out of training; the
 chat, code, maths and prose prompts are from an older public evaluation set, never trained on.
 
-**Re-measured on B-Line rc9** (`a7e4885`, 12 Dec 2026) with the method behind our published speed charts: two B70s
-(tensor parallel 2) and one B70, on a PCIe root complex with no other job, run order RadixArk, DBlaze-FT, RadixArk
-again. These sets are mostly thinking-off chat, code, maths and stories, where both drafters are already strong, so the
-gains are small; agent work is not part of this method. Decode tok/s:
+**Re-measured on rc9** (`a7e4885`, 12 Dec 2026) with the method behind our published speed charts: two B70s (tensor
+parallel 2) and one B70, on a PCIe root complex with no other job, run order RadixArk, DBlaze-FT, RadixArk again. These
+sets are mostly thinking-off chat, code, maths and stories, where both drafters are already strong, so the gains are
+small; agent work is not part of this method. Decode tok/s:
 
 | rc9 | 2 cards: RadixArk | 2 cards: DBlaze-FT | 1 card: RadixArk | 1 card: DBlaze-FT |
 |---|---:|---:|---:|---:|
@@ -131,10 +114,10 @@ gains are small; agent work is not part of this method. Decode tok/s:
 
 The RadixArk re-runs moved by 0 to 1 % on most rows (up to 6 % on the 1-user concurrency row, not shown), so changes
 under about 2 % are noise. **The 2-card, 16-user benchmark row (-3.3 %) was measured while another test shared the same
-CPU cores.** Re-run alone on its own cores (12 Dec, RadixArk and DBlaze-FT alternating, 3 boots each), 16 users together
-read 1,075 tok/s with DBlaze-FT vs 1,078 with RadixArk's (-0.25 %) and 113.8 vs 113.4 tok/s per user while decoding
-(+0.3 %), both within noise: that loss was CPU contention, not the drafter. Greedy replies were identical to RadixArk's
-on both layouts (16 of 16 thinking off, 8 of 8 thinking on).
+CPU cores.** Re-run alone on its own cores (RadixArk and DBlaze-FT alternating, 3 boots each), 16 users together read
+1,075 tok/s with DBlaze-FT vs 1,078 with RadixArk's (-0.25 %) and 113.8 vs 113.4 tok/s per user while decoding (+0.3 %),
+both within noise: that loss was CPU contention, not the drafter. Greedy replies were identical to RadixArk's on both layouts (16 of 16 thinking
+off, 8 of 8 thinking on).
 
 **Stock Qwen4 and Swift** (12 Dec 2026; B-Line rc8 plus the Tier-2 reload fix, 2 x B70, the published 4-bit targets, run
 order RadixArk, DBlaze-FT, RadixArk again; all 28 greedy and 72 seeded replies identical to RadixArk's). Decode tok/s
@@ -149,9 +132,7 @@ The RadixArk re-runs moved by 0 to 1.4 %. On Swift, 16 users together: 1,051 vs 
 
 The flat rows are real: where RadixArk's drafter already guesses well (chat, code, maths, prose, sampled text), the
 retrain adds nothing; the gain is on agent and tool text and short thinking-off replies. One pair of cards (and one
-card for the rc9 re-measure); other engines, fine-tunes and bakes (including RTN ThinkingCap from `scripts/b70/bake.sh`)
-are not measured. The model page also lists the four training stages, per-source prompt counts and offline
-teacher-forced acceptance numbers.
+card for the rc9 re-measure); other engines, fine-tunes and bakes are not measured.
 
 ## What we changed around it
 

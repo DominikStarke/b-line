@@ -1,8 +1,9 @@
 // xenithium-render-tokens: the prompt a chat request becomes in the server, offline. Host only: no GPU, no model
 // weights - the checkpoint directory is read for config.json + tokenizer.json only.
-// xenithium-render-tokens --model DIR --template FILE --cases FILE --out FILE [--images] [--effort-raise] [--flat]
+// xenithium-render-tokens --model DIR --template FILE --cases FILE --out FILE [--images] [--effort-raise] [--default-thinking V] [--flat]
 // ids are built span by span when the format fills spans (Qwen4: Tokenizer::encode_spans, as the server does);
-// --flat = the old whole-string Tokenizer::encode; --effort-raise = the server's --effort-raise 1.
+// --flat = the old whole-string Tokenizer::encode; --effort-raise = the server's --effort-raise 1;
+// --default-thinking = the server's --default-thinking (off, low, high or xhigh).
 // cases: a JSON array of {"name", "request": {the /v1/chat/completions body}}. out: a JSON array of
 // {"name", "ok", "err", "text", "ids", "thinking"} where text is the rendered prompt string and ids its token ids, built by
 // the very code the server runs (chat_reasoning_options -> ChatFormat::render -> Tokenizer::encode). Image parts stay one
@@ -34,7 +35,7 @@ static bool read_file(const std::string &p, std::string &s) {
 }
 
 int main(int argc, char **argv) {
-  std::string model, tmpl = "auto", cases, out;
+  std::string model, tmpl = "auto", cases, out, default_thinking;
   bool images = true, effort_raise = false, flat = false;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -49,9 +50,13 @@ int main(int argc, char **argv) {
     else if (a == "--no-images") images = false;
     else if (a == "--images") images = true;
     else if (a == "--effort-raise") effort_raise = true;
+    else if (a == "--default-thinking") {
+      default_thinking = val();
+      if (default_thinking == "on") default_thinking.clear();
+    }
     else if (a == "--flat") flat = true;
     else {
-      std::fprintf(stderr, "usage: xenithium-render-tokens --model DIR --template FILE --cases FILE --out FILE [--no-images] [--effort-raise] [--flat]\n");
+      std::fprintf(stderr, "usage: xenithium-render-tokens --model DIR --template FILE --cases FILE --out FILE [--no-images] [--effort-raise] [--default-thinking V] [--flat]\n");
       return 2;
     }
   }
@@ -80,7 +85,7 @@ int main(int argc, char **argv) {
       text::ChatOptions opt;
       const json::Value *kw = r->get_object("chat_template_kwargs");
       json::Value alias;
-      const json::Value *et = xenithium::server::chat_reasoning_options(*r, kw, opt, alias);
+      const json::Value *et = xenithium::server::chat_reasoning_options(*r, kw, opt, alias, default_thinking);
       opt.enable_thinking = text::flag_of(et);
       opt.preserve_thinking = text::flag_of(kw ? kw->get("preserve_thinking") : nullptr);
       opt.kwargs = kw;

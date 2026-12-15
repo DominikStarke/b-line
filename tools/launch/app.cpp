@@ -597,11 +597,12 @@ struct Rect {
 // ---- the app --------------------------------------------------------------------------------
 
 struct App::Impl {
-  // The tabs, in the header's order. The Chat tab is hidden for now: the screen, its keys and its tests stay in the
-  // tree and the flag alone brings it back. A hidden tab keeps its enum number and loses its header slot - the digits
-  // name the visible tabs in order, so hiding Chat leaves Settings 1, Logs 2, Benchmark 3.
+  // The tabs, in the header's order, all four shown: Settings 1, Logs 2, Chat 3, Benchmark 4. The
+  // Chat tab was hidden until the Bearer API-key auth (chat.hpp: read_api_key_file + send's api_key
+  // and model) proved it works against a keyed server. The tab_shown machinery stays: a hidden tab
+  // keeps its enum number and loses its header slot, and the digits then name the visible tabs in order.
   enum Tab { kSettings = 0, kServer = 1, kChat = 2, kBench = 3, kTabs = 4 };
-  static constexpr bool kShowChatTab = false;
+  static constexpr bool kShowChatTab = true;
   static bool tab_shown(int t) { return kShowChatTab || t != kChat; }
   // The (pos+1)-th visible tab number, or -1 when the digit stands past the last tab.
   static int shown_tab_at(int pos) {
@@ -624,6 +625,10 @@ struct App::Impl {
   bool models_dir_cli = false;  // --models was passed: it wins over the settings file's XEN_MODELS_DIR
   Catalog cat;
   Values vals, saved, defs;
+  // B-Line unified mode (scripts/bline-ctl.sh): the settings come from $BLINE_HOME/layout + copies.env and r / x go
+  // through the supervisor. Off with --standalone, an explicit --env, or in a test that names no --bline-home.
+  BlineLayout bline;
+  bool bline_mode = false;
   std::string target;  // the env file being edited
   // Model mode (server.env opened): the settings are the current model's per-model file (cfg.model_envs_dir/<id>.env,
   // `target`), server.env only names it (XEN_MODEL_ENV); a model switch opens the new model's file. Off for a profile.
@@ -773,13 +778,21 @@ struct App::Impl {
     }
     if (cfg.experts_dir.empty()) cfg.experts_dir = join_path(cfg.root, ".cache/experts");
     if (cfg.model_envs_dir.empty()) cfg.model_envs_dir = join_path(cfg.root, "models");
-    welcome = cfg.live && !is_file(cfg.env_path);
+    resolve_bline_mode();
+    // The first-run hint is about a settings file the user has never saved: server.env / the model's own file. A
+    // B-Line install already has one (install.sh wrote the layout and the model, and copies.env only appears on the
+    // first `bline-ctl.sh start`), so the popup would fire on every fresh B-Line install and say nothing true.
+    welcome = !bline_mode && cfg.live && !is_file(cfg.env_path);
     cat = load_catalog(cfg.root);
     defs = defaults_of(cat);
-    open_file(cfg.env_path);
+    if (bline_mode) open_bline();
+    else open_file(cfg.env_path);
     edit.root = cfg.root;
     lan = cfg.live ? lan_ip() : "";
-    if (cfg.live) adopt_running();
+    if (cfg.live) {
+      if (bline_mode) adopt_bline();
+      else adopt_running();
+    }
     if (cfg.live) adopt_rank_job();
     rank_log.reset(join_path(cfg.state_dir, "rank.log"));
     rebuild_rows();
@@ -822,6 +835,7 @@ struct App::Impl {
     return is_file(user_path) ? "" : is_file(preset_env_path(user_path)) ? " (preset)" : " (new)";
   }
   std::string target_name() const {
+    if (bline_mode) return bline_target_name();
     if (model_mode)
       return "models/" + model_env_id(target) + ".env" + file_state(target) +
              (setup_target.empty() ? "" : " + " + model_env_id(setup_target) + ".env" + file_state(setup_target));
@@ -835,6 +849,51 @@ struct App::Impl {
     toast = m;
     toast_st = st;
     toast_until = Clock::now() + std::chrono::seconds(secs);
+  }
+
+  // ---- B-Line unified mode (scripts/bline-ctl.sh, docs/launcher.md "B-Line unified mode") ----
+  // The home: --bline-home when given, else $BLINE_HOME or ~/.local/share/bline in live mode only (a test with no
+  // --bline-home never picks up the user's real home, so the server.env tests stay isolated). An explicit --env or
+  // --standalone keeps the server.env / profiles mode; so does a home without a layout.
+  void resolve_bline_mode() {
+    bline_mode = false;
+    bline = BlineLayout{};
+    if (cfg.standalone || cfg.env_forced) return;
+    const std::string home = bline_home_for(cfg.bline_home, cfg.live);
+    if (home.empty()) return;
+    bline = load_bline_layout(home);
+    bline_mode = bline.valid;
+  }
+
+  // The layering scripts/bline-ctl.sh and the copies use: the catalog defaults, then the layout's own fields, then
+  // $BLINE_HOME/copies.env over them (the XEN_* lines there override the cookbook settings for every copy).
+  void open_bline() {
+    model_mode = false;
+    setup_target.clear();
+    model_file_vals.clear();
+    vals = defs;
+    bline_overlay_settings(bline, vals);
+    std::string text;
+    if (read_text(bline.copies_env_path, text))
+      for (const auto &[k, v] : EnvFile::parse(text).values())
+        if (cat.find(k)) vals[k] = v;
+    target = bline.copies_env_path;
+    undo.clear();
+    refresh_model();
+    saved = vals;
+  }
+
+  // The Settings frame's title in this mode: the file, the copies and the router (what bline-ctl.sh status shows).
+  // Behind the single-port front door the number is the port a client reaches (/ui and /v1 on it), not the
+  // internal backend port copy1 listens on behind bline-ui.py.
+  std::string bline_target_name() const {
+    std::string s = "bline copies.env";
+    if (bline.router_port > 0) s += " (router :" + std::to_string(bline.router_port) + ")";
+    else if (!bline.copies.empty())
+      s += " (" + std::to_string(bline.copies.size()) + (bline.copies.size() == 1 ? " copy" : " copies") + ", :" +
+           std::to_string(bline_is_ui_front(bline) ? bline_api_port(bline) : bline.copies[0].port) + ")";
+    if (!is_file(target)) s += " (new)";
+    return s;
   }
 
   void open_file(const std::string &path) {
@@ -1770,6 +1829,8 @@ struct App::Impl {
   bool in_presets(const std::string &path) const { return path.rfind(join_path(cfg.model_envs_dir, "presets") + "/", 0) == 0; }
 
   bool save_to(const std::string &path_in) {
+    // B-Line unified mode: s writes $BLINE_HOME/copies.env and syncs the layout's own keys back to it.
+    if (bline_mode && same_path(path_in, target)) return save_bline();
     const std::string path = in_presets(path_in) ? user_env_path(path_in) : path_in;  // the presets are never written
     std::string text;
     read_text(path, text);
@@ -1815,6 +1876,120 @@ struct App::Impl {
     say("saved to " + tilde(path) + (split ? " + " + model_env_id(setup_target) + ".env" : "") + (n ? " (" + std::to_string(n) + " changed)" : "") +
             (model_file ? "; server.env starts it" : ""),
         th::ok);
+    return true;
+  }
+
+  // The unified mode's save: copies.env (comments, blank lines and unknown lines stay as written; a setting at its
+  // default is dropped, as in every other settings file here) and then $BLINE_HOME/layout, whose `model=`,
+  // `drafter=`, `served_name=`, `host=`, `port=` and `slots=` lines scripts/bline-ctl.sh reads. Its `copy ...`,
+  // `router ...`, `keyfile=` lines and every comment stay byte for byte (update_bline_layout_port), except the port
+  // field of the one line that owns the API port: `router <port>` with a router, the single copy's otherwise -
+  // EXCEPT behind the single-port front door (bline_is_ui_front), where copy1's port is an internal backend port
+  // and moves only when the new API port would land on it.
+  bool save_bline() {
+    std::string text;
+    read_text(bline.copies_env_path, text);
+    EnvFile f = EnvFile::parse(text.empty()
+                                    ? "# B-Line copies: the XEN_* settings every copy of this B-Line home runs with.\n"
+                                      "# scripts/bline-ctl.sh reads this file as SERVE_ENV; only settings that differ from\n"
+                                      "# the defaults are listed. The model, the drafter, the served name, the listen address,\n"
+                                      "# the port and the slots live in $BLINE_HOME/layout, which the launcher syncs on save.\n"
+                                    : text);
+    // The five keys that belong to the layout and nowhere else. scripts/bline-ctl.sh runs each copy with
+    // PORT=<the copy's port> HOST=<copy_host> in its environment and SERVE_ENV=<home>/copies.env, and
+    // scripts/start-server.sh *sources* that file, so an XEN_PORT / XEN_HOST line here would overwrite both for
+    // every copy: a multi-copy install would collapse onto the router's port and a loopback-only backend would be
+    // published on the router's address, and XEN_MODEL / XEN_DRAFTER_MODEL would shadow the layout's model= and
+    // drafter=. Erased from the values that are applied AND from the file's own lines, so a copies.env saved
+    // before this fix loses them on the next save. XEN_SLOTS and XEN_SERVED_NAME stay (serve-1card.sh,
+    // serve-2card.sh and bline-ctl.sh all read them) and are synced to the layout as well.
+    static const char *const k_layout_owned[] = {"XEN_MODEL", "XEN_DRAFTER_MODEL", "XEN_HOST", "XEN_PORT", "XEN_MODELS_DIR"};
+    Values part = vals;
+    for (const char *k : k_layout_owned) {
+      part.erase(k);
+      f.erase(k);
+    }
+    f.apply(part, defs, cat, false);
+    std::string err;
+    if (!write_text_atomic(bline.copies_env_path, f.text(), &err)) {
+      say(err, th::err, 6);
+      return false;
+    }
+    // A key the layout does not have and an empty value is left out: writing `host=` or `drafter=` would blank the
+    // script's own fallback. A key the layout already has is updated even to empty (that is a deliberate clear).
+    std::map<std::string, std::string> up = bline_layout_updates(vals);
+    std::string lt;
+    read_text(bline.layout_path, lt);
+    const auto has_key = [](const std::string &text, const std::string &k) {
+      const std::string pre = k + "=";
+      size_t pos = 0;
+      while (pos <= text.size()) {
+        if (text.compare(pos, pre.size(), pre) == 0) return true;
+        const size_t nl = text.find('\n', pos);
+        if (nl == std::string::npos) return false;
+        pos = nl + 1;
+      }
+      return false;
+    };
+    for (auto it = up.begin(); it != up.end();) {
+      if (it->second.empty() && !has_key(lt, it->first)) it = up.erase(it);
+      else ++it;
+    }
+    // The port field of the layout's own line, in that same single atomic write: `router <old>` -> `router <new>`
+    // with a router (bline-ctl.sh binds the router on it and bline_api_port() reads it first), else the one copy's
+    // port field, so start_copy binds what the TUI shows. A multi-copy install keeps one port per copy: its
+    // `copy ...` lines are then left byte for byte.
+    const int new_port = std::atoi(val("XEN_PORT").c_str());
+    const bool router_line = bline.router_port > 0;
+    // The single-port front door scripts/install.sh writes by default (no `router`, `ui_port=` == `port=`):
+    // scripts/bline-ui.py serves /ui and /v1 on that one port and proxies to copy1 on copy_host:copy1's own port,
+    // so copy1's port is an internal backend port. Dragging it onto the front door's port (the old behaviour) put
+    // it on the same socket as bline-ui.py and bricked the install on the next start.
+    const bool ui_front = bline_is_ui_front(bline);
+    // A `ui_port=` that IS the API port moves with it, in this same write, or bline-ctl.sh would keep fronting the
+    // old port: the front door's own, and a router install whose ui_port= is the router's.
+    const bool ui_rides_api = ui_front || (router_line && bline.ui_port > 0 && bline.ui_port == bline.router_port);
+    if (ui_rides_api && new_port > 0) up["ui_port"] = val("XEN_PORT");
+    int old_port = 0, rewrite_new = 0;
+    const bool one_copy = bline.copies.size() == 1;
+    if (router_line) {  // the router's line owns the API port; every `copy ...` line is left byte for byte
+      old_port = bline.router_port;
+      rewrite_new = new_port;
+    } else if (ui_front) {
+      // copy1's port stays byte for byte UNLESS the new API port lands on it; then it moves one port away (up, or
+      // down past 65000) so the front door and its backend never share a socket. old_port / rewrite_new stay 0
+      // otherwise, and rewrite_layout_ports() then rewrites nothing at all.
+      if (one_copy && new_port > 0 && new_port == bline.copies[0].port) {
+        old_port = bline.copies[0].port;
+        rewrite_new = new_port <= 65000 ? new_port + 1 : new_port - 1;
+      }
+    } else if (one_copy) {  // a bare single copy: its port IS the API port, so it follows XEN_PORT
+      old_port = bline.copies[0].port;
+      rewrite_new = new_port;
+    }
+    if (!update_bline_layout_port(bline.layout_path, up, router_line, old_port, rewrite_new, &err)) {
+      say(err, th::err, 6);
+      return false;
+    }
+    bline.model = val("XEN_MODEL");
+    bline.drafter = val("XEN_DRAFTER_MODEL");
+    bline.served_name = val("XEN_SERVED_NAME");
+    bline.host = val("XEN_HOST");
+    bline.port = new_port;
+    bline.slots = std::atoi(val("XEN_SLOTS").c_str());
+    if (new_port > 0) {  // what bline-ctl.sh binds on its next start: the router's line, or the one copy's
+      if (ui_rides_api) bline.ui_port = new_port;
+      if (router_line) bline.router_port = new_port;
+      else if (one_copy) {
+        // the front door's backend keeps its own port unless it was just moved off the new API port
+        if (ui_front) {
+          if (rewrite_new > 0) bline.copies[0].port = rewrite_new;
+        } else bline.copies[0].port = new_port;
+      }
+    }
+    const int n = dirty_count();
+    saved = vals;
+    say("saved to " + tilde(bline.copies_env_path) + "; layout synced" + (n ? " (" + std::to_string(n) + " changed)" : ""), th::ok);
     return true;
   }
 
@@ -2077,7 +2252,50 @@ struct App::Impl {
     tab_ = kServer;
   }
 
+  // The unified mode's adopt: the supervisor's own pid files ($BLINE_HOME/run/router.pid, copy1.pid, supervisor.pid),
+  // the API port from the layout, and the copy's log (the router's when there is one). The launcher does not start
+  // these processes, so it only watches them.
+  void adopt_bline() {
+    const std::string run = join_path(bline.home, "run");
+    const int port = bline_api_port(bline);
+    for (const char *name : {"router", "copy1"}) {
+      std::ifstream f(join_path(run, std::string(name) + ".pid"));
+      long pid = 0;
+      if (!(f >> pid) || pid <= 0 || !pid_alive(static_cast<pid_t>(pid))) continue;
+      mon.watch(static_cast<pid_t>(pid), false, port);
+      const std::string lg = join_path(join_path(bline.home, "logs"), std::string(name) + ".log");
+      log.reset(is_file(lg) ? lg : join_path(join_path(bline.home, "logs"), "copy1.log"));
+      tab_ = kServer;
+      return;
+    }
+    std::ifstream f(join_path(run, "supervisor.pid"));
+    long pid = 0;
+    if (f >> pid && pid > 0 && pid_alive(static_cast<pid_t>(pid))) {
+      const std::string lg = join_path(join_path(bline.home, "logs"), "copy1.log");
+      log.reset(is_file(lg) ? lg : join_path(join_path(bline.home, "logs"), "router.log"));
+      tab_ = kServer;
+    }
+  }
+
+  // scripts/bline-ctl.sh with BLINE_HOME set (the supervisor reads the same layout and copies.env).
+  RunResult bline_ctl(const std::vector<std::string> &args, std::string &err) {
+    const std::string script = join_path(cfg.root, "scripts/bline-ctl.sh");
+    if (!is_file(script)) {
+      err = "no " + tilde(script) + ": B-Line is not installed here";
+      return RunResult{};
+    }
+    std::vector<std::string> argv{"bash", script};
+    for (const std::string &a : args) argv.push_back(a);
+    const RunResult r = run_capture(argv, {{"BLINE_HOME", bline.home}}, cfg.root, 120000);
+    if (r.status < 0) err = r.err.empty() ? "scripts/bline-ctl.sh did not run" : trim_text(r.err);
+    return r;
+  }
+
   void preflight() {
+    if (bline_mode) {
+      preflight_bline();
+      return;
+    }
     const Snapshot s = snap();
     int rport = 0;
     const pid_t rp = running_pid(s, &rport);
@@ -2195,7 +2413,76 @@ struct App::Impl {
     push(std::move(p));
   }
 
+  // The unified mode's checks: the supervisor script, the layout, the API key file, the copies and the API port.
+  // It does not check the cards or the memory plan: scripts/bline-ctl.sh and the serve scripts own those.
+  void preflight_bline() {
+    Popup p;
+    p.title = "Launch (B-Line)";
+    p.width = 86;
+    bool blocked = false;
+    auto check = [&](int state, const std::string &label, const std::string &detail = "") {
+      Item it;
+      it.header = true;
+      it.mark = state == 1 ? "\xe2\x9c\x93" : state == 0 ? "\xe2\x9c\x97" : state == 2 ? "!" : "\xe2\x80\x93";
+      it.mark_st = state == 1 ? th::ok : state == 0 ? th::err : state == 2 ? th::warn : th::dim;
+      it.label = label;
+      it.detail = detail;
+      if (state == 0) blocked = true;
+      p.items.push_back(it);
+    };
+    const std::string script = join_path(cfg.root, "scripts/bline-ctl.sh");
+    check(is_file(script) ? 1 : 0, "supervisor script", is_file(script) ? tilde(script) : "missing: an install of B-Line");
+    std::string lay_detail = std::to_string(bline.copies.size()) + (bline.copies.size() == 1 ? " copy" : " copies");
+    if (bline.router_port > 0) lay_detail += ", router :" + std::to_string(bline.router_port);
+    else if (bline_is_ui_front(bline) && !bline.copies.empty())
+      // the front door is what a client reaches; copy1's own port is the backend behind it
+      lay_detail += ", :" + std::to_string(bline_api_port(bline)) + " (" + bline.copies[0].name + " :" +
+                    std::to_string(bline.copies[0].port) + ")";
+    else if (!bline.copies.empty()) lay_detail += ", " + bline.copies[0].name + " :" + std::to_string(bline.copies[0].port);
+    check(bline.valid ? 1 : 0, "layout " + tilde(bline.layout_path), lay_detail);
+    std::string key_detail;
+    if (bline.keyfile.empty()) key_detail = "no keyfile= line in the layout";
+    else if (!is_file(bline.keyfile)) key_detail = tilde(bline.keyfile) + " is missing";
+    else key_detail = tilde(bline.keyfile);
+    check(bline.keyfile.empty() || !is_file(bline.keyfile) ? 0 : 1, "API key file", key_detail);
+    const int port = bline_api_port(bline);
+    const bool busy = cfg.live && port_in_use(port);
+    check(busy ? 0 : 1, "API port " + std::to_string(port), busy ? "in use" : "free");
+    int errs = 0, warns = 0;
+    for (const auto &i : current_issues()) {
+      if (i.error) ++errs;
+      else ++warns;
+    }
+    check(errs ? 0 : warns ? 2 : 1, "settings valid", errs ? std::to_string(errs) + " invalid"
+                                                          : warns ? std::to_string(warns) + " warning(s)" : "");
+    if (dirty_count()) check(2, "unsaved settings", "s writes copies.env and syncs the layout; the launch reads the files");
+    Item gap;
+    gap.header = true;
+    p.items.push_back(gap);
+    Item go;
+    go.label = blocked ? "Launch (blocked)" : "Launch";
+    go.value = "go";
+    go.enabled = !blocked;
+    go.label_st = blocked ? th::dim : th::ok;
+    p.items.push_back(go);
+    Item cancel;
+    cancel.label = "Cancel";
+    cancel.value = "cancel";
+    p.items.push_back(cancel);
+    p.sel = static_cast<int>(p.items.size()) - (blocked ? 1 : 2);
+    p.on_ok = [this](Popup &q) {
+      q.close = true;
+      if (q.items[q.sel].value == "go") launch();
+    };
+    p.hints = {{"\xe2\x8f\x8e", "ok"}, {"esc", "cancel"}};
+    push(std::move(p));
+  }
+
   void launch() {
+    if (bline_mode) {
+      launch_bline();
+      return;
+    }
     if (!cfg.live) {
       say("launch skipped (test mode)");
       return;
@@ -2224,7 +2511,36 @@ struct App::Impl {
     say("launched pid " + std::to_string(pid) + "; log " + tilde(logf), th::ok);
   }
 
+  // The unified mode's launch: scripts/bline-ctl.sh start. The supervisor owns the copies and restarts any that dies,
+  // so the launcher never spawns a server itself here (it would be restarted behind its back).
+  void launch_bline() {
+    if (!cfg.live) {
+      say("launch skipped (test mode)", th::dim);
+      return;
+    }
+    std::string err;
+    const RunResult r = bline_ctl({"start"}, err);
+    if (r.status < 0) {
+      say(err, th::err, 8);
+      return;
+    }
+    const std::string out = trim_text(r.out);
+    tab_ = kServer;
+    log.reset(join_path(join_path(bline.home, "logs"), "supervisor.log"));
+    log_scroll = 0;
+    if (r.status != 0) {
+      say("bline-ctl.sh start exited " + std::to_string(r.status) + (out.empty() ? "" : ": " + out), th::warn, 8);
+      return;
+    }
+    say(out.empty() ? "bline-ctl.sh start: the supervisor is up" : out, th::ok, 8);
+    adopt_bline();
+  }
+
   void stop_server() {
+    if (bline_mode) {
+      stop_bline();
+      return;
+    }
     const Snapshot s = snap();
     int port = 0;
     const pid_t pid = running_pid(s, &port);
@@ -2261,6 +2577,23 @@ struct App::Impl {
                                         }},
                                        {"Cancel", nullptr}},
             th::plain);
+  }
+
+  // The unified mode's stop: scripts/bline-ctl.sh stop, so the supervisor goes first and does not restart the copies.
+  void stop_bline() {
+    if (!cfg.live) {
+      say("stop skipped (test mode)", th::dim);
+      return;
+    }
+    std::string err;
+    const RunResult r = bline_ctl({"stop"}, err);
+    if (r.status < 0) {
+      say(err, th::err, 8);
+      return;
+    }
+    const std::string out = trim_text(r.out + (r.err.empty() ? "" : "\n" + r.err));
+    mon.mark_stopping();
+    say(out.empty() ? "bline-ctl.sh stop" : out, r.status == 0 ? th::ok : th::warn, 8);
   }
 
   // ---- MoE expert files
@@ -4042,23 +4375,60 @@ struct App::Impl {
     if (cfg.live) {
       const Snapshot s = snap();
       const pid_t rp = running_pid(s, &port);
-      if (rp <= 0) {
-        say("no server running: r launches one", th::warn, 5);
-        return;
-      }
-      if (!s.ready) {
+      if (rp > 0 && !s.ready) {
         say("the server is still loading", th::warn, 5);
         return;
+      }
+      if (rp <= 0) {
+        if (!bline_mode) {
+          say("no server running: r launches one", th::warn, 5);
+          return;
+        }
+        // The unified mode: the supervisor owns the processes, so the layout names the API port (the router's when
+        // there is one). Nothing is adopted yet: the request goes to the port the layout says.
+        port = bline_api_port(bline);
       }
     } else {
       port = chat_port ? chat_port : std::max(1, std::atoi(val("XEN_PORT").c_str()));
     }
-    if (!chat.send(text, port)) {
+    // The Bearer key and the served model name. The key file, in order: --api-key-file, then the B-Line layout's
+    // keyfile= line in the unified mode, then XEN_API_KEY_FILE from the open settings file, then the environment
+    // (live only), then B-Line's own home - the layout's keyfile= line, else its api-key file (live only: a test
+    // never reads the user's real key files). The key itself is never shown, toasted or logged - it only rides
+    // the Authorization header (chat.cpp).
+    const std::string api_key = read_api_key_file(chat_key_file());
+    std::string served = val("XEN_SERVED_NAME");
+    if (served.empty()) served = model.name;
+    if (!chat.send(text, port, api_key, served)) {
       say("wait for the answer first (esc stops)", th::warn);
       return;
     }
     chat_input.set("");
     chat_scroll = 0;  // follow the new answer
+  }
+
+  // The chat's API key file, or "" when none is named or found. bline-ctl.sh reads the same layout
+  // (its keyfile= line) and install.sh writes the key to $BLINE_HOME/api-key.
+  std::string chat_key_file() const {
+    if (!cfg.api_key_file.empty()) return cfg.api_key_file;  // --api-key-file wins
+    // The unified mode reads the layout the supervisor reads: its keyfile= line is the server's --api-key-file.
+    if (bline_mode && !bline.keyfile.empty()) return bline.keyfile;
+    const std::string from_file = val("XEN_API_KEY_FILE");
+    if (!from_file.empty()) return from_file;
+    if (!cfg.live) return "";  // tests stay isolated: no reading the real environment or the user's key files
+    const char *env = std::getenv("XEN_API_KEY_FILE");
+    if (env && *env) return env;
+    const char *bh = std::getenv("BLINE_HOME");
+    const std::string home = bh && *bh ? std::string(bh) : join_path(home_dir(), ".local/share/bline");
+    std::string text;
+    if (read_text(join_path(home, "layout"), text)) {
+      const Values layout = EnvFile::parse(text).values();
+      const auto it = layout.find("keyfile");
+      if (it != layout.end() && !it->second.empty()) return it->second;
+    }
+    const std::string def_key = join_path(home, "api-key");
+    if (is_file(def_key)) return def_key;
+    return "";
   }
 
   bool handle_chat(const Key &k) {
@@ -4153,7 +4523,8 @@ std::string App::models_dir() const { return p_->models_dir(); }
 std::string App::preview() const { return p_->preview_cmd; }
 
 void App::set_chat_port(int port) { p_->chat_port = port; }
-void App::show_tab(int t) { p_->tab_ = t; }  // (tests) open a tab by its number, also one the header hides
+void App::set_chat_api_key_file(const std::string &path) { p_->cfg.api_key_file = path; }
+void App::show_tab(int t) { p_->tab_ = t; }  // (tests) open a tab by its number (all four are shown)
 bool App::tab_click_point(int t, int &x, int &y) const {
   for (const auto &[r, tt] : p_->tab_at)
     if (tt == t) {

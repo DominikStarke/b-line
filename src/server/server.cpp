@@ -31,6 +31,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -41,6 +42,7 @@
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/host_mem.hpp"
 #include "xenithium/util/json.hpp"
+#include "xenithium/util/wsl.hpp"
 
 namespace xenithium::server {
 
@@ -330,6 +332,10 @@ struct Server::Impl final : core::EventSink {
     text::Detokenizer detok;
     text::StopMatcher stop;
     RepetitionDetector rep;  // c171: the n-gram repetition stop (off unless the request or --repetition-detection asks)
+    // the garbage-reply guard (util/wsl.hpp): the current run of one token id, and whether this choice was reported
+    int32_t run_tok = -1, run_checked = -1;
+    int run_len = 0;
+    bool garbage_said = false;
     std::unique_ptr<text::OutputParser> parser;
     // Accumulators.
     std::string text, reasoning, content;
@@ -438,6 +444,15 @@ struct Server::Impl final : core::EventSink {
   uint64_t next_id = 0;
   std::atomic<uint64_t> rejected{0};  // 429s: the queue was full
 
+  // WSL2 idle keep-alive (Config::idle_touch_ms) and the garbage-reply guard (util/wsl.hpp). Loop thread only, but for
+  // the counters /metrics reads.
+  std::chrono::steady_clock::time_point last_busy = std::chrono::steady_clock::now();  // the last loop pass with work
+  uint64_t touch_id = 0;  // the keep-alive request in flight (0 = none)
+  int32_t touch_tok = -1;  // its answer so far
+  int32_t touch_ref = -1;  // the first keep-alive's answer: every later one must match it
+  std::vector<int32_t> touch_prompt;  // a fixed prompt: a healthy card answers it the same way every time (greedy)
+  std::atomic<uint64_t> touches{0}, touch_mismatches{0}, touch_failures{0}, garbage_replies{0};
+
   std::string fingerprint;
 
   // Prepare threads: jobs in under prep_mu, results back under ev_mu with the engine's wake-up.
@@ -457,6 +472,7 @@ struct Server::Impl final : core::EventSink {
     think_end = tok.token_id("</think>");
     im_start = tok.token_id("<|im_start|>");
     if (im_start < 0) im_start = tok.token_id("<|assistant|>");  // role-marker templates (flint): the generation prompt's header
+    if (cfg.idle_touch_ms > 0) touch_prompt = tok.encode("The capital of France is");
   }
 
   // Structured output: the vocabulary trie is built on first use; compiled grammars are
@@ -657,6 +673,7 @@ struct Server::Impl final : core::EventSink {
       dirty.clear();
       if (cfg.idle_timeout_s > 0) sweep_idle();
       if (cfg.sse_keepalive_ms > 0) sweep_keepalive();
+      if (cfg.idle_touch_ms > 0) sweep_idle_touch();
       for (Conn* c : graveyard) delete c;
       graveyard.clear();
       live.store(gens.size(), std::memory_order_relaxed);
@@ -769,9 +786,75 @@ struct Server::Impl final : core::EventSink {
     }
   }
 
-  // The loop wakes at least once a second (sooner only when the keep-alive interval is under a second).
+  // The loop wakes at least once a second (sooner only when the keep-alive or idle-touch interval is under a second).
   int loop_timeout_ms() const {
-    return cfg.sse_keepalive_ms > 0 && cfg.sse_keepalive_ms < 1000 ? cfg.sse_keepalive_ms : 1000;
+    int ms = cfg.sse_keepalive_ms > 0 && cfg.sse_keepalive_ms < 1000 ? cfg.sse_keepalive_ms : 1000;
+    if (cfg.idle_touch_ms > 0 && cfg.idle_touch_ms < ms) ms = cfg.idle_touch_ms;
+    return ms;
+  }
+
+  // WSL2 idle keep-alive (Config::idle_touch_ms): Windows pages an idle card's memory out after a few minutes and the
+  // replies after it are garbage until a restart (a Reddit r/IntelArc user's WSL2 report; a 1-token request every 45 s
+  // kept it from happening). With nothing running, waiting or being prepared for idle_touch_ms, the server submits one
+  // greedy 1-token request of its own (a fixed prompt; no client sees it). Its answer is compared with the first one:
+  // a healthy card gives the same token every time, so a different one means the memory came back wrong.
+  void sweep_idle_touch() {
+    const auto now = std::chrono::steady_clock::now();
+    if (!gens.empty()) {
+      last_busy = now;
+      return;
+    }
+    for (Conn* c : conns)
+      if (c->preparing) {
+        last_busy = now;
+        return;
+      }
+    if (touch_id != 0 || touch_prompt.empty() || now - last_busy < std::chrono::milliseconds(cfg.idle_touch_ms)) return;
+    if (!engine.ready()) return;
+    core::SamplingParams sp;
+    sp.temperature = 0.0f;
+    sp.max_tokens = 1;
+    sp.ignore_eos = true;  // always one token to compare
+    sp.thinking_budget = -1;
+    touch_id = ++next_id;
+    touch_tok = -1;
+    engine.submit(touch_id, touch_prompt, sp);
+  }
+
+  void on_touch_event(const core::Event& ev) {
+    if (touch_tok < 0 && ev.n > 0) touch_tok = ev.tokens[0];
+    if (ev.finish == core::Finish::none) return;
+    touch_id = 0;
+    last_busy = std::chrono::steady_clock::now();
+    touches.fetch_add(1, std::memory_order_relaxed);
+    if (ev.finish != core::Finish::stop && ev.finish != core::Finish::length) {
+      touch_failures.fetch_add(1, std::memory_order_relaxed);
+      std::fprintf(stderr, "server: idle keep-alive request ended %s%s%s\n", core::finish_name(ev.finish), ev.error.empty() ? "" : ": ", ev.error.c_str());
+      return;
+    }
+    if (touch_tok < 0) return;
+    auto piece = [this](int32_t t) {
+      std::string p;
+      tok.decode_piece(t, p, false);
+      std::string q;
+      json::write_string(p, q);
+      return q;
+    };
+    if (touch_ref < 0) {
+      touch_ref = touch_tok;
+      std::fprintf(stderr, "server: idle keep-alive: first check answered token %d %s; every later check must give the same\n", touch_ref,
+                   piece(touch_ref).c_str());
+    } else if (touch_tok != touch_ref) {
+      touch_mismatches.fetch_add(1, std::memory_order_relaxed);
+      std::fprintf(stderr,
+                   "server: WARNING ========================================================================\n"
+                   "server: WARNING the idle keep-alive's check answered token %d %s, not %d %s as before.\n"
+                   "server: WARNING The card's memory looks wrong%s. Replies may be garbage (\"!!!!!\") until the\n"
+                   "server: WARNING server restarts: restart it (docs/wsl.md).\n"
+                   "server: WARNING ========================================================================\n",
+                   touch_tok, piece(touch_tok).c_str(), touch_ref, piece(touch_ref).c_str(),
+                   cfg.wsl ? " (WSL2: Windows paged it out while idle and it came back wrong)" : "");
+    }
   }
 
   // A streaming response that has sent nothing for `sse_keepalive_ms` (the prompt is still being
@@ -1070,6 +1153,10 @@ struct Server::Impl final : core::EventSink {
     json::write_string(m.name, s);
     s += ",\"parent\":null,\"max_model_len\":";
     append_int(s, m.max_model_len);  // the longest ONE request (prompt + output): the context per slot
+    if (cfg.max_output_tokens > 0) {
+      s += ",\"max_output_tokens\":";
+      append_int(s, cfg.max_output_tokens);
+    }
     // What the wire takes per part, for the clients that route media here (litellm normalizes it into its model info,
     // the DSH video adapter reads architecture.input_modalities to decide what may be sent): the media hook is the
     // gate the request path enforces for image and video parts — without it both are refused with a 400, so the
@@ -1080,6 +1167,19 @@ struct Server::Impl final : core::EventSink {
     std::string vwhy;
     if (cfg.media && cfg.media->video_on(vwhy)) s += ",\"video\"";
     s += "]}";
+    if (chat_fmt) {
+      const auto efforts = chat_fmt->reasoning_efforts();
+      s += ",\"reasoning_efforts\":[";
+      for (size_t i = 0; i < efforts.size(); ++i) {
+        if (i) s += ",";
+        json::write_string(efforts[i], s);
+      }
+      s += "]";
+      if (const std::string_view def = chat_fmt->default_reasoning_effort(); !def.empty()) {
+        s += ",\"default_reasoning_effort\":";
+        json::write_string(def, s);
+      }
+    }
     // The KV the requests running at once share, read live (qwen35's auto pool is re-sized after the warm-up). A shared
     // pool: its tokens (a request takes pages as it grows; slots x max_model_len may exceed it). Fixed per slot: every
     // slot owns max_model_len tokens. slots 0 (a stub without a limit): no slot or pool fields.
@@ -1207,6 +1307,9 @@ struct Server::Impl final : core::EventSink {
     metric("xenithium:kv_spill_evictions_total", "counter", "Tier-2 spill records evicted by the byte cap.", static_cast<double>(st.spill_evictions));
     metric("xenithium:kv_spill_index_moved_total", "counter", "NVMe reloads whose record moved in the index between its choice and its reload (reloaded by its id).",
            static_cast<double>(st.spill_index_moved));
+    metric("xenithium:kv_spill_index_write_failures_total", "counter",
+           "Writes of the Tier-2 spill index (index.bin) that failed; the file keeps the last index written.",
+           static_cast<double>(st.spill_index_write_failures));
     metric("xenithium:thinking_cuts_total", "counter", "Reasoning blocks closed early by the thinking budget.", static_cast<double>(st.thinking_cuts));
     metric("xenithium:prefix_cache_snapshots", "gauge", "Sequence-state snapshots the prefix cache holds.", static_cast<double>(st.prefix_snapshots));
     metric("xenithium:prefix_cache_live_total", "counter", "Requests continued from a parked slot's live state.", static_cast<double>(st.prefix_live));
@@ -1272,6 +1375,16 @@ struct Server::Impl final : core::EventSink {
     metric("xenithium:request_slots", "gauge", "Requests the engine runs at once (0 = unlimited).", st.slots);
     metric("xenithium:requests_rejected_total", "counter", "Requests refused with 429 because the queue was full.",
            static_cast<double>(rejected.load(std::memory_order_relaxed)));
+    metric("xenithium:garbage_replies_total", "counter", "Replies with one punctuation token 32 times in a row (memory that came back wrong; docs/wsl.md).",
+           static_cast<double>(garbage_replies.load(std::memory_order_relaxed)));
+    if (cfg.idle_touch_ms > 0) {  // the WSL2 idle keep-alive
+      metric("xenithium:idle_keepalive_total", "counter", "Idle keep-alive requests the server sent itself (WSL2 mode).",
+             static_cast<double>(touches.load(std::memory_order_relaxed)));
+      metric("xenithium:idle_keepalive_mismatches_total", "counter", "Idle keep-alive checks whose answer differed from the first one (docs/wsl.md).",
+             static_cast<double>(touch_mismatches.load(std::memory_order_relaxed)));
+      metric("xenithium:idle_keepalive_failures_total", "counter", "Idle keep-alive requests that ended in an error.",
+             static_cast<double>(touch_failures.load(std::memory_order_relaxed)));
+    }
     {  // every request's last event by reason (queue cancels and queue-deadline expiries included)
       const char* name = "xenithium:requests_ended_total";
       s += "# HELP ";
@@ -1290,7 +1403,26 @@ struct Server::Impl final : core::EventSink {
         s += b;
       }
     }
-    auto histogram = [&](const char* name, const char* help, const core::Histogram& h) {
+    {  // vLLM's name for the same counts (a vLLM dashboard reads it): requests that ended, by finish reason
+      const char* name = "vllm:request_success_total";
+      s += "# HELP ";
+      s += name;
+      s += " Requests that ended, by finish reason (the same counts as xenithium:requests_ended_total).\n# TYPE ";
+      s += name;
+      s += " counter\n";
+      for (int i = 1; i < core::Stats::kFinishKinds; ++i) {
+        s += name;
+        s += label.substr(0, label.size() - 1);
+        s += ",finished_reason=\"";
+        s += core::finish_name(static_cast<core::Finish>(i));
+        s += "\"}";
+        char b[48];
+        std::snprintf(b, sizeof(b), " %.17g\n", static_cast<double>(st.finished_by[i]));
+        s += b;
+      }
+    }
+    auto histogram = [&](const char* name, const char* help, const auto& h) {
+      using H = std::decay_t<decltype(h)>;
       s += "# HELP ";
       s += name;
       s += " ";
@@ -1300,12 +1432,12 @@ struct Server::Impl final : core::EventSink {
       s += " histogram\n";
       uint64_t cum = 0;
       char b[96];
-      for (int i = 0; i <= core::Histogram::kBounds; ++i) {
+      for (int i = 0; i <= H::kBounds; ++i) {
         cum += h.bucket[i];
         s += name;
         s += "_bucket";
         s += label.substr(0, label.size() - 1);
-        if (i < core::Histogram::kBounds) std::snprintf(b, sizeof(b), ",le=\"%g\"} %llu\n", core::Histogram::bounds[i],
+        if (i < H::kBounds) std::snprintf(b, sizeof(b), ",le=\"%.10g\"} %llu\n", H::bounds[i],
                                                          static_cast<unsigned long long>(cum));
         else std::snprintf(b, sizeof(b), ",le=\"+Inf\"} %llu\n", static_cast<unsigned long long>(cum));
         s += b;
@@ -1325,6 +1457,10 @@ struct Server::Impl final : core::EventSink {
     histogram("vllm:request_prefill_time_seconds", "Time from admission to the first token.", st.prefill_time);
     histogram("vllm:time_to_first_token_seconds", "Time from submission to the first token.", st.ttft);
     histogram("vllm:e2e_request_latency_seconds", "Time from submission to the last event.", st.e2e);
+    histogram("vllm:inter_token_latency_seconds", "Gap between a request's tokens, one sample per request per step (the first token's wait is the TTFT).", st.itl);
+    histogram("vllm:request_time_per_output_token_seconds", "Per finished request: (last token - first token) / (tokens - 1).", st.tpot);
+    histogram("vllm:request_prompt_tokens", "Prompt tokens per finished request.", st.prompt_len);
+    histogram("vllm:request_generation_tokens", "Generated tokens per finished request.", st.generation_len);
     histogram("xenithium:request_prepare_seconds", "Time per request to prepare it: JSON parse, checks, chat template, tokenizer, grammar (on a prepare thread since round 25).", prepare_hist);
     return s;
   }
@@ -1374,9 +1510,11 @@ struct Server::Impl final : core::EventSink {
     if (!read_bool(r, "ignore_eos", sp.ignore_eos, err)) return false;
     if (!read_logit_bias(r, tok.vocab_size(), sp.logit_bias, err)) return false;
 
-    // max_tokens: chat may say max_completion_tokens; unset in chat = the rest of the context.
+    // max_tokens: chat may say max_completion_tokens; by default chat uses the remaining context and completions
+    // use 16 tokens. A configured output cap also bounds these defaults.
     const long long room = static_cast<long long>(model.max_model_len) - static_cast<long long>(prompt_len);
     long long mt = chat ? room : 16;
+    if (cfg.max_output_tokens > 0) mt = std::min(mt, static_cast<long long>(cfg.max_output_tokens));
     bool have = false;
     if (chat) {
       if (!read_int(r, "max_completion_tokens", iv, present, err)) return false;
@@ -1389,6 +1527,12 @@ struct Server::Impl final : core::EventSink {
     // Only a cap the client sent can be "< 1": an unset one defaults to the room left, which is < 1 exactly when the
     // prompt does not fit, and that is the context error below, not a max_tokens one.
     if (have && mt < 1) return err = {400, "max_tokens must be at least 1", "BadRequestError", "max_tokens"}, false;
+    if (cfg.max_output_tokens > 0 && mt > cfg.max_output_tokens) {
+      err = {400, "max_tokens " + std::to_string(mt) + " is over the server limit of " +
+                      std::to_string(cfg.max_output_tokens) + " tokens.",
+             "BadRequestError", "max_tokens"};
+      return false;
+    }
     if (static_cast<long long>(prompt_len) >= model.max_model_len || mt > room) {
       mt = std::max(mt, 0LL);  // an unset cap defaults to a negative room here; do not report a negative request
       err = {400,
@@ -1546,7 +1690,7 @@ struct Server::Impl final : core::EventSink {
       text::ChatOptions opt;
       const Value* kw = r.get_object("chat_template_kwargs");
       Value alias_effort;  // shared with the offline token tool (server/chat_request.hpp)
-      const Value* et = chat_reasoning_options(r, kw, opt, alias_effort);
+      const Value* et = chat_reasoning_options(r, kw, opt, alias_effort, cfg.default_thinking);  // + --default-thinking
       opt.enable_thinking = text::flag_of(et);
       opt.preserve_thinking = text::flag_of(kw ? kw->get("preserve_thinking") : nullptr);
       opt.kwargs = kw;
@@ -1805,7 +1949,7 @@ struct Server::Impl final : core::EventSink {
     sp.reasoning_open = chat && thinking;
     // the request's reasoning-token budget (per-effort table; a request's own thinking_token_budget wins)
     if (chat && (cfg.thinking.on || (r.get("thinking_token_budget") && r.get("thinking_token_budget")->is_number())))
-      sp.thinking_budget = thinking_budget_for(cfg.thinking, r, !thinking);
+      sp.thinking_budget = thinking_budget_for(cfg.thinking, r, !thinking, default_effort_of(cfg.default_thinking));
     if (fast_on && !(r.get("thinking_token_budget") && r.get("thinking_token_budget")->is_number()))
       sp.thinking_budget = fast_preset_budget(sp.thinking_budget == -2 ? cfg.engine_thinking_budget : sp.thinking_budget, sp.thinking_budget);  // the fast preset: half the thinking budget (an own budget is kept)
     // the prefix cache's mark of a chat request = where its last message header (the generation
@@ -2381,6 +2525,10 @@ struct Server::Impl final : core::EventSink {
 
   // The engine's event for one choice: build its chunks / accumulate its text.
   void on_engine_event(const core::Event& ev) {
+    if (touch_id != 0 && ev.id == touch_id) {
+      on_touch_event(ev);
+      return;
+    }
     auto sit = slots.find(ev.id);
     if (sit == slots.end()) return;
     Gen* gp = sit->second.first;
@@ -2411,6 +2559,26 @@ struct Server::Impl final : core::EventSink {
     }
     int n_emit = ev.n;
     int n_text = ev.n - (ev.stop_token ? 1 : 0);
+    // the garbage-reply guard (util/wsl.hpp): one punctuation token kGarbageRunTokens times in a row is what memory that
+    // came back wrong produces (WSL2 after an idle page-out: "!!!!!"); logged loudly once per choice, counted in /metrics
+    for (int i = 0; i < n_text; ++i) {
+      if (ev.tokens[i] == ch.run_tok) ++ch.run_len;
+      else ch.run_tok = ev.tokens[i], ch.run_len = 1;
+    }
+    if (!ch.garbage_said && ch.run_len >= util::kGarbageRunTokens && ch.run_checked != ch.run_tok) {
+      ch.run_checked = ch.run_tok;  // a run of a word token is decoded once, not every step
+      std::string p;
+      tok.decode_piece(ch.run_tok, p, false);
+      if (util::punctuation_only(p)) {
+        ch.garbage_said = true;
+        garbage_replies.fetch_add(1, std::memory_order_relaxed);
+        std::string q;
+        json::write_string(p, q);
+        std::fprintf(stderr, "server: WARNING: a reply is %d x token %d %s in a row: garbage output%s; if replies keep looking like this, restart "
+                             "the server (docs/wsl.md, docs/troubleshooting.md)\n",
+                     ch.run_len, ch.run_tok, q.c_str(), cfg.wsl ? " (WSL2: the card's memory may have been paged out while idle)" : "");
+      }
+    }
     // c171: the n-gram repetition stop (vLLM B70-0010) sees every generated token, reasoning included; the step that
     // completes the pattern ends the choice at the triggering token (post-trigger tokens in a multi-token speculative
     // event — including a final stop/length event when repetition fired earlier in the batch — are dropped from text,

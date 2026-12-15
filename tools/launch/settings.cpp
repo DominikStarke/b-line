@@ -137,7 +137,8 @@ const char *brief_of(std::string_view key) {
        "Takes: - speed of each single stream (the streams share every step).\n"
        "KV context: on qwen35 / llama / flint every slot keeps its own state in VRAM, so more slots leave a smaller pool. On qwen38 the pool grows with the slots, up to 4 contexts.\n"
        "\n"
-       "Limits: qwen38 and qwen35 up to 16, llama and flint up to 8. qwen38 on four cards takes up to 64; each slot above 16 takes about 0.05 GiB of VRAM per card."},
+       "Limits: qwen38 and qwen35 up to 16, llama and flint up to 8. qwen38 on four cards takes up to 64; each slot above 16 takes about 0.05 GiB of VRAM per card.\n"
+       "Opt-in: qwen38 on one or two cards takes 17 to 32 slots with XEN_SLOTS_WIDE=1 (set in the server's environment) and XEN_STEP_ROWS 32. More total speed with many users, slower per user above 16 streams (drafting turns off). Each slot above 16 takes about 0.1 GiB per card on one card, 0.05 on two (docs/server-env.md)."},
       {"XEN_CONTEXT",
        "The longest conversation ONE request may reach, prompt plus answer. It is the API's `max_model_len`.\n"
        "\n"
@@ -148,6 +149,11 @@ const char *brief_of(std::string_view key) {
        "- flint needs no YaRN.\n"
        "\n"
        "Limits: up to 1,048,576 tokens. The load refuses a limit whose KV for one request does not fit the cards, and names the largest that does."},
+      {"XEN_MAX_OUTPUT_TOKENS",
+       "Per-request cap on generated tokens, including reasoning. `0` disables the cap. Applies to Chat Completions, Responses and Completions. Requests that explicitly exceed it get HTTP 400. "
+       "Omitted limits use the endpoint default bounded by the cap. The context limit still applies. "
+       "Chat Completions that reach the cap report `finish_reason: \"length\"`, including when a tool call is cut short. "
+       "When enabled, `GET /v1/models` and `GET /v1/models/{id}` report `max_output_tokens`. For example, set `XEN_MAX_OUTPUT_TOKENS=65536`."},
       {"XEN_KV_POOL_TOKENS",
        "The size of the KV pool: one block of KV memory shared by all slots, so a long conversation can use the room the others leave free.\n"
        "\n"
@@ -568,6 +574,17 @@ const char *brief_of(std::string_view key) {
        "Gives (1): + a free card for a second server.\n"
        "Takes (1): - decode and prompt reading speed (far fewer experts fit in VRAM), - KV pool.\n"
        "Note: each card count keeps its own settings in `models/<id>.tp<N>.env`. Changing this loads that file; `s` saves into it."},
+      {"XEN_SLOTS_WIDE",
+       "More total throughput above 16 users; each user is slower.\n"
+       "\n"
+       "Lets qwen38 on one or two cards run 17 to 32 slots (XEN_SLOTS); without it they stop at 16. Four cards take 64 either way.\n"
+       "\n"
+       "`empty`  off (the default): more than 16 slots on one or two cards are refused at start\n"
+       "`1`  on: 17 to 32 slots; needs XEN_STEP_ROWS 32\n"
+       "\n"
+       "Gives (1): + total speed with many users, a few percent more in all at 32 users (5 to 6 % in our test on Arc Pro B70 cards).\n"
+       "Takes (1): - speed of each user above 16 streams (drafting turns off; each user gets about half the speed at 32 users), - VRAM: about 0.1 GiB per slot above 16 on one card, 0.05 on two, so the KV pool and the hot experts get less.\n"
+       "Output: the same."},
       {"XEN_W8_ONE_CARD",
        "Serve a qwen38 bake whose experts are 8-bit (`BITS=8`, qwen4-quant.md) on one card: the int8 experts alone take 30.1 GiB of a 31.3 GiB card, so the server refuses it on one card unless this is set.\n"
        "\n"
@@ -958,6 +975,21 @@ const char *brief_of(std::string_view key) {
        "`1`  one layer earlier\n"
        "\n"
        "Read by the server from its environment (--drafter-feat-shift)."},
+      {"XEN_MOE_TOPK",
+       "qwen38 (opt-in test): how many routed experts each token uses, instead of the checkpoint's own count (8 on Qwen4-35B-A3B).\n"
+       "\n"
+       "`empty`  the checkpoint's (the default)\n"
+       "`16`  twice as many: more quality, more expert reads per step\n"
+       "`4`  half as many: less memory traffic, less quality unless XEN_MOE_TOPK_NORM=token_alpha\n"
+       "\n"
+       "Read by the server from its environment (--moe-topk). Method: Ebing and Glavas, arXiv 2612.13386."},
+      {"XEN_MOE_TOPK_NORM",
+       "qwen38 (opt-in test), with XEN_MOE_TOPK: how the routed weights are rescaled when the expert count changed.\n"
+       "\n"
+       "`empty`  renormalised over the picked experts only (the default)\n"
+       "`token_alpha`  also scaled per token by the probability mass of the top-r over the top-k_train (the paper's Eq. 4)\n"
+       "\n"
+       "Read by the server from its environment (--moe-topk-norm)."},
       {"XEN_MARKUP_GUARD",
        "Request text that looks like chat markup (<|im_end|>, <|im_start|>system, <think>, <tool_call>) stays text and never "
        "becomes a control token, so a message, tool result or pasted file cannot open a fake system turn.\n"
@@ -974,6 +1006,17 @@ const char *brief_of(std::string_view key) {
        "`max=1,min=1,count=128`  one token 128 times in a row\n"
        "\n"
        "A request's own `repetition_detection` (or `null` = off) wins. Read by the server from its environment (--repetition-detection)."},
+      {"XEN_DEFAULT_THINKING",
+       "What a chat request that does not ask gets (--default-thinking; the flag wins).\n"
+       "\n"
+       "`empty` / `on`  the template's own default: Qwen4 thinks at `high` (the default)\n"
+       "`off`  a request that sends neither `enable_thinking` nor a reasoning effort: as if it sent `enable_thinking: false`, "
+       "the answer comes straight away\n"
+       "`low` / `high` / `xhigh`  a request that sends no reasoning effort thinks at that effort; `XEN_THINKING_BUDGET_TABLE` "
+       "keys on it, and `XEN_EFFORT_RAISE=1` still renders `high` as `xhigh`\n"
+       "\n"
+       "A request's own `enable_thinking`, `chat_template_kwargs.enable_thinking`, `reasoning_effort` or `reasoning.effort` "
+       "wins. Refused at start on any other value. Read by the server from its environment (--default-thinking)."},
       {"XEN_MAX_QUEUE",
        "How many requests may wait for a free slot. One more gets HTTP 429 (busy).\n"
        "\n"
@@ -1603,6 +1646,24 @@ const char *brief_of(std::string_view key) {
        "Takes (bigger): - pinned host RAM."},
       {"XEN_SPILL_BOUNCE_MIB",
        "Tier-2 KV spill with batched copies: the bounce buffer of one copy, in MiB (1-1024, default 64); with the writer also the size of one staging chunk."},
+      {"XEN_WSL",
+       "Windows 11 + WSL2 mode (docs/wsl.md): the card through /dev/dxg, no xe driver. Free VRAM is then estimated from the card's total, a context or KV pool you did not set is capped at 128K, and the idle keep-alive is on.\n"
+       "\n"
+       "`auto`  detect it (/dev/dxg with a Microsoft kernel or no xe driver; the default)\n"
+       "`on`  force it on\n"
+       "`off`  force it off"},
+      {"XEN_WSL_VRAM_MARGIN_GIB",
+       "WSL2 mode: GiB kept below the free-VRAM estimate (the card's total less what the server allocated), 0-16, default 1.0.\n"
+       "\n"
+       "Gives (lower): + more hot experts (about 660 per GiB for Qwen4-35B-A3B 4-bit).\n"
+       "Takes (lower): - less room for what the estimate does not see; past the card the result is DEVICE_LOST."},
+      {"XEN_WSL_CONTEXT_CAP",
+       "WSL2 mode, start-server.sh: a context or KV pool you did not set yourself is capped at this many tokens (default 131072; `off` = no cap). A pool past the card's memory spills into Windows' shared memory, many times slower."},
+      {"XEN_WSL_KEEPALIVE_S",
+       "Seconds without a request before the server sends itself a greedy 1-token request and checks its answer (WSL2: keeps Windows from paging the idle card's memory out).\n"
+       "\n"
+       "`empty`  30 in WSL2 mode, off elsewhere\n"
+       "`0`  off"},
   };
   for (const auto &[k, v] : t)
     if (key == k) return v;
@@ -1658,6 +1719,14 @@ std::vector<Spec> schema() {
     s.unit = "tokens";
   }
   {
+    auto &s = add("XEN_MAX_OUTPUT_TOKENS", "Max output", cap, Kind::Int);
+    s.lo = 0;
+    s.hi = INT_MAX;
+    s.choices = {"0", "65536"};
+    s.names = {{"0", "0 (off)"}};
+    s.unit = "tokens";
+  }
+  {
     auto &s = add("XEN_TP", "Cards (tensor parallel)", cap, Kind::Choice);
     s.scope = Scope::Qwen35;
     s.choices = {"2", "1"};
@@ -1697,6 +1766,11 @@ std::vector<Spec> schema() {
     // scripts/b70/serve-1card.sh sets it. Not a start-server.sh setting, so .diag as XEN_PF_LOG.
     auto &s = add("XEN_W8_ONE_CARD", "One-card int8 experts", cap, Kind::Bool);
     s.diag = true;
+    s.scope = Scope::Qwen38;
+    s.allow_empty = true;
+  }
+  {  // the opt-in for 17..32 slots on one or two cards: a normal setting (start-server.sh names it and passes it on), off by default
+    auto &s = add("XEN_SLOTS_WIDE", "17 to 32 slots on one or two cards", cap, Kind::Bool);
     s.scope = Scope::Qwen38;
     s.allow_empty = true;
   }
@@ -2399,6 +2473,20 @@ std::vector<Spec> schema() {
     s.choices = {"", "1"};
     s.names = {{"", "the target layer"}, {"1", "one layer earlier"}};
   }
+  {  // c587: opt-in test-time MoE top-k, read by the server from its environment (--moe-topk / --moe-topk-norm)
+    auto &s = add("XEN_MOE_TOPK", "MoE experts per token", spec, Kind::Text);
+    s.diag = true;
+    s.allow_empty = true;
+    s.choices = {"", "4", "16"};
+    s.names = {{"", "the checkpoint's"}, {"4", "4 (half)"}, {"16", "16 (double)"}};
+  }
+  {
+    auto &s = add("XEN_MOE_TOPK_NORM", "MoE top-k weight calibration", spec, Kind::Text);
+    s.diag = true;
+    s.allow_empty = true;
+    s.choices = {"", "token_alpha"};
+    s.names = {{"", "renormalised only"}, {"token_alpha", "token_alpha (per-token norm)"}};
+  }
   {  // q38-sec: read by the server from its environment (--markup-guard)
     auto &s = add("XEN_MARKUP_GUARD", "Markup guard", net, Kind::Text);
     s.diag = true;
@@ -2412,6 +2500,13 @@ std::vector<Spec> schema() {
     s.allow_empty = true;
     s.choices = {"", "max=1,min=1,count=128"};
     s.names = {{"", "off"}};
+  }
+  {  // read by the server from its environment (--default-thinking), next to the repetition stop
+    auto &s = add("XEN_DEFAULT_THINKING", "Default thinking", smp, Kind::Text);
+    s.diag = true;
+    s.allow_empty = true;
+    s.choices = {"", "off", "low", "high", "xhigh"};
+    s.names = {{"", "on: the template's default (Qwen4: high)"}, {"off", "off unless asked"}};
   }
   {
     auto &s = add("XEN_SAMPLE_THREADS", "Sampler threads", rt, Kind::Int);
@@ -2806,6 +2901,33 @@ std::vector<Spec> schema() {
     s.hi = 65536;
     s.allow_empty = true;
     s.unit = "MiB";
+  }
+  {
+    auto &s = add("XEN_WSL", "WSL2 mode", rt, Kind::Choice);
+    s.diag = true;
+    s.choices = {"auto", "on", "off"};
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_WSL_VRAM_MARGIN_GIB", "WSL2: VRAM margin", rt, Kind::Float);
+    s.diag = true;
+    s.lo = 0;
+    s.hi = 16;
+    s.allow_empty = true;
+    s.unit = "GiB";
+  }
+  {
+    auto &s = add("XEN_WSL_CONTEXT_CAP", "WSL2: context / KV pool cap", rt, Kind::Text);
+    s.diag = true;
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_WSL_KEEPALIVE_S", "WSL2: idle keep-alive", rt, Kind::Int);
+    s.diag = true;
+    s.lo = 0;
+    s.hi = 3600;
+    s.allow_empty = true;
+    s.unit = "s";
   }
   {
     auto &s = add("XEN_SPILL_BOUNCE_MIB", "Tier-2 spill: bounce buffer (MiB)", dg, Kind::Int);
@@ -3670,7 +3792,11 @@ std::vector<Issue> validate(const Catalog &cat, const Values &vals, std::string_
     if (get("XEN_STEP_ROWS") == "8" && parse_int(get("XEN_SLOTS"), slots) && slots > 8) out.push_back({"XEN_STEP_ROWS", "8-row steps hold at most 8 streams: XEN_SLOTS 1..8", true});
     if ((get("XEN_STEP_ROWS") == "64" || get("XEN_STEP_ROWS") == "128") && get("XEN_Q38_TP") != "4")
       out.push_back({"XEN_STEP_ROWS", get("XEN_STEP_ROWS") + "-row steps need four cards: XEN_Q38_TP 4", true});
-    if (parse_int(get("XEN_SLOTS"), slots) && slots > 16 && get("XEN_Q38_TP") != "4") out.push_back({"XEN_SLOTS", "more than 16 slots need four cards: XEN_Q38_TP 4", true});
+    if (parse_int(get("XEN_SLOTS"), slots) && slots > 16 && get("XEN_Q38_TP") != "4") {  // one or two cards: 17..32 only with XEN_SLOTS_WIDE=1 and 32-row steps
+      if (slots > 32) out.push_back({"XEN_SLOTS", "more than 32 slots need four cards: XEN_Q38_TP 4", true});
+      else if (get("XEN_SLOTS_WIDE") != "1") out.push_back({"XEN_SLOTS", "more than 16 slots need four cards (XEN_Q38_TP 4), or XEN_SLOTS_WIDE 1 on one or two cards (up to 32, with XEN_STEP_ROWS 32)", true});
+      else if (get("XEN_STEP_ROWS") != "32") out.push_back({"XEN_STEP_ROWS", "more than 16 slots on one or two cards need 32-row steps: XEN_STEP_ROWS 32", true});
+    }
   }
   if (arch != "qwen38" && (get("XEN_STEP_ROWS") == "64" || get("XEN_STEP_ROWS") == "128"))
     out.push_back({"XEN_STEP_ROWS", get("XEN_STEP_ROWS") + "-row steps run on qwen38 only (four cards)", true});
@@ -4293,6 +4419,207 @@ std::vector<std::string> complete_path(const std::string &typed, const std::stri
   std::string head = typed.substr(0, typed.size() - stem.size());
   common = head + pre;
   return cands;
+}
+
+// ---- B-Line unified mode (scripts/bline-ctl.sh) ------------------------------------------------
+
+namespace {
+// A layout's integer field: "" / a non-number / a negative is 0 (the field is then "not set", as in the script).
+int bline_int(std::string_view s) {
+  size_t i = 0;
+  while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+  if (i >= s.size() || !(std::isdigit(static_cast<unsigned char>(s[i])) || (s[i] == '-' && i + 1 < s.size()))) return 0;
+  char *end = nullptr;
+  const long v = std::strtol(std::string(s.substr(i)).c_str(), &end, 10);
+  if (end == nullptr || *end != '\0' || v <= 0) return 0;
+  return static_cast<int>(v);
+}
+// A field's value with the spaces around it removed (the layout's lines are written without them, but a hand edit
+// may add some; scripts/bline-ctl.sh takes the raw text, so only the launcher trims here).
+std::string bline_trim(std::string_view s) {
+  size_t a = 0, b = s.size();
+  while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+  while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+  return std::string(s.substr(a, b - a));
+}
+}  // namespace
+
+bool bline_is_ui_front(const BlineLayout &l) {
+  return l.router_port == 0 && l.ui_port > 0 && l.ui_port == l.port;
+}
+
+BlineLayout load_bline_layout(const std::string &bline_home) {
+  BlineLayout l;
+  l.home = bline_home;
+  l.layout_path = join_path(bline_home, "layout");
+  l.copies_env_path = join_path(bline_home, "copies.env");
+  std::string text;
+  if (!read_text(l.layout_path, text)) return l;
+  l.valid = true;
+  std::istringstream in(text);
+  std::string line;
+  while (std::getline(in, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    // "copy NAME CARDS PORT [RENDER_NODES]" and "router PORT": the script reads them with `read -r a b c d`, so the
+    // fields are runs of spaces and anything past the fourth stays in the last one.
+    if (line.rfind("copy ", 0) == 0) {
+      BlineCopy cp;
+      std::istringstream cs(line.substr(5));
+      std::string rest;
+      if (!(cs >> cp.name >> cp.cards >> cp.port)) continue;
+      std::getline(cs, rest);
+      cp.render_nodes = bline_trim(rest);
+      if (!cp.name.empty()) l.copies.push_back(cp);
+      continue;
+    }
+    if (line.rfind("router ", 0) == 0) {
+      l.router_port = bline_int(bline_trim(line.substr(7)));
+      continue;
+    }
+    // `key=value`: the script's `case $line in key=*)` matches from the first character, so a line with leading
+    // whitespace or `export ` is not one of its keys and is not one of ours either.
+    if (line.empty() || line[0] == '#') continue;
+    const size_t eq = line.find('=');
+    if (eq == std::string::npos || eq == 0) continue;
+    const std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+    if (k == "repo") l.repo = v;
+    else if (k == "scripts") l.scripts = v;
+    else if (k == "model_kind") l.model_kind = v;
+    else if (k == "model") l.model = v;
+    else if (k == "drafter") l.drafter = v;
+    else if (k == "served_name") l.served_name = v;
+    else if (k == "keyfile") l.keyfile = v;
+    else if (k == "host") l.host = v;
+    else if (k == "copy_host") l.copy_host = v;
+    else if (k == "spill_gib") l.spill_gib = v;
+    else if (k == "port") l.port = bline_int(v);
+    else if (k == "slots") l.slots = bline_int(v);
+    else if (k == "ui_port") l.ui_port = bline_int(v);
+  }
+  if (l.scripts.empty()) l.scripts = join_path(l.repo, "scripts");
+  // Behind a router or behind the single-port front door the copies are private: scripts/bline-ctl.sh:115 gives
+  // them 127.0.0.1 in exactly those two cases, and a bare single copy listens on the address the user chose.
+  if (l.copy_host.empty()) l.copy_host = (l.router_port > 0 || bline_is_ui_front(l)) ? "127.0.0.1" : l.host;
+  return l;
+}
+
+int bline_api_port(const BlineLayout &l) {
+  if (l.router_port > 0) return l.router_port;
+  if (l.port > 0) return l.port;
+  if (!l.copies.empty() && l.copies[0].port > 0) return l.copies[0].port;
+  return 8000;
+}
+
+void bline_overlay_settings(const BlineLayout &l, Values &v) {
+  if (!l.model.empty()) v["XEN_MODEL"] = l.model;
+  if (!l.drafter.empty()) v["XEN_DRAFTER_MODEL"] = l.drafter;
+  if (!l.served_name.empty()) v["XEN_SERVED_NAME"] = l.served_name;
+  if (!l.host.empty()) v["XEN_HOST"] = l.host;
+  v["XEN_PORT"] = std::to_string(bline_api_port(l));
+  if (l.slots > 0) v["XEN_SLOTS"] = std::to_string(l.slots);
+}
+
+std::string bline_home_for(const std::string &bline_home, bool live) {
+  if (!bline_home.empty()) return bline_home;
+  if (!live) return "";
+  const char *env = std::getenv("BLINE_HOME");
+  if (env && *env) return env;
+  return join_path(home_dir(), ".local/share/bline");
+}
+
+namespace {
+// The `key=value` lines replaced in place in `text` (a line counts when it starts with the key and an `=`),
+// appended when the key is not there yet. Every other line - `copy ...`, `router ...`, `keyfile=`, comments, blank
+// lines - stays byte for byte.
+void apply_layout_keys(std::string &text, const std::map<std::string, std::string> &updates) {
+  for (const auto &[k, v] : updates) {
+    const std::string line = k + "=" + v;
+    bool found = false;
+    size_t pos = 0;
+    while (pos <= text.size()) {
+      const size_t nl = text.find('\n', pos);
+      const size_t end = nl == std::string::npos ? text.size() : nl;
+      if (end > pos + k.size() && text.compare(pos, k.size(), k) == 0 && text[pos + k.size()] == '=') {
+        text.replace(pos, end - pos, line);  // the line's own text is replaced, the rest of the file is untouched
+        found = true;
+        break;
+      }
+      if (nl == std::string::npos) break;
+      pos = nl + 1;
+    }
+    if (!found) {
+      if (!text.empty() && text.back() != '\n') text += "\n";
+      text += line + "\n";
+    }
+  }
+}
+// One line's port field rewritten: `router <old>` -> `router <new>`, or the third field of `copy NAME CARDS <old>
+// [RENDER_NODES]` -> `<new>`. The fields are runs of spaces (scripts/bline-ctl.sh reads them with `read -r a b c
+// d`), so only the digits themselves are replaced: the name, the cards, the render nodes, the spacing and the rest
+// of the line stay byte for byte. The line is returned unchanged when it is not one of those, when it has no such
+// field, or when its port is not `want`.
+std::string rewrite_layout_port(const std::string &line, bool router, const std::string &want, const std::string &got) {
+  const std::string head = router ? "router " : "copy ";
+  if (line.size() < head.size() || line.compare(0, head.size(), head) != 0) return line;
+  const int fields = router ? 1 : 3;  // the port is the field after the head: the router's first, the copy's third
+  size_t p = head.size();
+  for (int f = 0; f < fields; ++f) {
+    while (p < line.size() && (line[p] == ' ' || line[p] == '\t')) ++p;
+    const size_t a = p;
+    while (p < line.size() && line[p] != ' ' && line[p] != '\t') ++p;
+    if (p == a) return line;
+    if (f + 1 == fields) return line.compare(a, p - a, want) == 0 ? line.substr(0, a) + got + line.substr(p) : line;
+  }
+  return line;
+}
+// Every line of `text` through rewrite_layout_port, the line endings and the final (missing) newline kept.
+void rewrite_layout_ports(std::string &text, bool router, int old_port, int new_port) {
+  if (old_port <= 0 || new_port <= 0) return;
+  const std::string want = std::to_string(old_port), got = std::to_string(new_port);
+  std::string out, line;
+  size_t pos = 0;
+  while (true) {
+    const size_t nl = text.find('\n', pos);
+    const bool last = nl == std::string::npos;
+    line = text.substr(pos, (last ? text.size() : nl) - pos);
+    out += rewrite_layout_port(line, router, want, got);
+    if (last) break;
+    out += "\n";
+    pos = nl + 1;
+  }
+  text = out;
+}
+}  // namespace
+
+bool update_bline_layout(const std::string &layout_path, const std::map<std::string, std::string> &updates, std::string *err) {
+  std::string out;
+  read_text(layout_path, out);
+  apply_layout_keys(out, updates);
+  return write_text_atomic(layout_path, out, err);
+}
+
+bool update_bline_layout_port(const std::string &layout_path, const std::map<std::string, std::string> &updates, bool router, int old_port,
+                              int new_port, std::string *err) {
+  std::string out;
+  read_text(layout_path, out);
+  apply_layout_keys(out, updates);
+  rewrite_layout_ports(out, router, old_port, new_port);  // the same pass: the file is still written once, atomically
+  return write_text_atomic(layout_path, out, err);
+}
+
+std::map<std::string, std::string> bline_layout_updates(const Values &vals) {
+  const auto get = [&vals](const char *k) {
+    const auto it = vals.find(k);
+    return it == vals.end() ? std::string() : it->second;
+  };
+  std::map<std::string, std::string> up;
+  up["model"] = get("XEN_MODEL");
+  up["drafter"] = get("XEN_DRAFTER_MODEL");
+  up["served_name"] = get("XEN_SERVED_NAME");
+  up["host"] = get("XEN_HOST");
+  up["port"] = get("XEN_PORT");
+  up["slots"] = get("XEN_SLOTS");
+  return up;
 }
 
 }  // namespace xenithium:launch

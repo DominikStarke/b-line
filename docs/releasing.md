@@ -3,8 +3,10 @@
 <sub>B-Line, built on Niluthon's Xenithium. Nothing here is run by the installer; users only see the result
 (see "Prebuilt engine" in [install.md](install.md)).</sub>
 
-A release is one tarball, `bline-engine-<tag>-linux-x86_64-bmg-neo26.44.tar.gz`, built from the tree you are standing in,
-and a pin (`scripts/data/engine-release.json`) that says which tarball every installer trusts.
+A release is one tarball, `bline-engine-<tag>-linux-x86_64-<variant>-neo26.44.tar.gz`, built from the tree you are
+standing in, and a pin (`scripts/data/engine-release.json`) that says which tarball every installer trusts. The variant
+defaults to `bmg`, the unified build for the Arc Pro B70 (`e223`), B65 (`e222`) and B60 (`e211`); `--variant b60
+--pci-ids e211` packs an e211-only tarball instead. Every tarball left in the out dir is listed in `<out-dir>/SHA256SUMS`.
 
 ## 1. Pack
 
@@ -14,6 +16,7 @@ from a **clean** checkout of the commit you are releasing:
 ```
 scripts/b70/build-release.sh --tag v0.2.0-bline.1 --dry-run        # checks and the plan; builds and writes nothing
 scripts/b70/build-release.sh --tag v0.2.0-bline.1                  # build, check ldd, pack into dist/
+scripts/b70/build-release.sh --tag v0.2.0-bline.1 --variant b60 --pci-ids e211   # an e211-only tarball, same out dir
 ```
 
 `dist/` (the default `--out-dir`) is in `.gitignore`. The packer:
@@ -28,6 +31,14 @@ scripts/b70/build-release.sh --tag v0.2.0-bline.1                  # build, chec
 - checks the tarball's members are exactly that list, nothing else (Intel's oneAPI libraries are never staged);
 - writes `<tarball>.sha256` and `<tarball>.manifest.json`, the **pin** for this release (the 10 files with sha256, size and
   mode, the toolchain versions, the NEO and oneAPI versions it needs, and the tarball's sha256 and size).
+- writes `<out-dir>/SHA256SUMS` (`sha256sum` format) listing **every** `.tar.gz` in the out dir, so running it once per
+  variant into the same `--out-dir` packs them together; `--variant` also lands in the manifest as `target.variant` and
+  `--pci-ids` as `target.pci_ids` (lower case, de-duplicated, `0x` allowed), which is what `check-compat` judges a host
+  against;
+- records `BLINE_GIT_DESCRIBE` in place of `git describe` when you set it, so a build that is not the published tag's
+  own marks itself (for example, a local test build can pass `BLINE_GIT_DESCRIBE=v1.0.0-pc-local-test-not-published`,
+  which `bline-engine-fetch.py` refuses; the shipped 1.0.0 pin stays `PLACEHOLDER` until real tarballs are published);
+  the dirty-tree check still runs.
 
 ## 2. Check on real hardware
 

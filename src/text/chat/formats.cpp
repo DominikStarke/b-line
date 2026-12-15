@@ -277,6 +277,16 @@ class Qwen3Chat final : public text::ChatFormat {
     const bool have = tools && !tools->is_null();
     return make_qwen3_parser(thinking, have, have ? tools : nullptr);
   }
+  std::vector<std::string_view> reasoning_efforts() const override {
+    if (tpl_ == ChatTemplate::qwen4) return {"off", "low", "high", "xhigh"};
+    if (tpl_ == ChatTemplate::qwen38) return {"off", "low", "medium", "xhigh"};
+    return {};
+  }
+  std::string_view default_reasoning_effort() const override {
+    if (tpl_ == ChatTemplate::qwen4) return "high";
+    if (tpl_ == ChatTemplate::qwen38) return "xhigh";
+    return {};
+  }
 
  private:
   ChatTemplate tpl_;
@@ -449,6 +459,8 @@ class JinjaChat final : public text::ChatFormat {
   bool native_spans() const override { return base_->native_spans(); }
   const Value *effort_alias(const Value *e, Value &store) const override { return base_->effort_alias(e, store); }
   const Value *effort_for(const text::ChatOptions &opt, Value &store) const override { return base_->effort_for(opt, store); }
+  std::vector<std::string_view> reasoning_efforts() const override { return base_->reasoning_efforts(); }
+  std::string_view default_reasoning_effort() const override { return base_->default_reasoning_effort(); }
 
  private:
   std::unique_ptr<text::ChatFormat> base_;

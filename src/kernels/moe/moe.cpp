@@ -490,6 +490,7 @@ sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logi
                   uint32_t *hits = nullptr, const bf16 *xin = nullptr, const uint8_t *cold = nullptr, MoeCpuLink cpu = {}) {
   const int H = s.hidden;
   const int E = s.experts, K = s.topk, card = s.card, cards = s.cards, per_ep = E / s.cards;
+  const int norm_k = s.norm_k, picks = moe_topk_picks(K, norm_k);  // picks > K only for token_alpha with k < k_train
   const int l0 = s.tp ? 0 : card * per_ep, l1 = s.tp ? E : (card + 1) * per_ep;  // the list's experts
   const int T = s.shared_inter / kW;
   // Xe2 caps work-groups at 1,024 items (64 sub-groups of 16 lanes): at kM = 128 each sub-group handles two row passes
@@ -550,8 +551,8 @@ sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logi
               key[x] = live ? route_key(lr[live ? x * kRouteLanes : 0], e) : 0u;
             }
             const float gate_logit = logits[static_cast<size_t>(r) * ld + E];  // the shared expert's, read with the keys
-            uint32_t mine = 0u, top = 0u;  // lane j < K: the j-th largest key; top: the largest
-            for (int j = 0; j < K; ++j) {
+            uint32_t mine = 0u, top = 0u;  // lane j < picks: the j-th largest key; top: the largest
+            for (int j = 0; j < picks; ++j) {
               const uint32_t m = sycl::reduce_over_group(sg, tree_max(key), sycl::maximum<uint32_t>());
 #pragma unroll
               for (int x = 0; x < PER; ++x) key[x] = key[x] == m ? 0u : key[x];
@@ -562,7 +563,12 @@ sycl::event route(sycl::queue &q, const MoeShape &s, int rows, const float *logi
             const float my_v = lane < K ? route_key_value(mine) : 0.f;
             const float ex = lane < K ? sycl::exp(my_v - route_key_value(top)) : 0.f;
             const float z = sycl::reduce_over_group(sg, ex, sycl::plus<float>());
-            const float wv = ex / z;
+            float wv = ex / z;
+            if (norm_k > 0) {  // token_alpha (opt-in): the top-k_train sum (lanes < picks hold their picks), alpha = z / zk
+              const float exn = lane < norm_k ? sycl::exp(route_key_value(mine) - route_key_value(top)) : 0.f;
+              const float zk = sycl::reduce_over_group(sg, exn, sycl::plus<float>());
+              wv = moe_topk_weight(ex, z, zk, norm_k);
+            }
             if (lane < K) {
               rt->ids[r][lane] = my_e;
               rt->topw[r][lane] = wv;
@@ -2283,7 +2289,7 @@ MoeEvents moe_decode(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x,
   if (s.a8 && (!s.tp || !sc.xq || !sc.xs || !sc.hq || !sc.hs || s.hidden % kGroup || s.inter_local() % kHalf))
     throw std::invalid_argument("moe_decode: a8 needs tp, sc.xq / xs / hq / hs and 128 / 64-aligned shapes");
   if ((s.cards != 1 && s.cards != 2 && s.cards != kWireCardsMax) || s.card < 0 || s.card >= s.cards || s.experts % s.cards ||
-      s.experts > kMoeMaxExperts || s.topk < 1 || s.topk > kMoeMaxTopk || s.experts % 4)
+      s.experts > kMoeMaxExperts || s.topk < 1 || s.topk > kMoeMaxTopk || s.experts % 4 || s.norm_k < 0 || s.norm_k > kMoeMaxTopk)
     throw std::invalid_argument("moe_decode: shape");
   if (s.cards == kWireCardsMax && !s.tp) throw std::invalid_argument("moe_decode: four cards run the expert TP layout only (no EP4)");
   if (s.hidden % kGroup || s.inter % kGroup || s.shared_inter % (kKCall * s.cards) || (s.shared_inter / kW) % s.cards ||
@@ -2335,29 +2341,15 @@ void moe_route_ref(const MoeShape &s, int rows, const float *x, const MoeRefWeig
   o.topw.assign(static_cast<size_t>(rows) * K, 0.f);
   o.logits.assign(static_cast<size_t>(rows) * E, 0.f);
   for (int r = 0; r < rows; ++r) {
-    std::vector<std::pair<float, int>> v(E);
+    std::vector<float> lg(static_cast<size_t>(E));
     for (int e = 0; e < E; ++e) {
       double acc = 0;
       for (int k = 0; k < H; ++k) acc += static_cast<double>(x[static_cast<size_t>(r) * H + k]) * w.router[static_cast<size_t>(e) * H + k];
       const float l = bf(static_cast<float>(acc));
       o.logits[static_cast<size_t>(r) * E + e] = l;
-      v[e] = {l == 0.f ? 0.f : l, e};  // -0 == +0
+      lg[static_cast<size_t>(e)] = l;
     }
-    std::stable_sort(v.begin(), v.end(), [](const auto &a, const auto &b) {
-      const bool an = std::isnan(a.first), bn = std::isnan(b.first);
-      if (an != bn) return bn;  // NaN last
-      return a.first > b.first;
-    });
-    float z = 0.f;
-    std::vector<float> ex(K);
-    for (int j = 0; j < K; ++j) {
-      ex[j] = std::exp(v[j].first - v[0].first);
-      z += ex[j];
-    }
-    for (int j = 0; j < K; ++j) {
-      o.ids[static_cast<size_t>(r) * K + j] = v[j].second;
-      o.topw[static_cast<size_t>(r) * K + j] = ex[j] / z;
-    }
+    moe_route_row_ref(lg.data(), E, K, s.norm_k, &o.ids[static_cast<size_t>(r) * K], &o.topw[static_cast<size_t>(r) * K]);  // moe_topk_norm.hpp
   }
 }
 

@@ -1,5 +1,7 @@
 # The launcher: `scripts/launch.sh`
 
+<sub>Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).</sub>
+
 A full-screen terminal interface for `xenithium-server`: pick a model, edit its settings (each model keeps its own
 file, `models/<id>.env`, started from the shipped preset `models/presets/<id>.env`) with their documentation beside them, see the exact command `scripts/start-server.sh`
 will run, launch it, and watch the server load and serve.
@@ -8,7 +10,10 @@ will run, launch it, and watch the server load and serve.
     scripts/launch.sh                         # opens ./server.env: the model it names, with that model's own settings
     scripts/launch.sh --env profiles/long.env # another settings file
     scripts/launch.sh --check                 # no screen: catalog and the file's invalid settings
-    XEN_COMPOSE_DEV=1 scripts/docker.sh run --rm launch   # DEV ONLY (compose.dev.yaml: docker socket, host pid/network, $HOME); the same launcher in the Docker image (README.md, "Run with Docker Compose")
+    scripts/bline-ctl.sh launch               # the same launcher against this B-Line install (see "B-Line unified mode")
+    scripts/bline-ctl.sh launch --dry-run     # the command it would run, printed, even without a build
+    scripts/bline-ctl.sh status --watch       # the servers' status, redrawn every ${BLINE_WATCH_INTERVAL:-2} s
+    XEN_COMPOSE_DEV=1 scripts/docker.sh run --rm launch   # DEV ONLY (compose.dev.yaml: docker socket, host pid/network, $HOME); the same launcher in the Docker image (README.md, "Deployment & Execution")
 
 It needs a terminal of at least 64 x 18 (100 columns or more puts the help beside the list), and
 uses truecolor when `COLORTERM` says so, else 256 colours; `NO_COLOR` turns colours off. The theme is royal blue (frames, tabs, the chosen option, panels); orange, green, yellow and red keep their meaning (changed, ok, warning, error). The mouse
@@ -16,7 +21,7 @@ works (click a setting, click it again to edit, wheel to scroll, click a tab).
 
 ## Screens
 
-Four tabs, `1`-`4` or `Tab`; the Chat tab is hidden for now, so the header shows Settings `1`, Logs `2`, Benchmark `3`. The top bar shows the server state, whether the cards are free and the GPUs' power.
+Four tabs, `1`-`4` or `Tab`: Settings `1`, Logs `2`, Chat `3`, Benchmark `4`. The top bar shows the server state, whether the cards are free and the GPUs' power.
 
 **Settings** (`1`)
 
@@ -90,11 +95,18 @@ Four tabs, `1`-`4` or `Tab`; the Chat tab is hidden for now, so the header shows
   also in the top bar. Read-only: the launcher does not change power limits.
 - the server's log, following its end (`↑` / PgUp scroll back, `End` follows again, `w` wraps).
 
-**Chat** (hidden for now; was `3`)
+**Chat** (`3`)
 
 - a conversation with the running server: type, `Enter` sends, the answer streams in as it is
   generated. The whole conversation is sent every turn (it is a chat, not single-shot prompts),
   so later answers see the earlier ones.
+- it is a real API client, so it authenticates the same way the server does: the request carries
+  `Authorization: Bearer <key>` read from the API key file (`--api-key-file`, else `XEN_API_KEY_FILE`, else
+  B-Line's `layout` `keyfile=` line, else `$BLINE_HOME/api-key`), and names the served model
+  (`XEN_SERVED_NAME`, else the checkpoint's folder name) in the request's `model` field. A wrong or missing key
+  comes back as `authentication failed (HTTP 401)` with a hint to check the key file. The key itself is never
+  drawn, toasted or logged: it only ever rides that header, and a key file with more than one line gives its
+  first line only, so a stray line break can never inject a second header.
 - the model's thinking streams too, shown dimmed above the answer, where the checkpoint thinks by
   default. The box header shows the live elapsed time while it answers, then the answer's time,
   token count and tok/s (from the stream's usage chunk).
@@ -103,7 +115,10 @@ Four tabs, `1`-`4` or `Tab`; the Chat tab is hidden for now, so the header shows
   conversation. `↑` `↓` PgUp PgDn scroll the transcript, `End` follows again.
 - the tab refuses to send while no server runs (`r` launches one) or while it is still loading.
 
-**Benchmark** (`3`)
+**Benchmark** (`4`)
+
+(The web page at `/ui` has a Benchmark tab too: it runs the same `xenithium-bench run --suite quick` from the browser and
+writes to the same runs folder, so its runs show up here; [install.md](install.md#web-ui).)
 
 - The tab splits in two: the runs list on top, and below it a log panel that tails the
   benchmark's output (`build/launch/bench.log`) live while a run is in flight. `j` `k` scroll it,
@@ -178,9 +193,9 @@ A first start without a settings file opens a short welcome: pick a model, check
 | `/` | find a setting by name, key or flag (this model's settings whose switch is off too, marked n/a); with no name match it searches the help text |
 | `m` | the model list (Settings tab) |
 | `p` | settings files: `server.env`, the per-model files (`models/*.env` and the presets no file of yours replaces; opening one switches to its model) and the profiles; `n` saves the current values as a new profile, `x` deletes one |
-| `s` / `S` | save to the open file (the model's own file, and `server.env` then names it) / save as (the model's file, a profile, a new profile) |
-| `r` (F5) | launch, after the checks |
-| `x` | stop the server (SIGTERM; after 5 s of stopping, `x` offers SIGKILL) |
+| `s` / `S` | save to the open file (the model's own file, and `server.env` then names it; in the B-Line unified mode, `$BLINE_HOME/copies.env` and the layout) / save as (the model's file, a profile, a new profile) |
+| `r` (F5) | launch, after the checks (in the unified mode: `scripts/bline-ctl.sh start`) |
+| `x` | stop the server (SIGTERM; after 5 s of stopping, `x` offers SIGKILL; in the unified mode: `scripts/bline-ctl.sh stop`) |
 | `Tab`, `1`-`4` | switch screens (the only keys besides `?` and `q` that act on every tab; every other key acts on the tab whose bottom line shows it) |
 | `?` | keys |
 | `q` | quit; with unsaved changes it asks first. A running server or ranking run keeps running |
@@ -216,6 +231,9 @@ clears the line), `↑` `↓` PgUp PgDn / `End` scroll the transcript, `F4` star
   make-hot-rank.sh run).
 - `.cache/experts/<model folder>/`: `hot-rank.xrc` (the ranking, recorded by the server while it serves);
   `--experts DIR` points the launcher elsewhere (the script always uses the repo's).
+- `$BLINE_HOME/layout` and `$BLINE_HOME/copies.env` (B-Line installs only, "B-Line unified mode" below): the
+  install's own state. The launcher reads both and writes both; `scripts/bline-ctl.sh` reads the same two, so
+  neither tool can leave the other with settings it does not know about.
 
 `server.env`, `profiles/` and `.cache/` are local files (`.gitignore`).
 
@@ -255,6 +273,83 @@ The Logs tab says why, in words, in its status line and as a `launcher: the serv
 
 A server started outside the launcher (adopted from `server.pid`) has no exit status; an OOM kill is still found in the
 kernel log by its pid.
+
+## B-Line unified mode
+
+A B-Line install (`scripts/install.sh`) keeps its own state under `$BLINE_HOME` (default
+`~/.local/share/bline`): a `layout` file that `scripts/bline-ctl.sh` reads, and a `copies.env` that every copy
+reads as its `SERVE_ENV` instead of the repo's `server.env`. The launcher reads and writes exactly those two
+files, so the TUI and the supervisor never disagree about the model, the port or the slots.
+
+    scripts/bline-ctl.sh launch              # the launcher against this install (passes --root and --bline-home)
+    scripts/bline-ctl.sh launch --dry-run    # the command it would run, printed; works without a build
+    scripts/launch.sh                        # adds --bline-home "$BLINE_HOME" when the layout is there and the
+                                             # caller passed no --env, --standalone or --bline-home of its own
+    xenithium-launch --bline-home DIR        # any other B-Line home
+    xenithium-launch --standalone            # never the unified mode: always server.env / profiles
+
+The mode is on when `--bline-home` (or `$BLINE_HOME`, or `~/.local/share/bline` in a live run) holds a `layout`.
+It is off with `--standalone`, with an explicit `--env`, and in a test that names no `--bline-home` (so the
+`server.env` tests stay isolated). `--check` checks the same two files when the mode is on.
+
+- the settings are layered the way the copies get them: the catalog defaults, then the layout's own fields
+  (`XEN_MODEL=model`, `XEN_DRAFTER_MODEL=drafter`, `XEN_SERVED_NAME=served_name`, `XEN_HOST=host`,
+  `XEN_PORT` = the router's port when there is one, else `port=`, else the first copy's, else 8000, and
+  `XEN_SLOTS=slots`), then `$BLINE_HOME/copies.env` over that. The Settings frame's title names the file and
+  the install (`bline copies.env (router :8237)`, or `(2 copies, :8235)`). Behind the single-port front door
+  the number is the port a client reaches, not the backend's: `(1 copy, :8000)`, never `(1 copy, :8001)`.
+- a layout with no `router` line and a `ui_port=` equal to its `port=` is the **single-port front door**
+  (`bline_is_ui_front()`), the layout `scripts/install.sh` writes by default for a one- or two-card install:
+  `port=8000`, `ui_port=8000`, `copy copy1 0 8001 /dev/dri/renderD128` and no `router`. `scripts/bline-ui.py`
+  serves `/ui` and `/v1` on `:8000` and proxies to `copy1` on `copy_host:8001`, so `copy1`'s port is an
+  **internal backend port**. With no `copy_host=` line the launcher defaults it to `127.0.0.1` here, exactly as
+  `scripts/bline-ctl.sh` does; a bare single copy with no `ui_port=` keeps listening on `host=`.
+- **The layout's own five keys never live in `copies.env`**: `XEN_MODEL`, `XEN_DRAFTER_MODEL`, `XEN_HOST`,
+  `XEN_PORT` and `XEN_MODELS_DIR` belong to `$BLINE_HOME/layout` alone. `scripts/bline-ctl.sh` starts every copy
+  with `PORT=<that copy's port>` and `HOST=<copy_host>` in its environment and `SERVE_ENV=<home>/copies.env`, and
+  `scripts/start-server.sh` *sources* that file - so an `XEN_PORT` / `XEN_HOST` line there would overwrite both for
+  every copy (a multi-copy install collapsing onto the router's port, a loopback-only backend published on the
+  router's address), and `XEN_MODEL` / `XEN_DRAFTER_MODEL` would shadow the layout's `model=` / `drafter=`. A save
+  drops all five from the values it writes **and** erases them from a `copies.env` that already has them, so one
+  written before this fix is corrected on its next save. `XEN_SLOTS` and `XEN_SERVED_NAME` do stay in `copies.env`
+  (`serve-1card.sh`, `serve-2card.sh` and `bline-ctl.sh` all read them) and are synced to the layout too.
+- `s` writes `$BLINE_HOME/copies.env` atomically - its comments, blank lines and lines the catalog does not
+  know stay as written, and a setting at its default is dropped, as in every other settings file here - and then
+  syncs the layout's own keys (`model`, `drafter`, `served_name`, `host`, `port`, `slots`) back to
+  `$BLINE_HOME/layout`, in that same single atomic write. Which line owns the API port depends on the layout, and
+  the three cases are distinct on purpose:
+  - **a router** (`router <port>`): `router <old>` becomes `router <new>` and every `copy ...` line is left byte
+    for byte (each copy keeps its own port). A `ui_port=` that *is* the router's port moves with it, so
+    `scripts/bline-ui.py` never keeps fronting a port nothing listens on.
+  - **the single-port front door** (no `router`, `ui_port=` == `port=`): `port=` **and** `ui_port=` both take the
+    new port in that one write, and `copy1`'s line is left **byte for byte** - it stays on its internal backend
+    port. The one exception is a collision: when the new API port *is* `copy1`'s port, `copy1` moves one port
+    away (`<new> + 1`, or `<new> - 1` past 65000) so the front door and its backend never share a socket. Saving
+    `XEN_PORT=8001` on the default install therefore writes `port=8001`, `ui_port=8001` and
+    `copy copy1 0 8002 /dev/dri/renderD128`.
+  - **a bare single copy** (no `router`, no `ui_port=`): that single
+    `copy NAME CARDS <port> [RENDER_NODES]` line takes the new port with its name, cards and render nodes kept -
+    its port *is* the API port.
+  Every other line - the other `copy ...` lines, `router ...`, `keyfile=`, comments - stays byte for byte, so
+  `scripts/bline-ctl.sh` keeps reading the same install it was given. A port field that is not the line's own
+  number is never rewritten (a hand-edited layout is not guessed at). A key the layout does not have and an empty
+  value is left out (writing `host=` would blank the script's own fallback).
+- the first-run hint stays out of this mode: `install.sh` has already written the layout and picked the model,
+  and `copies.env` only appears on the first `scripts/bline-ctl.sh start`, so a "no settings file yet" popup
+  would fire on every fresh B-Line install and say nothing true.
+- `r` runs `scripts/bline-ctl.sh start` with `BLINE_HOME` set, and `x` runs `scripts/bline-ctl.sh stop`: the
+  supervisor owns the copies and restarts any that dies, so the launcher never spawns a server behind its back.
+  The pre-launch check lists the supervisor script, the layout, the API key file and the API port instead of the
+  cards and the memory plan (the serve scripts own those). The layout line names the port a client reaches:
+  `1 copy, :8000 (copy1 :8001)` behind the front door, `2 copies, router :8237` with a router, and the copy's own
+  port for a bare single copy.
+- a running install is adopted from `$BLINE_HOME/run/router.pid`, `copy1.pid` or `supervisor.pid`, watched on
+  the layout's API port, with `$BLINE_HOME/logs/copy1.log` (or `router.log`) tailed in the Logs tab.
+- the Chat tab uses the layout's `keyfile=` and `served_name` and the API port automatically (the key is never
+  printed; see the Chat tab above).
+- `scripts/bline-ctl.sh status --watch` redraws that status every `${BLINE_WATCH_INTERVAL:-2}` seconds;
+  `BLINE_WATCH_COUNT=N` makes it finite (N refreshes, then the exit status of one plain `status`), and `Ctrl-C`
+  or `SIGTERM` leaves it cleanly.
 
 ## Where the settings come from
 

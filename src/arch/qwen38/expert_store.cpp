@@ -3,6 +3,9 @@
 #include "xenithium/arch/qwen38/expert_store.hpp"
 
 #include "xenithium/arch/qwen38/moe.hpp"
+#include "xenithium/util/wsl.hpp"
+#include <cstdlib>
+#include <string_view>
 
 #include <algorithm>
 #include <cstdio>
@@ -197,12 +200,30 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
         stats_.pinned_bytes += static_cast<uint64_t>(cold) * S;
       }
     }
+  const char *lp_env = std::getenv("XEN_LOW_PIN");
+  const bool low_pin = opt.native_dir.empty() && ((lp_env && lp_env[0] != '\0') ? (std::string_view(lp_env) != "0") : util::wsl_mode());
+  constexpr size_t kBounceBytes = 32ull << 20;
+  std::vector<std::vector<uint8_t>> heap_stage;
   std::vector<uint8_t *> stage(static_cast<size_t>(cards_) * 2, nullptr);
-  if (max_hot)
-    for (auto &p : stage) {
-      p = static_cast<uint8_t *>(fab_.alloc_host(static_cast<size_t>(max_hot) * S));
-      stats_.pinned_bytes += static_cast<uint64_t>(max_hot) * S;
+  uint8_t *bounce = nullptr;
+  size_t bounce_sz = 0;
+  if (max_hot) {
+    if (low_pin) {
+      heap_stage.resize(stage.size());
+      for (size_t si = 0; si < stage.size(); ++si) {
+        heap_stage[si].resize(static_cast<size_t>(max_hot) * S);
+        stage[si] = heap_stage[si].data();
+      }
+      bounce_sz = std::min<size_t>(static_cast<size_t>(max_hot) * S, kBounceBytes);
+      bounce = static_cast<uint8_t *>(fab_.alloc_host(bounce_sz));
+      stats_.pinned_bytes += bounce_sz;
+    } else {
+      for (auto &p : stage) {
+        p = static_cast<uint8_t *>(fab_.alloc_host(static_cast<size_t>(max_hot) * S));
+        stats_.pinned_bytes += static_cast<uint64_t>(max_hot) * S;
+      }
     }
+  }
   stats_.alloc_s = secs(t_alloc);
   // where every blob lives (EP: on its owner card only)
   loc_.assign(static_cast<size_t>(cards_) * layers_ * experts_, nullptr);
@@ -275,9 +296,20 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
       for (int c = 0; c < cards_; ++c) {
         const int h = hot_[idx(c, l)];
         if (!h) continue;
-        // copy_batch first waits for this card's previous batch (the other staging slot).
-        fab_.copy(c).copy_batch(chunked(dev_[idx(c, l)], stage[static_cast<size_t>(c) * 2 + s], static_cast<size_t>(h) * S), false);
-        inflight[c] = s;
+        if (low_pin) {
+          const size_t total = static_cast<size_t>(h) * S;
+          const uint8_t *src = stage[static_cast<size_t>(c) * 2 + s];
+          uint8_t *dst_dev = dev_[idx(c, l)];
+          for (size_t off = 0; off < total; off += kBounceBytes) {
+            const size_t n = std::min<size_t>(kBounceBytes, total - off);
+            std::memcpy(bounce, src + off, n);
+            fab_.copy(c).copy(dst_dev + off, bounce, n, true);
+          }
+        } else {
+          // copy_batch first waits for this card's previous batch (the other staging slot).
+          fab_.copy(c).copy_batch(chunked(dev_[idx(c, l)], stage[static_cast<size_t>(c) * 2 + s], static_cast<size_t>(h) * S), false);
+          inflight[c] = s;
+        }
         stats_.h2d_bytes += static_cast<uint64_t>(h) * S;
       }
       stats_.h2d_wait_s += secs(t0);
@@ -292,13 +324,22 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
   } catch (...) {
     reader_.reset();
     for (int c = 0; c < cards_; ++c) fab_.copy(c).wait();
-    for (auto *p : stage)
-      if (p) fab_.release(p);
+    if (low_pin) {
+      if (bounce) fab_.release(bounce);
+    } else {
+      for (auto *p : stage)
+        if (p) fab_.release(p);
+    }
     throw;
   }
-  for (auto *p : stage)
-    if (p) fab_.release(p);
-  stats_.pinned_bytes -= max_hot ? static_cast<uint64_t>(max_hot) * S * stage.size() : 0;  // staging is gone
+  if (low_pin) {
+    if (bounce) fab_.release(bounce);
+    stats_.pinned_bytes -= bounce_sz;
+  } else {
+    for (auto *p : stage)
+      if (p) fab_.release(p);
+    stats_.pinned_bytes -= max_hot ? static_cast<uint64_t>(max_hot) * S * stage.size() : 0;  // staging is gone
+  }
   stats_.total_s = secs(t_all);
 }
 

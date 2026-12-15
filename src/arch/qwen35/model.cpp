@@ -1254,7 +1254,7 @@ int64_t Model::kv_fit(double reserve_gib) {
   // submit.
   kv_release();
   const double free = vram_free_gib();
-  if (free < 0) throw std::runtime_error("qwen35 model: sysman free VRAM unavailable; pass kv_pool_tokens");
+  if (free < 0) throw std::runtime_error("qwen35 model: sysman free VRAM unavailable; pass kv_pool_tokens (under WSL2: XEN_WSL=1 budgets from the card's total, docs/wsl.md)");
   // the tighter card: the free VRAM beyond the reserve, less the sliding layers' rings (allocated again at their size)
   int64_t fit = INT64_MAX;
   for (size_t c = 0; c < cards_.size(); ++c) {
