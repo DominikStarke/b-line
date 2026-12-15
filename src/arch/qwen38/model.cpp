@@ -123,7 +123,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     if (opt.moe_rotate) refuse("no rotated experts (moe_rotate)");
     if (opt.moe_cpu.mode != "off" && !opt.moe_cpu.mode.empty()) refuse("no CPU path for cold experts (--moe-cpu off; its kernels read int4)");
     if (!opt.mtp_dir.empty()) refuse("no MTP drafter yet (its experts are packed in the target's int4 layout); DFlash 2 (--drafter-model) is unaffected");
-    if (opt.step_rows_cap > k::kStepRows32) refuse("steps of at most 32 rows (the 64-row shape is int4 only)");
+    // (the 64- / 128-row decode shapes exist for w8r1 too on four cards: decode_wide's W8 instances; the step_rows_cap
+    // check below still keeps steps above 32 rows on four cards)
   }
   cap_ = std::max<int64_t>(64, (opt.context + 63) / 64 * 64);
   // with the DFlash drafter a sequence's segment carries up to 8 rows (the 7 drafts' verify): the GDN

@@ -2023,12 +2023,13 @@ sycl::event gate_up_ks(sycl::queue &q, const MoeShape &s, const bf16 *x, const b
          : ks >= 2 ? gate_up<kM, 2, A8, MC, OV, W8>(q, s, x, xr, w, sc, live, first)
                    : gate_up<kM, 1, A8, MC, OV, W8>(q, s, x, xr, w, sc, live, first);
 }
-// The W8 down (MoeWFmt::w8r1) by its k split: 1, 2 or 4 parts (at most the card's 128-k groups: decode_x16 caps it).
-template <int kM, int MC = kM>
-sycl::event down_w8_ks(sycl::queue &q, const MoeShape &s, const MoeWeights &w, const MoeScratch &sc, int dks, int live) {
-  return dks >= 4   ? down<kM, 4, false, false, MC, kHalf, 1, false, true>(q, s, w, sc, live)
-         : dks >= 2 ? down<kM, 2, false, false, MC, kHalf, 1, false, true>(q, s, w, sc, live)
-                    : down<kM, 1, false, false, MC, kHalf, 1, false, true>(q, s, w, sc, live);
+// The W8 down (MoeWFmt::w8r1) by its k split: 1, 2 or 4 parts (at most the card's 128-k groups: decode_x16 /
+// decode_wide cap it). OV: the wide shapes' overflow launch (first = the slots before it).
+template <int kM, int MC = kM, bool OV = false>
+sycl::event down_w8_ks(sycl::queue &q, const MoeShape &s, const MoeWeights &w, const MoeScratch &sc, int dks, int live = -1, int first = 0) {
+  return dks >= 4   ? down<kM, 4, false, false, MC, kHalf, 1, OV, true>(q, s, w, sc, live, first)
+         : dks >= 2 ? down<kM, 2, false, false, MC, kHalf, 1, OV, true>(q, s, w, sc, live, first)
+                    : down<kM, 1, false, false, MC, kHalf, 1, OV, true>(q, s, w, sc, live, first);
 }
 template <int kM, int MC = kM>
 sycl::event gate_up8g_ks(sycl::queue &q, const MoeShape &s, const bf16 *x, const MoeWeights &w, const MoeScratch &sc, int ks) {
@@ -2057,20 +2058,27 @@ sycl::event down_ks(sycl::queue &q, const MoeShape &s, const MoeWeights &w, cons
   }
   return by_ks(std::integral_constant<int, kHalf>{});
 }
-// gate_up / down over a 64-row step's routed slots (split_slots): the main launch, then the overflow launch when the cap
-// leaves slots out. Returns the main launch's event.
-template <int kM>
+// gate_up / down over a 64- / 128-row step's routed slots (split_slots): the main launch, then the overflow launch when
+// the cap leaves slots out. Returns the main launch's event. W8: the int8-row experts' shapes (gate_up_slots the same KS
+// split; down_w8_ks its 1 / 2 / 4 k parts).
+template <int kM, bool W8 = false>
 sycl::event gate_up_slots(sycl::queue &q, const MoeShape &s, const bf16 *x, const bf16 *xr, const MoeWeights &w, const MoeScratch &sc, int ks, int live,
                           const SlotSplit &split) {
-  const sycl::event main = gate_up_ks<kM, false>(q, s, x, xr, w, sc, ks, split.main);
-  if (split.overflow) gate_up_ks<kM, false, kM, true>(q, s, x, xr, w, sc, ks, live, split.main);
+  const sycl::event main = gate_up_ks<kM, false, kM, false, W8>(q, s, x, xr, w, sc, ks, split.main);
+  if (split.overflow) gate_up_ks<kM, false, kM, true, W8>(q, s, x, xr, w, sc, ks, live, split.main);
   return main;
 }
-template <int kM>
+template <int kM, bool W8 = false>
 sycl::event down_slots(sycl::queue &q, const MoeShape &s, const MoeWeights &w, const MoeScratch &sc, int dks, int live, int rows, const SlotSplit &split) {
-  const sycl::event main = down_ks<kM, false>(q, s, w, sc, dks, split.main, rows);
-  if (split.overflow) down_ks<kM, false, false, kM, true>(q, s, w, sc, dks, live, rows, split.main);
-  return main;
+  if constexpr (W8) {
+    const sycl::event main = down_w8_ks<kM, kM, false>(q, s, w, sc, dks, split.main);
+    if (split.overflow) down_w8_ks<kM, kM, true>(q, s, w, sc, dks, live, split.main);
+    return main;
+  } else {
+    const sycl::event main = down_ks<kM, false>(q, s, w, sc, dks, split.main, rows);
+    if (split.overflow) down_ks<kM, false, false, kM, true>(q, s, w, sc, dks, live, rows, split.main);
+    return main;
+  }
 }
 }  // namespace
 
@@ -2228,7 +2236,8 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
 // A step of 33-64 (kM = 64) or 65-128 (kM = 128) rows on the wide shapes (bf16 x; moe_decode has refused rot, a8 and
 // the CPU path). The router runs via dense_gemm (up to two 64-row launches); route, gate_up, down and the combine are
 // one launch each over the step's unique experts, which is where wide steps save expert weight reads against narrower
-// steps. gate_up and down launch the capped slot grid and an overflow launch each (split_slots).
+// steps. gate_up and down launch the capped slot grid and an overflow launch each (split_slots). W8 (MoeWFmt::w8r1):
+// the same wide shapes on the int8-row experts' W8 bodies, ks / dks capped at the card's 128-k groups (decode_x16's).
 template <int kM>
 MoeEvents decode_wide(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x, const MoeWeights &w, const MoeScratch &sc, const MoeWire *wire, int parity,
                       bf16 *out, int gu_ksplit, int dn_ksplit) {
@@ -2237,12 +2246,22 @@ MoeEvents decode_wide(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x
   if (sc.stamps) stamp(q, sc.stamps);
   e.route = route_shape<kM>(q, s, rows, sc.logits, w.router.n, w.blobs, sc.route, sc.hits);
   if (sc.stamps) stamp(q, sc.stamps + 1);
-  const int ks = gu_ksplit > 0 ? gu_ksplit : kGateUpKSplit;
-  const int dks = dn_ksplit > 0 ? dn_ksplit : s.tp && moe_tp_piece(s.inter_local()) == kQuarter ? 1 : kDownKSplit;
+  int ks = gu_ksplit > 0 ? gu_ksplit : kGateUpKSplit;
+  int dks = dn_ksplit > 0 ? dn_ksplit : s.tp && moe_tp_piece(s.inter_local()) == kQuarter ? 1 : kDownKSplit;
+  const bool w8 = s.wfmt == MoeWFmt::w8r1;
+  if (w8) {  // at most one k part per 128-k group (decode_x16's cap; whole groups per part)
+    ks = std::max(1, std::min(ks, s.hidden / kGroup));
+    dks = std::max(1, std::min(dks, s.inter_local() / kGroup));
+  }
   const int live = std::min(rows * s.topk, s.per_card());  // the route lists no more slots than the card has experts
   const SlotSplit split = split_slots(live, rows);
-  e.gate_up = gate_up_slots<kM>(q, s, x, x, w, sc, ks, live, split);
-  e.down = down_slots<kM>(q, s, w, sc, dks, live, rows, split);
+  if (w8) {
+    e.gate_up = gate_up_slots<kM, true>(q, s, x, x, w, sc, ks, live, split);
+    e.down = down_slots<kM, true>(q, s, w, sc, dks, live, rows, split);
+  } else {
+    e.gate_up = gate_up_slots<kM>(q, s, x, x, w, sc, ks, live, split);
+    e.down = down_slots<kM>(q, s, w, sc, dks, live, rows, split);
+  }
   if (sc.stamps) stamp(q, sc.stamps + 2);
   e.combine = combine_by_wire<kM>(q, s, rows, sc, wire, parity, out);
   return e;
@@ -2282,10 +2301,9 @@ MoeEvents moe_decode(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x,
     throw std::invalid_argument("moe_decode: an owner sum (MoeWire::owner) needs four cards, this card's index, every card's inbox and 4+ rows");
   if (s.tp && s.inter % (kQuarter * s.cards))
     throw std::invalid_argument("moe_decode: tp needs inter a multiple of 32 x cards");
-  if (s.wfmt == MoeWFmt::w8r1) {  // the W8 bodies: bf16 x and h, whole 128-k groups per card, the 4-32-row shapes
+  if (s.wfmt == MoeWFmt::w8r1) {  // the W8 bodies: bf16 x and h, whole 128-k groups per card, rows 4-32 and the wide 64 / 128
     if (s.a8 || s.rot) throw std::invalid_argument("moe_decode: int8 experts (w8r1) take bf16 activations only (no a8, no rot)");
     if (cpu && cpu->mail) throw std::invalid_argument("moe_decode: the CPU path reads int4 experts only (not w8r1)");
-    if (rows > kStepRows32) throw std::invalid_argument("moe_decode: steps above 32 rows (the 64-row shape) run int4 experts only (not w8r1)");
     if (s.hidden % kGroup || s.inter_local() % kGroup)
       throw std::invalid_argument("moe_decode: int8 experts (w8r1) need hidden and each card's intermediate columns in whole 128-k groups");
   }

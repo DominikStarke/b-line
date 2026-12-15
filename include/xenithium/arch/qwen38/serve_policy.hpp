@@ -19,11 +19,13 @@ namespace xenithium::arch::qwen38 {
 // default for int4 experts: the budget follows the stream count (StepModelAdapter::step_rows_at: 16 rows below 6
 // streams, 32 from 6, 64 from 9), so few streams keep their narrow steps. 128-row steps are opt-in via --step-rows 128 /
 // XEN_STEP_ROWS=128 (four cards only; 16+ streams use 128 rows so speculative decoding stays active at 64 users and hits
-// depth-7 at 16). One and two cards keep 16 (their wider steps are opt-in up to 32). int8-row experts (w8r1) have 4-32-row
-// shapes only: on four cards their default is 32.
+// depth-7 at 16). One and two cards keep 16 (their wider steps are opt-in up to 32). int8-row experts (w8r1) run the
+// same rows on four cards (their 4-128-row shapes: the W8 wide decode runs 64- and 128-row steps like int4); on one or
+// two cards they keep 4-32 rows (the wide shapes need the four-card expert TP).
 inline constexpr int kDefaultStepRows = kernels::kStepRows16, kDefaultStepRowsTp4 = kernels::kStepRows64;
 inline int q38_step_rows(const serve::Options &o, ExpertFormat wfmt) {
-  const int dflt = o.tp == 4 ? (wfmt == ExpertFormat::w8r1 ? kernels::kStepRows32 : kDefaultStepRowsTp4) : kDefaultStepRows;
+  (void)wfmt;
+  const int dflt = o.tp == 4 ? kDefaultStepRowsTp4 : kDefaultStepRows;
   return o.step_rows_or(dflt);
 }
 
@@ -41,8 +43,8 @@ inline std::string_view prefill_moe_of(const serve::Options &o, const Config &c)
 // The expert-form flags against the checkpoint's expert format: int8 rows (w8r1) run W8A16 only, on two or four cards
 // (one card holds 30.1 GiB of int8 experts in its 31.3 GiB: refused unless XEN_W8_ONE_CARD=1, which leaves most of them
 // in host RAM, read over PCIe every step); w8a16 asks for int8 experts. --decode-moe w4a16 (the default) names bf16
-// activations, so it stands for W8A16 on an int8 checkpoint. Their decode shapes are 4-32 rows: on four cards the default
-// step is 32 rows (q38_step_rows) and a wider --step-rows is refused.
+// activations, so it stands for W8A16 on an int8 checkpoint. Four cards take 64- / 128-row steps like int4 (the W8 wide
+// shapes); one or two cards have 4-32-row shapes only and a wider --step-rows is refused.
 inline void check_expert_forms(const serve::Options &o, const Config &c) {
   if (c.wfmt != ExpertFormat::w8r1) {
     if (o.decode_moe == "w8a16" || o.prefill_moe == "w8a16")
@@ -53,8 +55,9 @@ inline void check_expert_forms(const serve::Options &o, const Config &c) {
   if (o.prefill_moe == "w4a8" || o.prefill_moe == "w4a16-fast")
     throw serve::OptionError("--prefill-moe " + o.prefill_moe + ": this checkpoint's experts are int8 rows (w8r1), which run W8A16 only (--prefill-moe auto|w8a16|w4a16)");
   if (o.moe_cpu != "off") throw serve::OptionError("--moe-cpu " + o.moe_cpu + ": the CPU path reads int4 experts; with int8 experts (w8r1) every expert stays on the cards (--moe-cpu off)");
-  if (o.step_rows > kernels::kStepRows32)
-    throw serve::OptionError("--step-rows " + std::to_string(o.step_rows) + ": int8 experts (w8r1) run steps of at most 32 rows (the 64 / 128-row shapes are int4 only)");
+  if (o.tp != 4 && o.step_rows > kernels::kStepRows32)
+    throw serve::OptionError("--step-rows " + std::to_string(o.step_rows) + ": int8 experts (w8r1) run steps above 32 rows on four cards only (the 64 / 128-row shapes need "
+                             "the four-card expert TP)");
   if (o.tp == 1 && !util::env_flag("XEN_W8_ONE_CARD"))
     throw serve::OptionError("int8 experts (w8r1) need two 32 GB cards (--tp 2) or four (--tp 4): on one card the experts alone take 30.1 GiB of its 31.3 GiB, so most of them "
                              "would be read over PCIe every step. XEN_W8_ONE_CARD=1 tries it anyway (slow); the int4 bake fits one card");

@@ -62,8 +62,9 @@ inline constexpr int kMoeMaxSlots = (kMoeRows * kMoeMaxTopk < kMoeMaxExperts ? k
 //   w8r1    int8 per output row, symmetric, fp32 row scale (pack.hpp moe_w8_layout). bf16 activations only (W8A16):
 //           per expert and output column one fp32 DPAS chain over the k part (the codes widened to bf16 exactly), the
 //           parts summed in part order, then the row scale once - dense_gemm's int8 path, so a routed expert's sums equal
-//           dense_gemm on the same matrix at the same k split, bit for bit. Not with a8, rot, the CPU path, steps above
-//           32 rows (moe_decode refuses them); moe_rows runs its block kernels (MoeRowsScratch::blk) only.
+//           dense_gemm on the same matrix at the same k split, bit for bit. Not with a8, rot or the CPU path; steps of
+//           4-128 rows on four cards (the wide 64 / 128-row shapes too), 4-32 on one or two cards; moe_rows runs its
+//           block kernels (MoeRowsScratch::blk) only.
 enum class MoeWFmt : uint8_t { w4g128, w8r1 };
 inline const char *moe_wfmt_name(MoeWFmt f) { return f == MoeWFmt::w8r1 ? "w8r1" : "w4g128"; }
 

@@ -480,7 +480,8 @@ void baked_w8() {
   const double gib4 = b4.expert_bytes * static_cast<double>(b4.experts_per_card) / (1ull << 30);
   expect(b4.experts_per_card == 2560 && gib4 > 7.5 && gib4 < 7.6 && b4.hot_experts_fit == b4.experts_per_card && b4.kv_bytes_per_token == 4680.0,
          "w8: TP4 budget: 3,158,016 bytes per expert, 2,560 per card = " + std::to_string(gib4) + " GiB (every expert fits); KV 4,680 B / token");
-  {  // serve policy: four cards accepted with 32-row steps (int4 still 64); --step-rows 64 refused; one card still refused
+  {  // serve policy: four cards accepted with 64-row steps (the W8 wide shapes, like int4); --step-rows 64 / 128 accepted
+     // on four cards, on two cards only up to 32; one card still refused
     xenithium::serve::Options o;
     o.tp = 4;
     bool tp4_ok = true;
@@ -489,21 +490,31 @@ void baked_w8() {
     } catch (const std::exception &) {
       tp4_ok = false;
     }
-    const bool sr_ok = q38::q38_step_rows(o, c.wfmt) == k::kStepRows32 && q38::q38_step_rows(o, q38::ExpertFormat::w4g128) == k::kStepRows64 &&
+    const bool sr_ok = q38::q38_step_rows(o, c.wfmt) == k::kStepRows64 && q38::q38_step_rows(o, q38::ExpertFormat::w4g128) == k::kStepRows64 &&
                        q38::prefill_moe_of(o, c) == "w8a16";
     o.step_rows = 64;
-    bool sr_refused = false;
-    try {
-      q38::check_expert_forms(o, c);
-    } catch (const xenithium::serve::OptionError &e) {
-      sr_refused = std::string(e.what()).find("--step-rows 64") != std::string::npos;
-    }
-    o.step_rows = 32;
-    bool sr32_ok = true;
+    bool sr64_ok = true;
     try {
       q38::check_expert_forms(o, c);
     } catch (const std::exception &) {
-      sr32_ok = false;
+      sr64_ok = false;
+    }
+    o.step_rows = 128;
+    bool sr128_ok = true;
+    try {
+      q38::check_expert_forms(o, c);
+    } catch (const std::exception &) {
+      sr128_ok = false;
+    }
+    o.step_rows = 0;
+    o.tp = 2;
+    const bool tp2_sr_ok = q38::q38_step_rows(o, c.wfmt) == k::kStepRows16;
+    o.step_rows = 64;
+    bool sr2_refused = false;
+    try {
+      q38::check_expert_forms(o, c);
+    } catch (const xenithium::serve::OptionError &e) {
+      sr2_refused = std::string(e.what()).find("--step-rows 64") != std::string::npos;
     }
     o.step_rows = 0;
     o.tp = 1;
@@ -513,9 +524,9 @@ void baked_w8() {
     } catch (const xenithium::serve::OptionError &e) {
       tp1_refused = std::string(e.what()).find("XEN_W8_ONE_CARD") != std::string::npos;
     }
-    expect(tp4_ok && sr_ok && sr_refused && sr32_ok && tp1_refused,
-           "w8 TP4 policy: four cards accepted; default step rows 32 (int4 still 64); --step-rows 64 refused; --step-rows 32 accepted; one card "
-           "still refused; prefill form w8a16");
+    expect(tp4_ok && sr_ok && sr64_ok && sr128_ok && tp2_sr_ok && sr2_refused && tp1_refused,
+           "w8 TP4 policy: four cards accepted; default step rows 64 (like int4); --step-rows 64 and 128 accepted on four cards; two cards "
+           "default 16 and --step-rows 64 refused; one card still refused; prefill form w8a16");
   }
   p.cards = 1;
   const m::Budget b1 = arch->budget(ck, p);
