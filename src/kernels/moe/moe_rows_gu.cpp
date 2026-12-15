@@ -14,8 +14,6 @@
 #include "xenithium/kernels/tile/w4_tile.hpp"
 #include "xenithium/kernels/tile/w4_widen.hpp"
 #include "xenithium/kernels/tile/w4a8_tile.hpp"
-#include "xenithium/kernels/tile/dpas_int8.hpp"
-#include "xenithium/kernels/tile/w8a8_tile.hpp"
 #include "moe/w8_swiglu.hpp"
 
 namespace xenithium::kernels {
@@ -1186,149 +1184,11 @@ inline void gate_up_w8_blk_body_split(int j, int proj, int n, int p0, int H, int
   }
 }
 
-// W8A8 prototype (gate_up only, 128 columns per card): int8 activations per 128-k group (xq / xs from
-// quant_rows<128>) against the int8-row weights on s8 x s8 DPAS (tile/dpas_int8.hpp): each stored pair of W8 16-k calls
-// is reordered in registers to a 32-k s8 VNNI B operand (tile/w8a8_tile.hpp), the 128-k group's int32 chain is scaled
-// by its activation scale into the fp32 accumulator, the gate|up row scale (fp32) once at the end, then the W8A16
-// split body's bf16 round / SLM exchange / pinned swiglu epilogue. With exact int8 activations (xs = 1) bit-identical
-// to the W8A16 gate_up body.
-template <int TI, int NRB, int KG>
-inline void gate_up_w8a8_blk_body_split(int j, int proj, int n, int p0, int H, int I, int G, const uint8_t *codes, const float *scales,
-                                        const int32_t *row, const int8_t *xq, const float *xs, bf16 *hbuf) SYCL_ESIMD_FUNCTION {
-  constexpr int R = NRB * 8, WG = 2 * TI, kMine = (R + WG - 1) / WG, kTile = 8 * 32, kC8 = kGroup / 32;
-  constexpr int kABytes = R * kGroup, kSlot = kABytes + R * 4;  // A tiles (int8 rows) + rows' activation scales
-  const int lid = proj * TI + j;
-  int rr[kMine];
-#pragma unroll
-  for (int i = 0; i < kMine; ++i) {
-    const int r = lid + i * WG;
-    rr[i] = r < R ? row[p0 + (r < n ? r : n - 1)] : -1;
-  }
-  auto stage = [&](int g, int slot) SYCL_ESIMD_FUNCTION {
-#pragma unroll
-    for (int i = 0; i < kMine; ++i) {
-      const int r = lid + i * WG;
-      if (rr[i] < 0) break;
-      esimd::simd<int8_t, kGroup> a = esimd::block_load<int8_t, kGroup>(xq + static_cast<size_t>(rr[i]) * H + g * kGroup);
-      const int rb = r / 8, rl = r % 8;
-#pragma unroll
-      for (int jc = 0; jc < kC8; ++jc)
-        esimd::slm_block_store<int8_t, 32>(static_cast<uint32_t>(slot * kSlot + ((jc * NRB + rb) * 8 + rl) * 32), a.template select<32, 1>(jc * 32));
-      esimd::slm_scalar_store<float>(static_cast<uint32_t>(slot * kSlot + kABytes + r * 4), xs[static_cast<size_t>(rr[i]) * G + g]);
-    }
-  };
-  esimd::simd<float, R * kW> acc(0.f);
-#pragma unroll
-  for (int gi = 0; gi < KG; ++gi) stage(gi, gi);
-  esimd::barrier();
-  for (int g = 0; g < G; ++g) {
-    if (g % KG == 0 && g + KG < G)
-#pragma unroll
-      for (int gi = 0; gi < KG; ++gi) stage(g + KG + gi, ((g / KG + 1) & 1) * KG + gi);
-    const uint8_t *wc = codes + (static_cast<size_t>(g) * 2 * TI + proj * TI + j) * kW8BlockBytes;
-    const uint32_t base = static_cast<uint32_t>((((g / KG) & 1) * KG + g % KG) * kSlot);
-    esimd::simd<int32_t, R * kW> pg(0);
-#pragma unroll
-    for (int jc = 0; jc < kC8; ++jc) {
-      esimd::simd<uint16_t, 256> raw = esimd::block_load<uint16_t, 256>(reinterpret_cast<const uint16_t *>(wc + jc * w8a8::kOp8));
-      const esimd::simd<int8_t, w8a8::kOp8> b = w8a8::to_s8_call(raw);
-      esimd::simd<int8_t, NRB * kTile> at = esimd::slm_block_load<int8_t, NRB * kTile>(base + static_cast<uint32_t>(jc * NRB * kTile));
-#pragma unroll
-      for (int rb = 0; rb < NRB; ++rb) {
-        const esimd::simd<int8_t, kTile> a = at.template select<kTile, 1>(rb * kTile);
-        esimd::simd<int32_t, 8 * kW> c = pg.template select<8 * kW, 1>(rb * 8 * kW);
-        c = xenithium::dpas::accumulate<8>(c, b, a);
-        pg.template select<8 * kW, 1>(rb * 8 * kW) = c;
-      }
-    }
-    const esimd::simd<float, R> sa = esimd::slm_block_load<float, R>(base + kABytes);
-#pragma unroll
-    for (int r = 0; r < R; ++r)
-      acc.template select<kW, 1>(r * kW) += esimd::simd<float, kW>(pg.template select<kW, 1>(r * kW)) * sa[r];
-    if ((g + 1) % KG == 0) esimd::barrier();
-  }
-  // The gate|up row scale (fp32) once, bf16 round, exchange in SLM, the gate lanes' swiglu (the W8A16 split epilogue).
-  const esimd::simd<float, kW> sc = esimd::block_load<float, kW>(scales + proj * I + j * kW);
-#pragma unroll
-  for (int rb = 0; rb < NRB; ++rb) {
-    esimd::simd<float, 8 * kW> a = acc.template select<8 * kW, 1>(rb * 8 * kW);
-#pragma unroll
-    for (int r = 0; r < 8; ++r) a.template select<kW, 1>(r * kW) *= sc;
-    esimd::simd<bf16, 8 * kW> bv = esimd::simd<bf16, 8 * kW>(a);
-#pragma unroll
-    for (int r = 0; r < 8; ++r)
-      esimd::slm_block_store<bf16, kW>(static_cast<uint32_t>((((j * 2 + proj) * R) + rb * 8 + r) * kW * sizeof(bf16)), bv.template select<kW, 1>(r * kW));
-  }
-  esimd::barrier();
-  if (proj != 0) return;
-#pragma unroll
-  for (int rb = 0; rb < NRB; ++rb) {
-    esimd::simd<bf16, 8 * kW> gv, uv;
-#pragma unroll
-    for (int r = 0; r < 8; ++r) {
-      gv.template select<kW, 1>(r * kW) = esimd::slm_block_load<bf16, kW>(static_cast<uint32_t>(((j * 2 + 0) * R + rb * 8 + r) * kW * sizeof(bf16)));
-      uv.template select<kW, 1>(r * kW) = esimd::slm_block_load<bf16, kW>(static_cast<uint32_t>(((j * 2 + 1) * R + rb * 8 + r) * kW * sizeof(bf16)));
-    }
-    const esimd::simd<float, 8 * kW> gb = gv, ub = uv;
-    esimd::simd<bf16, 8 * kW> hv = w8sw::swiglu<8 * kW>(gb, ub);
-#pragma unroll
-    for (int r = 0; r < 8; ++r) {
-      if (rb * 8 + r >= n) break;
-      const esimd::simd<bf16, kW> v = hv.template select<kW, 1>(r * kW);
-      v.copy_to(hbuf + static_cast<size_t>(p0 + rb * 8 + r) * I + j * kW);
-    }
-  }
-}
-
-template <int TI, int KG>
-class MrGateUpW8A8Blk;
-template <int TI, int KG>
-sycl::event gate_up_w8a8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc) {
-  const int H = s.hidden, I = s.inter_local(), G = H / kGroup;
-  const MoeBlobLayout lay = w.blob;
-  const uint8_t *const *blobs = w.blobs;
-  const int32_t *blk = sc.blk, *blk_n = sc.blk_n, *row = sc.row;
-  const int8_t *xq = sc.xq;
-  const float *xs = sc.xs;
-  bf16 *hbuf = sc.h;
-  constexpr int WG = 2 * TI;
-  constexpr size_t kSlot = static_cast<size_t>(kMoeBlkRows) * kGroup + kMoeBlkRows * 4;
-  constexpr size_t kSlm0 = static_cast<size_t>(2 * KG) * kSlot;
-  constexpr size_t kExch = static_cast<size_t>(2 * TI * kMoeBlkRows * kW) * sizeof(bf16);
-  constexpr size_t kSlm = kSlm0 > kExch ? kSlm0 : kExch;
-  return q.submit([&](sycl::handler &cgh) {
-    cgh.parallel_for<MrGateUpW8A8Blk<TI, KG>>(sycl::nd_range<1>(static_cast<size_t>(max_blks) * WG, WG), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-      esimd::slm_init<kSlm>();
-      const int b = static_cast<int>(it.get_group(0)), lid = static_cast<int>(it.get_local_id(0));
-      if (b >= blk_n[0]) return;
-      const esimd::simd<int32_t, 4> bp = esimd::block_load<int32_t, 4>(blk + static_cast<size_t>(b) * 4);
-      const int e = bp[0], p0 = bp[1], n = bp[2];
-      const uint8_t *blob = blobs[e];
-      const uint8_t *codes = blob + lay.gu_codes;
-      const float *scales = reinterpret_cast<const float *>(blob + lay.gu_scales);
-      const int j = lid >> 1, proj = lid & 1;
-      switch ((n + 7) / 8) {  // uniform over the work-group
-        case 1: gate_up_w8a8_blk_body_split<TI, 1, KG>(j, proj, n, p0, H, I, G, codes, scales, row, xq, xs, hbuf); break;
-        case 2: gate_up_w8a8_blk_body_split<TI, 2, KG>(j, proj, n, p0, H, I, G, codes, scales, row, xq, xs, hbuf); break;
-        case 3: gate_up_w8a8_blk_body_split<TI, 3, KG>(j, proj, n, p0, H, I, G, codes, scales, row, xq, xs, hbuf); break;
-        default: gate_up_w8a8_blk_body_split<TI, 4, KG>(j, proj, n, p0, H, I, G, codes, scales, row, xq, xs, hbuf); break;
-      }
-    });
-  });
-}
-
 template <int TI, int KG>
 class MrGateUpW8Blk;
 template <int TI, int KG>
-sycl::event gate_up_w8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc, const bool a8 = false) {
+sycl::event gate_up_w8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc) {
   const int H = s.hidden, I = s.inter_local(), G = H / kGroup;
-  if (a8) {  // W8A8 gate_up prototype: 128 columns per card (TI = 8), int8 activations in sc.xq / xs
-    if (TI != 8 || s.inter_local() / kW != 8)
-      throw std::invalid_argument("moe_rows_gate_up_w8_blk: W8A8 (s8 x s8 DPAS) gate_up is built for 128 columns per card (TI = 8)");
-    if (!sc.xq || !sc.xs) throw std::invalid_argument("moe_rows_gate_up_w8_blk: W8A8 gate_up without its x scratch");
-    const bool ev = (s.hidden / kGroup) % 2 == 0;
-    return ev ? gate_up_w8a8_blk<TI, 2>(q, s, max_blks, w, sc) : gate_up_w8a8_blk<TI, 1>(q, s, max_blks, w, sc);
-  }
   const MoeBlobLayout lay = w.blob;
   const uint8_t *const *blobs = w.blobs;
   const int32_t *blk = sc.blk, *blk_n = sc.blk_n, *row = sc.row;
@@ -1524,14 +1384,9 @@ bool moe_rows_w8_blk_shape(const MoeShape &s) {
   // ti = 8: 128 columns per card (Qwen4's 512 on four cards); 16: 256 (two cards); 32: 512 (one card).
   return s.wfmt == MoeWFmt::w8r1 && I % kGroup == 0 && (ti == 8 || ti == 16 || ti == 32) && I / kGroup <= 4 && s.hidden % kGroup == 0 && s.hidden % 32 == 0;
 }
-sycl::event moe_rows_gate_up_w8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc, const bool a8) {
+sycl::event moe_rows_gate_up_w8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc) {
   if (!moe_rows_w8_blk_shape(s)) throw std::invalid_argument("moe_rows_gate_up_w8_blk: int8 experts with 128, 256 or 512 columns per card");
   const bool even = (s.hidden / kGroup) % 2 == 0;
-  if (a8) {
-    if (s.inter_local() / kW != 8)
-      throw std::invalid_argument("moe_rows_gate_up_w8_blk: W8A8 (s8 x s8 DPAS) gate_up is built for 128 columns per card (TI = 8)");
-    return even ? gate_up_w8_blk<8, 2>(q, s, max_blks, x, w, sc, true) : gate_up_w8_blk<8, 1>(q, s, max_blks, x, w, sc, true);
-  }
   if (s.inter_local() / kW == 8) return even ? gate_up_w8_blk<8, 2>(q, s, max_blks, x, w, sc) : gate_up_w8_blk<8, 1>(q, s, max_blks, x, w, sc);
   if (s.inter_local() / kW == 16) return even ? gate_up_w8_blk<16, 2>(q, s, max_blks, x, w, sc) : gate_up_w8_blk<16, 1>(q, s, max_blks, x, w, sc);
   return even ? gate_up_w8_blk<32, 2>(q, s, max_blks, x, w, sc) : gate_up_w8_blk<32, 1>(q, s, max_blks, x, w, sc);

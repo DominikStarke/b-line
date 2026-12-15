@@ -102,10 +102,6 @@ struct MoeShape {
   // each group's chain from -136 x the row's sum of x over the group, instead of widening q - 8 exactly. Fewer
   // instructions; not the same bits as the segment kernels (fp32 sums of larger terms): a numerics choice.
   bool w4_bias = false;
-  // W8A8 gate_up prototype (MoeWFmt::w8r1, prefill only, 128 columns per card): int8 activations per 128-k group and
-  // s8 x s8 DPAS in the W8 block gate_up; down stays W8A16 (bf16 h). Opt-in (--prefill-moe w8a8). Not bit-identical to
-  // W8A16 (activations quantised; at exact int8 activations xs = 1 it is).
-  bool w8a8_gate_up = false;
   // The most rows a step of this model carries, 1..kMoeRows. It sizes h and the partials (moe_h_elems,
   // moe_partial_elems: [slot][row] blocks up to 32 rows; the 64- and 128-row shapes number their rows by (row, rank)
   // and fit in the 32-row shape's blocks); moe_decode refuses more rows.

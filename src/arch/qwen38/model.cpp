@@ -228,7 +228,6 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   ms_.shape.down_bf16 = opt.moe_down_bf16;
   ms_.shape.rot = cfg_.w_rotate || opt.moe_rotate;  // experts baked in a block-Hadamard basis
   ms_.shape.w4_bias = opt.prefill_moe_bias;  // read only by the prefill W4A16 block gate_up
-  ms_.shape.w8a8_gate_up = opt.prefill_moe_w8a8 && cfg_.wfmt == ExpertFormat::w8r1 && ms_.shape.tp;  // W8A8 gate_up prototype
   // decode W4A8 (the prefill path's numerics; tp only); by default as the checkpoint was tuned
   ms_.shape.a8 = (opt.decode_moe_a8 < 0 ? cfg_.act_bits == 8 : opt.decode_moe_a8 != 0) && opt.moe_tp;
   ms_.shape.rows_cap = step_cap_;  // the MoE's scratch by the largest step
@@ -500,7 +499,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         mr.sh = static_cast<bf16 *>(dev(z.sh * 2));
         mr.sy = static_cast<float *>(dev(z.sy * 4));
         mr.xr = static_cast<bf16 *>(dev(z.xr * 2));  // the target's or the drafter's rotated experts
-        if (opt.prefill_moe_a8 || ms_.shape.w8a8_gate_up) {
+        if (opt.prefill_moe_a8) {
           mr.xq = static_cast<int8_t *>(dev(z.xq));
           mr.xs = static_cast<float *>(dev(z.xs * 4));
           mr.hq = static_cast<int8_t *>(dev(z.hq));
